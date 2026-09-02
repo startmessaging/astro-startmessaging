@@ -1,0 +1,57 @@
+---
+/**
+ * PostHog — product analytics + session replay, rendered on every page via BaseLayout.
+ *
+ * Cold-email lead attribution: prospects land on /?smref=<leadId> and are identified
+ * as PostHog person `lead_<leadId>` so their pageviews and session replays attach to
+ * that lead.
+ *
+ * Env is inlined at build time (static site): PUBLIC_POSTHOG_KEY set in the Vercel
+ * project env. Empty key = PostHog disabled (local/dev builds without env).
+ *
+ * The snippet must be is:inline (Astro must not bundle it) and import.meta.env is not
+ * available inside is:inline scripts, so values are passed via define:vars.
+ */
+const posthogKey = import.meta.env.PUBLIC_POSTHOG_KEY ?? '';
+const posthogHost = import.meta.env.PUBLIC_POSTHOG_HOST ?? 'https://us.i.posthog.com';
+---
+
+<script is:inline define:vars={{ posthogKey, posthogHost }}>
+  // Empty key = env not configured = feature off.
+  // __ph_init guard: the site uses ClientRouter (view transitions), which can re-run
+  // inline scripts on soft navigations; re-running this snippet after posthog-js has
+  // loaded overwrites the real client with the stub and recurses into a stack
+  // overflow (posthog-js issue #1453). Init exactly once per real page load —
+  // soft-nav pageviews are handled by posthog-js itself via defaults: '2025-05-24'.
+  if (posthogKey && !window.__ph_init) {
+    window.__ph_init = true;
+
+    // Official PostHog JS web snippet (posthog.com/docs/getting-started/install) —
+    // stubs the API and lazy-loads /static/array.js from the assets host.
+    /* prettier-ignore */
+    !function(t,e){var o,n,p,r;e.__SV||(window.posthog=e,e._i=[],e.init=function(i,s,a){function g(t,e){var o=e.split(".");2==o.length&&(t=t[o[0]],e=o[1]),t[e]=function(){t.push([e].concat(Array.prototype.slice.call(arguments,0)))}}(p=t.createElement("script")).type="text/javascript",p.crossOrigin="anonymous",p.async=!0,p.src=s.api_host.replace(".i.posthog.com","-assets.i.posthog.com")+"/static/array.js",(r=t.getElementsByTagName("script")[0]).parentNode.insertBefore(p,r);var u=e;for(void 0!==a?u=e[a]=[]:a="posthog",u.people=u.people||[],u.toString=function(t){var e="posthog";return"posthog"!==a&&(e+="."+a),t||(e+=" (stub)"),e},u.people.toString=function(){return u.toString(1)+".people (stub)"},o="init capture register register_once register_for_session unregister unregister_for_session getFeatureFlag getFeatureFlagResult isFeatureEnabled reloadFeatureFlags updateEarlyAccessFeatureEnrollment getEarlyAccessFeatures on onFeatureFlags onSessionId getSurveys getActiveMatchingSurveys renderSurvey canRenderSurvey getNextSurveyStep identify setPersonProperties group resetGroups setPersonPropertiesForFlags resetPersonPropertiesForFlags setGroupPropertiesForFlags resetGroupPropertiesForFlags reset get_distinct_id getGroups get_session_id get_session_replay_url alias set_config startSessionRecording stopSessionRecording sessionRecordingStarted captureException loadToolbar get_property getSessionProperty createPersonProfile opt_in_capturing opt_out_capturing has_opted_in_capturing has_opted_out_capturing clear_opt_in_out_capturing debug".split(" "),n=0;n<o.length;n++)g(u,o[n]);e._i.push([i,s,a])},e.__SV=1)}(document,window.posthog||[]);
+
+    // Read the landing URL now, not in the loaded callback: array.js loads async and
+    // a ClientRouter soft navigation can change location before it finishes.
+    var smref = new URLSearchParams(location.search).get('smref');
+    var landingPath = location.pathname;
+
+    posthog.init(posthogKey, {
+      api_host: posthogHost,
+      defaults: '2025-05-24', // history_change pageviews — ClientRouter soft-navs tracked automatically
+      person_profiles: 'identified_only',
+      custom_campaign_params: ['smref'],
+      session_recording: { maskAllInputs: true },
+      loaded: function (ph) {
+        // Cold-email lead attribution. Runs in `loaded` because _isIdentified() only
+        // exists on the real client — the snippet stub above would throw on it.
+        // The _isIdentified guard stops an already-identified visitor (e.g. someone
+        // opening a second lead's link) from being merged into someone else's lead.
+        if (smref && /^[a-zA-Z0-9-]{4,64}$/.test(smref) && !ph._isIdentified()) {
+          ph.identify('lead_' + smref, {}, { initial_lead_id: smref });
+          ph.capture('outreach_link_visited', { lead_id: smref, landing_path: landingPath });
+        }
+      },
+    });
+  }
+</script>
