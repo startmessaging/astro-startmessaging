@@ -36,12 +36,28 @@ const posthogHost = import.meta.env.PUBLIC_POSTHOG_HOST ?? 'https://us.i.posthog
     var smref = new URLSearchParams(location.search).get('smref');
     var landingPath = location.pathname;
 
+    // See the SPAs' deploymentEnvironment(): one project serves every
+    // environment, so each event says where it came from. Duplicated as plain JS
+    // because an is:inline script cannot import.
+    function phEnvironment(host) {
+      if (host.startsWith('stage-')) return 'staging';
+      if (host === 'startmessaging.com' || host.endsWith('.startmessaging.com')) {
+        return 'production';
+      }
+      if (host.endsWith('.vercel.app')) return 'preview';
+      return 'development';
+    }
+
     posthog.init(posthogKey, {
       api_host: posthogHost,
       defaults: '2025-05-24', // history_change pageviews — ClientRouter soft-navs tracked automatically
       person_profiles: 'identified_only',
       custom_campaign_params: ['smref'],
       session_recording: { maskAllInputs: true },
+      before_send: function (event) {
+        if (event) event.properties.environment = phEnvironment(location.hostname);
+        return event;
+      },
       loaded: function (ph) {
         // Cold-email lead attribution. Runs in `loaded` because _isIdentified() only
         // exists on the real client — the snippet stub above would throw on it.
