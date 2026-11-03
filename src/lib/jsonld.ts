@@ -22,6 +22,14 @@ export function buildOrganization() {
       'https://twitter.com/startmessaging',
       'https://linkedin.com/company/startmessaging',
     ],
+    founder: [
+      {
+        '@type': 'Person',
+        name: 'Madhav Dadhich',
+        jobTitle: 'Co-founder',
+        sameAs: ['https://www.linkedin.com/in/madhavdadhich/'],
+      },
+    ],
     areaServed: ALL_COUNTRIES.map((c) => ({
       '@type': 'Country',
       name: COUNTRY_CONFIG[c].name,
@@ -160,14 +168,8 @@ export function buildSoftwareApplication() {
     applicationCategory: 'BusinessApplication',
     operatingSystem: 'Web',
     description:
-      'WhatsApp Business API and SMS platform for broadcasts, chatbots, OTP verification, and automation.',
+      'WhatsApp CRM on the official WhatsApp Business Platform (campaigns, shared team inbox, chatbot flows, REST API) and SMS OTP platform for India.',
     url: SITE,
-    offers: {
-      '@type': 'Offer',
-      price: '0',
-      priceCurrency: 'USD',
-      description: 'Free tier available with 1,000 messages/month',
-    },
     provider: { '@type': 'Organization', name: ORG_NAME, url: SITE },
   };
 }
@@ -228,4 +230,37 @@ export function buildContactPage(options: {
       },
     },
   };
+}
+
+/**
+ * Read the FAQ out of a docs page's Markdown so the FAQPage schema always
+ * matches the visible text. Expects the docs convention: a `## FAQ` heading,
+ * then `**Question?**` on its own line followed by the answer, until the next
+ * question or heading. Also reads the blog convention: `**Q: Question?**` then
+ * `A: answer`, with the section ending at a heading or a `---` rule (the
+ * closing CTA after the rule is not part of the last answer).
+ */
+export function faqFromMarkdown(body: string | undefined): { question: string; answer: string }[] {
+  if (!body) return [];
+  // English plus the localized headings used by the country blogs (pt, es, id, tr, ar).
+  const section = body.replace(/\r/g, '').split(/^##\s+(?:FAQ|Frequently Asked Questions|Perguntas Frequentes|Preguntas Frecuentes|Pertanyaan yang Sering Diajukan|Sıkça Sorulan Sorular|الأسئلة الشائعة)(?:\s.*)?$/m)[1];
+  if (!section) return [];
+  const faq = section.split(/^(?:##\s|---\s*$)/m)[0];
+  const plain = (s: string) => s
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[*_`]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const items: { question: string; answer: string }[] = [];
+  const re = /^\*\*(.+?)\*\*\s*$([\s\S]*?)(?=^\*\*.+?\*\*\s*$|(?![\s\S]))/gm;
+  for (const m of faq.matchAll(re)) {
+    const question = plain(m[1]).replace(/^Q:\s*/, '');
+    // A blog `A:` answer is its own paragraph; anything after the blank line
+    // (often the closing CTA) is not part of it.
+    const raw = m[2].trim();
+    const answer = plain(/^A:/.test(raw) ? raw.split(/\n\s*\n/)[0] : raw).replace(/^A:\s*/, '');
+    if (question && answer) items.push({ question, answer });
+  }
+  return items;
 }

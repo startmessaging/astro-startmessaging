@@ -11,6 +11,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 
 import mdx from '@astrojs/mdx';
 import remarkGfm from 'remark-gfm';
+import { remarkContentTokens } from './src/lib/content-tokens.mjs';
 
 /* ------------------------------------------------------------------ */
 /*  Content date map — built once at config-load time (sync fs reads) */
@@ -115,6 +116,7 @@ console.log(`📅 Content date map: ${contentDateMap.size} URLs mapped, ${todayC
  */
 export default defineConfig({
   site: SITE,
+  trailingSlash: 'never',
 
   output: 'static',
   adapter: vercel({
@@ -132,6 +134,9 @@ export default defineConfig({
 
   integrations: [
     sitemap({
+      // Country copies of the WhatsApp docs are English duplicates that point
+      // their canonical at /docs/whatsapp/*, so only the canonical URL is listed.
+      filter: (page) => !/\/(br|mx|id|ae|tr|ng)\/docs\/whatsapp\//.test(page),
       i18n: {
         defaultLocale: 'in',
         locales: {
@@ -163,7 +168,7 @@ export default defineConfig({
         return item;
       },
     }),
-    mdx({ remarkPlugins: [remarkGfm] }),
+    mdx({ remarkPlugins: [remarkGfm, remarkContentTokens] }),
     // IndexNow: submit only URLs whose content was modified today
     {
       name: 'indexnow-submit',
