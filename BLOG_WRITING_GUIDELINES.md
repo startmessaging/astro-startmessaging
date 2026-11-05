@@ -2,7 +2,7 @@
 
 > **This is the master reference for every blog post published on StartMessaging.**  
 > Every human writer and every AI agent generating blog content MUST read and follow this document before writing a single word.  
-> Last updated: 2026-10-31
+> Last updated: 2026-11-06 (indexing rules, cover images, 2027 dating policy, validator script)
 
 ---
 
@@ -25,6 +25,9 @@
 14. [AI Agent Special Instructions](#14-ai-agent-special-instructions)
 15. [Blog Publishing Checklist](#15-blog-publishing-checklist)
 16. [Quick Reference Card](#16-quick-reference-card)
+17. [Cover Images](#17-cover-images)
+18. [Year Dating Policy and Refresh Calendar](#18-year-dating-policy-and-refresh-calendar)
+19. [Indexing Rules Learned From Search Console](#19-indexing-rules-learned-from-search-console)
 
 ---
 
@@ -59,6 +62,8 @@ India is the primary market. Blog focus: OTP technology, SMS API, DLT compliance
 - Competitor comparisons (Twilio vs StartMessaging, MSG91 vs StartMessaging, etc.)
 - Security & best practices for OTP
 - Regulatory compliance (TRAI, RBI, SEBI, IRDAI)
+- WhatsApp CRM for Indian teams: shared inbox, campaigns, chatbot flows, WhatsApp Forms, templates, click-to-WhatsApp ads, Meta Tech Provider vs BSP, INR billing and Meta platform changes (this pillar had zero coverage as of November 2026 and is a priority)
+- Dated 2027 content: every Meta, TRAI, RBI and DPDP change with a 2027 date gets its own post, published four to eight weeks before the date (see §18 and the local research pack in `docs/seo-research-2026-11/`)
 
 ### Brazil (`/br/blog/` — folder: `br/`)
 
@@ -122,6 +127,7 @@ keywords:
 relatedSlugs:
   - "related-post-slug-1"         # 2–4 related slugs from the SAME country folder
   - "related-post-slug-2"
+image: "/blog/images/your-slug.webp"  # Cover image. Generate it with scripts/generate-cover.mjs (see §17)
 featured: false                   # Set to true only for cornerstone/pillar content
 canonicalCountry: "in"           # ONLY add this if this post is a DUPLICATE shared across countries
 ---
@@ -135,6 +141,7 @@ canonicalCountry: "in"           # ONLY add this if this post is a DUPLICATE sha
 - `category`: Only the six allowed enum values. `tutorials` = code walk-throughs. `guides` = conceptual explanations. `comparisons` = vs posts. `compliance` = regulatory content. `use-cases` = industry applications. `business` = strategy, cost, ROI.
 - `relatedSlugs`: Must be real, existing slugs in the same country folder. Verify before adding.
 - `canonicalCountry`: Only add if this exact post content is duplicated. Points to the master copy's country folder.
+- `image`: Required for every new post. Path is `/blog/images/<file>.webp` and the file lives in `src/assets/images/blog/`. Generate it with `node scripts/generate-cover.mjs <country>/<slug>`, which also writes this field (see §17). The layout uses it as the hero and as the `og:image`; without it the post falls back to the plain generated OG card.
 
 ---
 
@@ -151,7 +158,7 @@ canonicalCountry: "in"           # ONLY add this if this post is a DUPLICATE sha
 | `use-cases` | 1,200 words | 2,000–3,000 words | 4,000 words |
 | `business` | 1,000 words | 1,500–2,500 words | 3,000 words |
 
-> **CRITICAL:** Posts under 800 words are NOT acceptable for any category. They lack sufficient depth for ranking. The existing short posts like `bulksms-vs-startmessaging.mdx` (78 lines, ~400 words) and several comparison stubs are BELOW MINIMUM. Do not create posts like these going forward.
+> **CRITICAL:** Posts under 800 words are NOT acceptable for any category. They lack sufficient depth for ranking. Word counts here mean **prose words, excluding fenced code blocks**. A 40-line code sample with 60 words of explanation is a stub, not a tutorial. The November 2026 audit found 119 India posts under 800 prose words and 72 under 300 (mostly `send-otp-*` tutorials and industry `otp-*` stubs); Search Console showed 90 of them as "Crawled, currently not indexed". Those are being expanded or merged. Do not add to that pile. `node scripts/check-post.mjs <country>/<slug>` reports the prose word count.
 
 ### Content Density Rules
 
@@ -323,13 +330,14 @@ It's now at 98.7% — and his team hasn't touched the DLT portal once.").
   - `"OTP API for India: The Complete Developer Guide (2026)"`
   - `"Twilio vs StartMessaging for OTP in India: Pricing, DLT, API Comparison"`
   - `"What is DLT Registration? India SMS Compliance Explained"`
-- Include the year for time-sensitive guides
+- Include the year for time-sensitive guides. **The year goes in the title and description only, never in the slug** (see §18). From 1 December 2026 new dated posts say "2027", not "2026".
 - Do NOT use clickbait ("You Won't Believe…", "The Secret to…")
 
 ### Meta Description SEO
 
 - **Must include:** primary keyword, a concrete benefit or differentiator, implicit CTA
 - **Format:** `[Primary keyword action/context]. [Key benefit]. [Differentiator or CTA hint].`
+- **No double quotes inside the description** (it is stored in a double-quoted YAML string). Count characters with the validator, not by eye: the November 2026 audit found 141 of 267 descriptions outside 150 to 160.
 - Example: `"Learn how OTP verification works in Indian e-commerce platforms. Covers login, COD confirmation, delivery OTP, volume patterns, and cost optimization at ₹0.25/OTP."`
 
 ### URL Slug (filename)
@@ -337,7 +345,8 @@ It's now at 98.7% — and his team hasn't touched the DLT portal once.").
 - Lowercase, hyphen-separated, no special characters
 - Matches primary keyword: `otp-ecommerce-india.mdx`, `twilio-vs-startmessaging.mdx`
 - Max 5–6 words, under 60 characters including the `.mdx` extension
-- Never change a slug after publishing — 301s must be set up if you do
+- Never change a slug after publishing — 301s must be set up if you do, and every 301 costs indexing. Between September and October 2026 the site lost 46 indexed pages, almost entirely because trailing-slash normalisation and 21 renamed docs and WhatsApp URLs turned indexed pages into "Page with redirect" faster than Google re-indexed the new URLs (see §19).
+- **Never put a year in the slug.** `whatsapp-business-api-pricing-india-2026.mdx` has to be renamed and redirected every January. `whatsapp-business-api-pricing-india.mdx` with "(2027)" in the title is refreshed in place and keeps its history.
 
 ### Keyword Placement Rules
 
@@ -375,6 +384,8 @@ Do not change this format. Bold `**Q:**` and plain `A:` are the signals the pars
 - Each country's blog is canonical for its URL
 - If you copy a post across countries (e.g., India + Nigeria for a shared English post), add `canonicalCountry: "in"` to the duplicate's frontmatter
 - Never publish identical content in two posts within the same country folder
+- Do not create country copies of English pages. Google collapsed 13 of them under "Duplicate, Google chose different canonical" in the October 2026 Search Console export. A localized post is a rewrite in the local language with local currency and regulators, not a copy.
+- Blog category pages (`/blog/category/*`) are `noindex`. Do not count on them for discovery; every post needs inbound links from other posts (see §10).
 
 ---
 
@@ -419,9 +430,9 @@ The `hreflang` tags are auto-generated from the country folder. Google uses thes
 #### Mexico GEO Checklist
 
 - [ ] Write in Mexican Spanish (es-MX) — use native Latin American terms, avoiding European Spanish (es-ES) idioms (e.g., use "celular" instead of "móvil", "computadora" instead of "ordenador")
-- [ ] Reference LFPDPPP (Ley Federal de Protección de Datos Personales en Posesión de los Particulares - Mexico's data protection law)
+- [ ] Reference LFPDPPP (Ley Federal de Protección de Datos Personales en Posesión de los Particulares). Cite the **2025 law** (published 20 March 2025, in force 21 March 2025), which replaced the 2010 law and dissolved INAI; the authority is now the Secretaría Anticorrupción y Buen Gobierno. Do not cite INAI as the regulator.
 - [ ] Use $ or $ MXN for currency references
-- [ ] Reference common Mexican e-commerce and delivery platforms: Mercado Libre, Amazon México, Coppel, Walmart México, Rappi, Cornershop
+- [ ] Reference common Mexican e-commerce and delivery platforms: Mercado Libre, Amazon México, Coppel, Walmart México, Rappi
 - [ ] Mention Mexican payment methods: SPEI (instant bank transfers), OXXO Pay (extremely popular cash payment option)
 - [ ] Emphasize high local WhatsApp adoption (businesses using WhatsApp for sales, catalog browsing, and support)
 - [ ] WhatsApp-only content — never mention SMS OTP, DLT, or TRAI
@@ -429,7 +440,7 @@ The `hreflang` tags are auto-generated from the country folder. Google uses thes
 #### Indonesia GEO Checklist
 
 - [ ] Write in professional, standard Indonesian (Bahasa Indonesia) suitable for B2B tech and business audiences
-- [ ] Reference UU PDP (Undang-Undang Pelindungan Data Pribadi - Indonesia's Personal Data Protection Law)
+- [ ] Reference UU PDP (Undang-Undang Pelindungan Data Pribadi, Law 27/2022) and its implementing regulation GR 33/2026 (in force 16 January 2027: 3x24-hour breach notification, DPO triggers, consent must name third-party recipients, fines up to 2% of annual revenue)
 - [ ] Use Rp (IDR) for currency references
 - [ ] Reference popular Indonesian e-commerce, ride-hailing, and logistics platforms: Tokopedia, Shopee Indonesia, Bukalapak, Gojek, Grab Indonesia, J&T Express
 - [ ] Mention Indonesian payment channels: QRIS (unified QR code standard), GoPay, OVO, DANA, LinkAja, and virtual bank accounts (BCA, Mandiri, BNI)
@@ -460,7 +471,7 @@ The `hreflang` tags are auto-generated from the country folder. Google uses thes
 #### Nigeria GEO Checklist
 
 - [ ] Write in Nigerian English (en-NG) using British spelling conventions (e.g., "optimise", "categorise", "programme")
-- [ ] Reference NDPA (Nigeria Data Protection Act, 2023)
+- [ ] Reference NDPA (Nigeria Data Protection Act, 2023) and the NDPC General Application and Implementation Directive (GAID, effective 19 September 2025): express consent for direct marketing, 72-hour breach notification, annual Compliance Audit Return (next due 31 March 2027)
 - [ ] Use ₦ (NGN) for currency references
 - [ ] Reference local platforms and fintech integrations: Jumia Nigeria, Konga, Moniepoint, OPay, PiggyVest
 - [ ] Mention popular payment gateways: Paystack, Flutterwave, direct bank transfers (highly dominant in Nigeria), and USSD codes
@@ -554,6 +565,23 @@ The `hreflang` tags are auto-generated from the country folder. Google uses thes
 | 1,500–2,500 words | 4 | 8 |
 | Over 2,500 words | 6 | 12 |
 
+Two more rules, both enforced by `scripts/check-post.mjs`:
+
+- **One product-page link in the first 300 words.** `/otp-api`, `/dlt-free-otp`, `/pricing`, `/whatsapp` or `/auth-api` (with the country prefix outside India). Anchor it on a phrase already in the sentence, for example "send OTP [without DLT registration](/dlt-free-otp)".
+- **Relative paths only.** Never `https://startmessaging.com/...` for our own pages. The only absolute links to our domains are the sign-up CTAs on `app.startmessaging.com`, `waba.startmessaging.com` and `partners.startmessaging.com`.
+
+### Inbound Links (Required for Indexing)
+
+Outbound links from the new post are not enough. Google finds and ranks a page through links **to** it. In the October 2026 Search Console export, 367 of our 518 not-indexed pages were "Discovered, currently not indexed": Google knew the URL from the sitemap but never bothered to crawl it, because nothing on the site pointed at it with any weight.
+
+Before a new post goes live:
+
+1. Add its slug to the `relatedSlugs` of **two or three existing posts in the same cluster**, preferring the strongest ones (over 1,500 words, already indexed). That renders a card link at the bottom of each.
+2. Add **one contextual body link** to the new post from the cluster's pillar page, on a natural phrase. Example: the DLT pillar gets "the [annual header renewal](/blog/trai-sender-id-header-renewal-india) step" when the renewal post ships.
+3. If the post is a 2027 dated piece, link it from the matching 2026 post's intro as "the 2027 update".
+
+Only after those links exist, request indexing for the new URL in Search Console. A post with zero inbound links can wait months in "Discovered, not indexed".
+
 ### Priority Link Targets (link to these whenever naturally relevant)
 
 **Product pages (high priority):**
@@ -597,7 +625,7 @@ The `hreflang` tags are auto-generated from the country folder. Google uses thes
 * **Reference Authority Sources:** When discussing regulations or platform specifications, link directly to authoritative domains such as [TRAI](https://trai.gov.in), [Reserve Bank of India (RBI)](https://rbi.org.in), or [Meta Developer Docs](https://developers.facebook.com). 
 * **Build Trust:** Citing official specifications (like RFC standards or carrier APIs) establishes credibility with developers and CTOs.
 * **Keep It Relevant:** Maintain a limit of 1–3 high-authority external links per article. Do not link to direct competitor services.
-* **Open in New Tab:** Ensure external links open in a new browser tab to maintain user retention.
+* **Open in New Tab:** Not enforceable from Markdown today. The MDX pipeline has no `rehype-external-links` plugin, so plain `[text](https://...)` links open in the same tab. Do not write raw `<a target="_blank">` tags in posts to work around it; if the behaviour is wanted, add the plugin in `astro.config.mjs` once for the whole site.
 
 ### Internal Linking Examples
 For reference, study how internal linking is structured in these blog posts:
@@ -712,7 +740,9 @@ Don't drop the story after the first paragraph. Introduce a relatable character 
 **Example narrative thread for a comparison post:**
 > *Opening:* "Ankit's edtech startup was paying Twilio ₹0.45 per OTP. At 80,000 OTPs/month, that's ₹36,000 — for a startup burning runway."
 > *Mid-post (pricing section):* "At ₹0.25/OTP with StartMessaging, Ankit's monthly spend drops to ₹20,000 — saving ₹1.92 lakh annually."
-> *Closing:* "Ankit migrated in 3 hours using the Node.js SDK. The OTP flow his users experience? Identical. The line item on his AWS bill? Very different."
+> *Closing:* "Ankit migrated in 3 hours with two REST calls. The OTP flow his users experience? Identical. The line item on his AWS bill? Very different."
+>
+> (StartMessaging ships no SDKs. Never mention a Node.js, Python, PHP or Java SDK in stories or code; every example is a plain HTTP request.)
 
 #### 3. Build Curiosity and Tension Before Revealing Solutions
 
@@ -747,7 +777,9 @@ The final paragraph should do two things: (1) complete the narrative arc from th
 
 | ❌ Abrupt CTA | ✅ Story-Closed CTA |
 |---|---|
-| "To get started with OTP API, sign up at StartMessaging." | "Priya's OTP template? It went live in 4 minutes — no DLT portal, no 7-day wait. If your team is stuck in the same approval queue, you can start sending OTPs in under 5 minutes with StartMessaging's API. [Sign up here](https://app.startmessaging.com/register) — the first 100 OTPs are free." |
+| "To get started with OTP API, sign up at StartMessaging." | "Priya's OTP template? It went live in 4 minutes — no DLT portal, no 7-day wait. If your team is stuck in the same approval queue, you can start sending OTPs in under 5 minutes with StartMessaging's API. [Sign up here](https://app.startmessaging.com/register) and pay ₹0.25 per OTP, nothing else." |
+
+Do not promise free credits, free OTPs or trial allowances in a CTA unless the pricing page states them on the day you publish. Nothing on the site currently does.
 
 ### Storytelling Don'ts
 
@@ -863,8 +895,8 @@ The final paragraph should do two things: (1) complete the narrative arc from th
 After reviewing the existing blog corpus, these patterns were identified as problematic. **Do not reproduce them in new posts.**
 
 ### 🚫 Issue 1: Posts That Are Too Short (Under 800 Words)
-* **Status:** **FIXED**
-* **Details:** All listed stubs (`bulksms-vs-startmessaging.mdx`, `circuit-breaker-pattern-otp-services.mdx`, `otp-failed-attempt-lockout-strategies.mdx`, `should-you-hash-otp-in-database.mdx`, `clickatell-vs-startmessaging.mdx`, `kaleyra-vs-startmessaging.mdx`, and `solutions-infini-vs-startmessaging.mdx`) have been expanded to meet or exceed minimum word counts.
+* **Status:** **NOT FIXED. In progress (November 2026).**
+* **Details:** Seven stubs were expanded in October 2026, but the fence-aware audit on 2026-11-05 counted 119 India posts under 800 prose words and 72 under 300. The 40 `send-otp-*` framework tutorials average 188 prose words. The 18 industry `otp-*` stubs and most `*-fix` posts are 140 to 400 words. Plan: expand the framework tutorials in place (real search demand per framework); merge the industry and fix stubs into pillar posts with 301s so the URL count drops. Full list in the local `docs/seo-research-2026-11/01-blog-audit.md`.
 * **Future Reference:** Ensure all future posts adhere to the minimum word counts for their category.
 
 ### 🚫 Issue 2: FAQ Section Is a Fake Heading
@@ -878,18 +910,18 @@ After reviewing the existing blog corpus, these patterns were identified as prob
 * **Fix:** Use markdown tables by default. Only use HTML tables if you need complex spanning or custom classes.
 
 ### 🚫 Issue 4: Mixed `\r\n` Line Endings Causing Render Artifacts
-* **Status:** **PARTIALLY FIXED / FUTURE REFERENCE**
-* **Details:** Resolved in `what-is-otp.mdx` and all newly updated files. Remains as a future check for the remaining unedited legacy files.
-* **Fix:** Always save MDX files with Unix line endings (LF only). Configure your editor and `.editorconfig`.
+* **Status:** **FIXED repo-wide on 2026-11-06.**
+* **Details:** `scripts/fix-blog-hygiene.mjs --write` stripped the BOM from 140 files and normalised 218 files. 72 of them carried stray mid-sentence carriage returns from the JSX migration, which made git classify them as binary and hide their diffs.
+* **Fix:** Always save MDX files with Unix line endings (LF only) and no BOM. Run `node scripts/fix-blog-hygiene.mjs` (dry run) before committing; it reports zero when the tree is clean. The validator fails any post with a BOM or a carriage return.
 
-### 🚫 Issue 5: Brazil Blog Is Nearly Empty (Only 1 Post)
-* **Status:** **ONGOING / FUTURE REFERENCE**
-* **Details:** While the existing `whatsapp-business-api-guide.mdx` frontmatter has been fixed, writing more localized Portuguese content remains a target.
+### 🚫 Issue 5: Country Blogs Are Thin (7 to 8 Posts Each)
+* **Status:** **ONGOING**
+* **Details:** As of November 2026: Brazil 8, Mexico 7, Indonesia 7, UAE 7, Turkey 7, Nigeria 7. All are structurally sound (1,081 to 1,976 words, FAQ present). The gap is volume and the same seven missing topics in every market: local-currency rate card, Meta Tech Provider vs BSP, local data law, local payments and e-commerce integrations, the October 2026 billing change, verification with local documents, vertical playbooks. The per-market list is in the local `docs/seo-research-2026-11/04-new-blog-list.md` section 4.
 * **Fix:** Prioritise Brazil blog content. Target Portuguese keywords, WhatsApp use cases, LGPD compliance, Brazilian e-commerce platforms.
 
 ### 🚫 Issue 6: No `updatedAt` on Any Existing Posts
-* **Status:** **PARTIALLY FIXED / FUTURE REFERENCE**
-* **Details:** Added `updatedAt: "2026-06-15"` to the edited files; remaining unedited files should have this added when updated.
+* **Status:** **MOSTLY FIXED.** 242 of 267 posts carry `updatedAt` as of November 2026.
+* **Details:** `updatedAt` feeds the sitemap `lastmod` and the IndexNow submission, so bump it only when the content changed in a way a reader would notice. Bumping it on cosmetic edits trains Google to ignore it.
 * **Fix:** Add `updatedAt: "YYYY-MM-DD"` whenever you meaningfully update a post.
 
 ### 🚫 Issue 7: Some Posts Have Raw `tags` Field Instead of Schema-Compliant Frontmatter
@@ -910,7 +942,17 @@ After reviewing the existing blog corpus, these patterns were identified as prob
 ### 🚫 Issue 10: Escaped Backticks Inside Code Fences
 * **Status:** **PENDING**
 * **Details:** Some legacy posts migrated from JSX contain `` \` `` and `\${` inside fenced code blocks, which render as literal backslashes.
-* **Fix:** Remove the escapes when editing these posts. See "Code Fences in MDX" in §14.
+* **Fix:** Remove the escapes when editing these posts. See "Code Fences in MDX" in §14. The validator fails a post that still has them.
+
+### 🚫 Issue 11: Posts With No Internal Links in the Body
+* **Status:** **FIXED on 2026-11-06.**
+* **Details:** 24 posts had zero body links and 103 had fewer than three. Most used absolute `https://app.startmessaging.com` CTAs and nothing else. `scripts/add-internal-links.mjs` added 254 contextual links on phrases already in the prose. Four posts remain under three links (three short localized posts and `top-whatsapp-message-template-tips`).
+* **Fix:** Follow §10 for every new post, including the inbound-link rule.
+
+### 🚫 Issue 12: URL Changes That De-indexed Pages
+* **Status:** **Lesson recorded. See §19.**
+* **Details:** The indexed-page count fell from 199 to 153 between 19 September and 23 October 2026. The cause was our own URL changes (trailing-slash normalisation, 21 renamed docs and WhatsApp URLs, canonicalising 78 locale docs copies), not a Google penalty. Each change was correct on its own; together, on a crawl-starved domain, they removed pages faster than Google re-indexed the replacements.
+* **Fix:** Batch URL changes, never rename a published slug without a strong reason, never put a year in a slug, and request indexing of the replacement URLs the same day a redirect goes live.
 
 ---
 
@@ -1058,8 +1100,16 @@ AI agents must self-check against this list before finalising:
 [ ] Country-specific requirements (local currency, native context, regulations, languages) met?
 [ ] All internal links use relative paths with country-specific prefixes (e.g. /mx/docs/whatsapp/webhooks for Mexico) unless default routing is required?
 [ ] No raw `tags:` field in frontmatter?
-[ ] Line endings are LF (Unix)?
+[ ] Line endings are LF (Unix), no BOM?
+[ ] image: set and the file exists in src/assets/images/blog/ (scripts/generate-cover.mjs)?
+[ ] Slug has no year in it?
+[ ] At least one product-page link in the first 300 words?
+[ ] Inbound links added: slug placed in relatedSlugs of 2-3 existing posts, plus one body link from the pillar?
+[ ] No SDK mentions, no free-credit promises, no "coming soon" for WhatsApp?
+[ ] node scripts/check-post.mjs <country>/<slug> reports 0 FAIL?
 ```
+
+Run the validator last. It checks every mechanical item in this list and prints `ok`, `WARN` or `FAIL` per rule. A post with any `FAIL` is not ready.
 
 ---
 
@@ -1100,7 +1150,12 @@ Use this before every post goes live.
 - [ ] Internal links use relative paths, not absolute URLs, and include country-specific routing prefixes (e.g. /mx/docs/whatsapp/webhooks) for non-India posts
 - [ ] All internal links resolve (test them)
 - [ ] Tables use markdown syntax (not raw HTML) unless absolutely necessary
-- [ ] File saved with LF line endings
+- [ ] File saved with LF line endings and no BOM
+- [ ] Cover image generated (`node scripts/generate-cover.mjs <country>/<slug>`) and `image:` set
+- [ ] Slug contains no year
+- [ ] `node scripts/check-post.mjs <country>/<slug>` reports 0 FAIL
+- [ ] Inbound links: slug added to `relatedSlugs` of 2-3 existing posts and linked once from the pillar post
+- [ ] After deploy: URL requested for indexing in Google Search Console (IndexNow runs automatically on Vercel builds for same-day changes)
 
 ### Country/GEO
 
@@ -1144,6 +1199,13 @@ INDIA SPECIFICS:
   Regulations: TRAI, RBI, SEBI, IRDAI, DPDP Act
   Key differentiator: No DLT registration required
 
+IMAGE:          image: "/blog/images/<slug>.webp" — node scripts/generate-cover.mjs <country>/<slug>
+SLUG:           lowercase-hyphens, under 60 chars, NO YEAR, never renamed
+LINKS:          3-12 relative internal links | 1 product page in first 300 words
+                + INBOUND: relatedSlugs of 2-3 existing posts + 1 body link from the pillar
+YEAR:           "2027" in title and description from 1 Dec 2026 (see §18)
+VALIDATE:       node scripts/check-post.mjs <country>/<slug>  → 0 FAIL before publishing
+
 FORBIDDEN PHRASES:
   "In today's digital world" | "It is important to note"
   "In this guide, we will explore" | "X stands for [definition]"
@@ -1156,6 +1218,51 @@ FORBIDDEN IN FRONTMATTER:
   ogImage:      ← not in schema
   Any field not in content.config.ts schema
 ```
+
+---
+
+## 17. Cover Images
+
+Every new post gets a cover in the same visual language as the 35 hand-made covers already in `src/assets/images/blog/`: category pill, country chip with flag and year, large title, accent bar, three highlight lines, StartMessaging logo, and a themed illustration (phone with OTP boxes for SMS posts, chat bubbles and a template card for WhatsApp posts). Indigo palette for SMS and OTP, mint for WhatsApp, matching the site themes.
+
+```
+node scripts/generate-cover.mjs in/my-new-post
+node scripts/generate-cover.mjs br/meu-post --points "Ponto 1|Ponto 2|Ponto 3" --year 2027
+node scripts/generate-cover.mjs in/my-new-post --out preview.webp     # preview only
+```
+
+- Output: `src/assets/images/blog/<slug>.webp` (non-India posts are prefixed with the country code: `br-meu-post.webp`), 1536x1024, WebP.
+- The script sets `image: "/blog/images/<file>.webp"` in the frontmatter unless the post already has one or `--out` was used.
+- Highlight lines default to the post's first three H2 headings (FAQ excluded), clipped to 46 characters. Pass `--points` when the H2s are too long or not self-explanatory. Write the points in the post's language.
+- Theme is detected from the country folder and the title; pass `--theme sms` or `--theme whatsapp` to override.
+- Arabic (`ae/`) covers are mirrored (illustration left, right-aligned text) and rendered with IBM Plex Sans Arabic. The two font files live in `scripts/fonts/` (not committed); download `IBMPlexSansArabic-Regular.ttf` and `-Bold.ttf` from `github.com/google/fonts/tree/main/ofl/ibmplexsansarabic` on a new machine. The script says so if they are missing.
+- Card and phone labels in the illustration are localized per country folder (pt, es, id, tr, ar, en). Add a language to `CARD_TEXT` in the script before using it for a new market.
+- Run it after the post is final, because the highlight lines come from the headings. Re-run it if the title changes.
+- Do not regenerate covers for the existing 216 posts without one; they use the generated OG card and that is fine until they are expanded or merged.
+
+## 18. Year Dating Policy and Refresh Calendar
+
+Searchers add the next year to queries from December and the volume peaks January to March. Competitor research on 2026-11-05 found no 2027-dated pages in our categories, so being first matters.
+
+- **Title and description carry the year. The slug never does.** Refresh in place; the URL keeps its age and links.
+- **From 1 December 2026, every new time-sensitive post says "2027".** Pricing, "best of", regulation, trends, roundups.
+- **Refresh pass each December and January:** change "2026" to "2027" in the title, update the facts, bump `updatedAt`. The 14 existing slugs that contain "2026" are the exception: each gets a new year-free slug with a 301 from the old one, done in one batch so the redirect cost lands once.
+- **Dated posts are published four to eight weeks before the date** they target (INR billing cut-off 1 January 2027, Graph API v21 removal 21 January, new-account marketing cut-off 13 April, DPDP full obligations 13 May, Brazil BRL cut-off 30 June, Cloud API marketing sunset 13 October, government free messages end 31 December). Later than that and the post misses the search peak.
+- **"Best of" roundups** need a methodology section, a "last verified" date, and an honest StartMessaging row. Quarterly refresh.
+- The dated timeline with sources is in the local `docs/seo-research-2026-11/03-2027-timeline.md`. Verify any vendor-reported Meta figure against Meta's pricing page before publishing numbers.
+
+## 19. Indexing Rules Learned From Search Console
+
+Search Console export to 23 October 2026: 153 of 671 known pages indexed. Not indexed: 367 "Discovered, currently not indexed", 90 "Crawled, currently not indexed", 27 "Page with redirect", 13 "Duplicate, Google chose different canonical", 8 "Alternate page with proper canonical", 7 noindex, 4 not found. The indexed count had fallen from 199 on 19 September.
+
+What that means for writers:
+
+1. **Google is not crawling most of what we publish.** 367 pages were known and never fetched. New posts go into that queue unless something strong links to them. The inbound-link rule in §10 is not optional.
+2. **Thin pages get crawled and rejected.** 90 pages were fetched and left out. That is the under-800-word list. Expanding or merging them raises the whole domain's quality signal.
+3. **Fewer, stronger URLs beat more URLs.** Merge overlapping posts (the audit found ten cannibalising clusters: DLT, DPDP, voice OTP, SIM swap, passkeys, SEBI, TRAI, smishing, OTP fraud, WhatsApp pricing). One pillar per intent.
+4. **URL changes are expensive.** See Issue 12. Batch them, redirect them, and request re-indexing the same day.
+5. **Hold volume until the indexed line turns up.** Publish the dated pieces regardless, but scale to 8 to 12 posts a month only after Search Console shows the indexed count rising for two consecutive weeks.
+6. **Measure in Search Console, not in rankings.** Baseline 23 October 2026: 153 indexed, about 135 impressions a day. Targets: 250 indexed and 400 impressions a day by 31 January 2027; 400 and 1,500 by 30 April 2027.
 
 ---
 
