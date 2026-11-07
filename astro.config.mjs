@@ -12,6 +12,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 import mdx from '@astrojs/mdx';
 import remarkGfm from 'remark-gfm';
 import { remarkContentTokens } from './src/lib/content-tokens.mjs';
+import { ngRepeatsRoot } from './src/lib/ng-pages.mjs';
 
 /* ------------------------------------------------------------------ */
 /*  Content date map — built once at config-load time (sync fs reads) */
@@ -95,6 +96,10 @@ function buildContentDateMap() {
   readPages(pagesDir);
   readBlogs(blogDir);
 
+  // Meta rate table page (src/pages/whatsapp/meta-pricing.astro).
+  const metaRates = JSON.parse(readFileSync(resolve(__dirname, 'src/data/meta-rates.json'), 'utf-8'));
+  if (metaRates.updatedAt) dateMap.set('whatsapp/meta-pricing', metaRates.updatedAt);
+
   return dateMap;
 }
 
@@ -132,11 +137,24 @@ export default defineConfig({
     },
   },
 
+  markdown: {
+    shikiConfig: {
+      // Browser page translation must not rewrite code samples.
+      transformers: [{ pre(node) { node.properties.translate = 'no'; } }],
+    },
+  },
+
   integrations: [
     sitemap({
       // Country copies of the WhatsApp docs are English duplicates that point
       // their canonical at /docs/whatsapp/*, so only the canonical URL is listed.
-      filter: (page) => !/\/(br|mx|id|ae|tr|ng)\/docs\/whatsapp\//.test(page),
+      // Blog category listings are noindex, so they stay out of the sitemap too,
+      // as do /ng copies that canonicalise to the root page (src/lib/ng-pages.mjs).
+      filter: (page) => {
+        if (/\/(br|mx|id|ae|tr|ng)\/docs\/whatsapp\//.test(page) || /\/blog\/category\//.test(page)) return false;
+        const ng = /^https:\/\/startmessaging\.com\/ng\/(.+?)\/?$/.exec(page);
+        return !(ng && !ng[1].startsWith('blog') && ngRepeatsRoot(ng[1]));
+      },
       i18n: {
         defaultLocale: 'in',
         locales: {

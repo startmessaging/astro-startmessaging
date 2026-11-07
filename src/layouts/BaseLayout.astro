@@ -51,7 +51,8 @@ interface Props {
      */
     ogType?: 'website' | 'article';
     /**
-     * When true, outputs <meta name="robots" content="noindex, nofollow">.
+     * When true, outputs <meta name="robots" content="noindex, follow"> so the
+     * page stays out of the index but its links (e.g. to posts) are still followed.
      * Use on 404, category listing, and other non-indexable pages.
      */
     noindex?: boolean;
@@ -102,9 +103,15 @@ const canonicalURL = seo.canonical
 
 const siteOrigin = Astro.site?.origin ?? 'https://startmessaging.com';
 
+// Home and WhatsApp pages target English speakers worldwide: the root URL is
+// declared as generic `en` + x-default only, never as India-specific `en-IN`.
+const isGlobalEnglish =
+  slug === '' || slug === 'whatsapp' || slug.startsWith('whatsapp/') || slug.startsWith('docs/whatsapp/');
+
 // hreflang: region-specific alternates for every country this page is built for
 const hreflangLinks = pageCountries
   .filter((pc) => pc in COUNTRY_CONFIG)
+  .filter((pc) => !(isGlobalEnglish && pc === 'in'))
   .map((pc) => {
     const prefix = urlPrefix(pc as Country);
     const pagePath = slug ? `${prefix}/${slug}` : (prefix || '/');
@@ -144,9 +151,15 @@ for (const [langCode, ownerCountry] of genericLangOwner) {
   seenLanguages.add(langCode);
 }
 
-// x-default → India root (no prefix)
-const xDefaultPath = slug ? `/${slug}` : '/';
+// x-default → the India page when it exists; otherwise the first country this
+// page is built for (a country-only page must not point at a URL that 404s).
+const xDefaultPath = pageCountries.includes('in') || !hreflangLinks.length
+  ? (slug ? `/${slug}` : '/')
+  : new URL(hreflangLinks[0].href).pathname;
 const xDefaultHref = new URL(xDefaultPath, Astro.site).href;
+
+// A page canonicalised to another URL, or kept out of the index, is not an alternate of anything.
+const emitHreflang = canonicalURL.pathname === cleanPathname && !seo.noindex;
 
 const orgSchema = JSON.stringify(buildOrganization());
 const webSiteSchema = slug === '' ? JSON.stringify(buildWebSite()) : null;
@@ -157,7 +170,7 @@ const webPageSchema = JSON.stringify({
   name: title,
   description,
   url: canonicalURL.href,
-  inLanguage: HREFLANG[c] ?? lang,
+  inLanguage: (isGlobalEnglish && c === 'in') || langOverride ? lang : (HREFLANG[c] ?? lang),
 });
 
 // Normalize jsonLd to always be an array for consistent rendering
@@ -192,20 +205,20 @@ const themeScript = `(function(){try{var t=localStorage.getItem('sm-theme');if(t
     <meta name="description" content={description} />
     <link rel="canonical" href={canonicalURL} />
     <meta name="country" content={cfg?.code ?? 'IN'} />
-    {seo.noindex && <meta name="robots" content="noindex, nofollow" />}
+    {seo.noindex && <meta name="robots" content="noindex, follow" />}
     <meta name="naver-site-verification" content="c948ba4806a12c5ab88e34778b099965e0311ecb" />
     {seo.keywords && seo.keywords.length > 0 && (
       <meta name="keywords" content={seo.keywords.join(', ')} />
     )}
 
     <!-- hreflang alternates: region-specific + generic language fallbacks -->
-    {hreflangLinks.map((l) => (
+    {emitHreflang && hreflangLinks.map((l) => (
       <link rel="alternate" hreflang={l.hreflang} href={l.href} />
     ))}
-    {genericHreflangLinks.map((l) => (
+    {emitHreflang && genericHreflangLinks.map((l) => (
       <link rel="alternate" hreflang={l.hreflang} href={l.href} />
     ))}
-    <link rel="alternate" hreflang="x-default" href={xDefaultHref} />
+    {emitHreflang && <link rel="alternate" hreflang="x-default" href={xDefaultHref} />}
 
     <!-- Open Graph -->
     <meta property="og:type"        content={ogType} />
@@ -264,7 +277,7 @@ const themeScript = `(function(){try{var t=localStorage.getItem('sm-theme');if(t
     <Analytics />
     <SpeedInsights />
 
-    <!-- PostHog: product analytics + session replay + smref cold-email lead attribution.
+    <!-- PostHog: product analytics + smref cold-email lead attribution.
          Not deferred like Clarity — it must run before the visitor navigates away,
          and its loader is already async. -->
     <PostHog />

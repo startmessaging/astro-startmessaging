@@ -23,6 +23,7 @@ import { COUNTRY_CONFIG, hasSms, isIndia, type Country } from '@/config/countrie
 import { localizeUrl } from '@/lib/seo';
 import { replaceContentTokens as replaceTokens, WA_APP_URL, waSignupOpen, SIGNUP_URL_PATTERN } from '@/lib/constants';
 import chrome from '@/i18n/chrome.json';
+import { withUsd } from '@/lib/usd';
 
 const SMS_APP_PATTERN = /^https:\/\/app\.startmessaging\.com(?=\/|$)/;
 
@@ -61,10 +62,12 @@ const cfg = COUNTRY_CONFIG[country as Country];
 /**
  * Recursively resolves magic placeholder values and localizes URL props.
  * Handles nested objects and arrays so deeply-nested links are also covered.
+ * INR amounts in copy get an approximate US$ figure appended, except a plan's
+ * headline `price`, which PricingTabs annotates on its own line.
  */
-function localizeProps(obj: unknown): unknown {
+function localizeProps(obj: unknown, keepInr = false): unknown {
   if (obj === null || obj === undefined) return obj;
-  if (Array.isArray(obj)) return obj.map((item) => localizeProps(item));
+  if (Array.isArray(obj)) return obj.map((item) => localizeProps(item, keepInr));
   if (typeof obj === 'object') {
     return toContactSales(Object.fromEntries(
       Object.entries(obj as Record<string, unknown>).map(([k, v]) => {
@@ -82,10 +85,10 @@ function localizeProps(obj: unknown): unknown {
           return [k, localizeUrl(url, country as Country)];
         }
 
-        if (typeof v === 'string') return [k, replaceTokens(v)];
+        if (typeof v === 'string') return [k, keepInr || k === 'price' ? replaceTokens(v) : withUsd(replaceTokens(v))];
 
         // Recurse into nested objects/arrays
-        if (typeof v === 'object') return [k, localizeProps(v)];
+        if (typeof v === 'object') return [k, localizeProps(v, keepInr || k === 'price')];
 
         return [k, v];
       })

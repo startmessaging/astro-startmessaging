@@ -17,10 +17,12 @@ export function buildOrganization() {
     '@type': 'Organization',
     name: ORG_NAME,
     url: SITE,
-    logo: `${SITE}/favicon.svg`,
+    logo: `${SITE}/icons/icon-512.png`,
     sameAs: [
       'https://twitter.com/startmessaging',
       'https://linkedin.com/company/startmessaging',
+      'https://youtube.com/@startmessaging',
+      'https://instagram.com/startmessaging',
     ],
     founder: [
       {
@@ -171,6 +173,36 @@ export function buildSoftwareApplication() {
       'WhatsApp CRM on the official WhatsApp Business Platform (campaigns, shared team inbox, chatbot flows, REST API) and SMS OTP platform for India.',
     url: SITE,
     provider: { '@type': 'Organization', name: ORG_NAME, url: SITE },
+    featureList: [
+      'Shared team inbox',
+      'WhatsApp campaigns and broadcasts',
+      'No-code chatbot flows',
+      'CRM with tags and sales pipeline',
+      'WhatsApp template builder',
+      'WhatsApp Forms (Meta Flows)',
+      'Click-to-WhatsApp ad attribution',
+      'REST API with signed webhooks',
+    ],
+    // WhatsApp CRM plans, monthly, GST included. Meta bills message charges separately.
+    offers: [
+      { name: 'Developer Free', price: '0' },
+      { name: 'Developer', price: '100' },
+      { name: 'Team', price: '999' },
+      { name: 'Business', price: '2999' },
+    ].map((o) => ({
+      '@type': 'Offer',
+      name: o.name,
+      price: o.price,
+      priceCurrency: 'INR',
+      url: `${SITE}/pricing`,
+      priceSpecification: {
+        '@type': 'UnitPriceSpecification',
+        price: o.price,
+        priceCurrency: 'INR',
+        unitCode: 'MON',
+        valueAddedTaxIncluded: true,
+      },
+    })),
   };
 }
 

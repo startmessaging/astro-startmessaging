@@ -7,8 +7,9 @@ import { getCollection } from 'astro:content';
 import MarketingLayout from '@/layouts/MarketingLayout.astro';
 import ComponentRenderer from '@/components/ComponentRenderer.astro';
 import { ALL_COUNTRIES, DEFAULT_COUNTRY, type Country } from '@/config/countries';
-import { buildService, buildContactPage, buildBreadcrumbs } from '@/lib/jsonld';
+import { buildService, buildContactPage, buildBreadcrumbs, buildSoftwareApplication } from '@/lib/jsonld';
 import { r } from '@/i18n/r';
+import { ngRepeatsRoot } from '@/lib/ng-pages.mjs';
 
 export async function getStaticPaths() {
   const pages = await getCollection('pages');
@@ -57,16 +58,24 @@ if (isServicePage) {
 // the section-level gate, so an India-only FAQ leaked its questions into the
 // structured data of all six other countries.
 
-// 2b. BreadcrumbList for WhatsApp pages: Home > WhatsApp > page
-if (slug === 'whatsapp' || slug.startsWith('whatsapp/')) {
-  const home = `https://startmessaging.com/${country}/`;
-  const crumbs = [{ name: 'StartMessaging', url: home }, { name: 'WhatsApp', url: `${home}whatsapp` }];
-  if (slug !== 'whatsapp') {
-    const name = String(r(page.data.seo.title, country as Country)).replace(/\s*[|—–-]\s*StartMessaging\s*$/, '');
-    crumbs.push({ name, url: `${home}${slug}` });
-  }
+// 2b. BreadcrumbList: Home > each parent page built for this country > this page
+if (slug) {
+  const allPages = await getCollection('pages');
+  const base = `https://startmessaging.com/${country}`;
+  const crumbs = [{ name: 'StartMessaging', url: base }];
+  const parts = slug.split('/');
+  parts.forEach((_, i) => {
+    const path = parts.slice(0, i + 1).join('/');
+    const p = allPages.find((x) => x.id === path || x.id === `${path}/index`);
+    if (!p || !((p.data.countries ?? ALL_COUNTRIES) as string[]).includes(country)) return;
+    const name = path === 'whatsapp' ? 'WhatsApp' : String(r(p.data.seo.title, country as Country)).split(/\s+[|—–]\s+/)[0];
+    crumbs.push({ name, url: `${base}/${path}` });
+  });
   schemas.push(buildBreadcrumbs(crumbs));
 }
+
+// 2c. SoftwareApplication with plan offers on the pricing page and WhatsApp hub
+if (slug === 'pricing' || slug === 'whatsapp') schemas.push(buildSoftwareApplication());
 
 // 3. ContactPage schema for contact page
 if (slug === 'contact') {
@@ -82,16 +91,22 @@ if (slug === 'contact') {
 // 4. No Product/Offer schema on the pricing page: WhatsApp plan prices are not
 // published yet, so there is no price to put in structured data.
 
+// /ng copies of root pages are not alternates (see src/lib/ng-pages.mjs).
+const hreflangCountries = ngRepeatsRoot(slug)
+  ? (pageCountries as string[]).filter((c) => c !== 'ng')
+  : pageCountries;
+
 const seoWithSchema = {
   ...page.data.seo,
   jsonLd: schemas.length > 0 ? schemas : undefined,
+  ...(country === 'ng' && ngRepeatsRoot(slug) ? { canonical: `/${slug}` } : {}),
 };
 ---
 
 <MarketingLayout
   seo={seoWithSchema}
   country={country}
-  pageCountries={pageCountries}
+  pageCountries={hreflangCountries}
   slug={slug}
   theme={pageTheme}
 >

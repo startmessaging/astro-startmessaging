@@ -1,10 +1,10 @@
 ---
 /**
- * PostHog — product analytics + session replay, rendered on every page via BaseLayout.
+ * PostHog — product analytics, rendered on every page via BaseLayout. Session
+ * recording is off; Microsoft Clarity records the site.
  *
  * Cold-email lead attribution: prospects land on /?smref=<leadId> and are identified
- * as PostHog person `lead_<leadId>` so their pageviews and session replays attach to
- * that lead.
+ * as PostHog person `lead_<leadId>` so their pageviews and events attach to that lead.
  *
  * Env is inlined at build time (static site): PUBLIC_POSTHOG_KEY set in the Vercel
  * project env. Empty key = PostHog disabled (local/dev builds without env).
@@ -48,14 +48,36 @@ const posthogHost = import.meta.env.PUBLIC_POSTHOG_HOST ?? 'https://us.i.posthog
       return 'development';
     }
 
+    var PH_COUNTRIES = ['br', 'mx', 'id', 'ae', 'tr', 'ng'];
+    var SMS_PATHS = /^\/(?:[a-z]{2}\/)?(sms|auth-api|otp-api|bulk-otp-api|dlt-free-otp|send-otp-without-dlt|docs\/(sms|auth-api))(\/|$)/;
+
+    // Every event carries product (sms | whatsapp | general) and country, derived from
+    // the URL, so funnels and dashboards split per product without per-event wiring.
+    function phContext(pathname) {
+      var seg = pathname.split('/')[1];
+      var country = PH_COUNTRIES.indexOf(seg) > -1 ? seg : 'in';
+      var product = /^\/(?:[a-z]{2}\/)?(docs\/)?whatsapp(\/|$)/.test(pathname)
+        ? 'whatsapp'
+        : SMS_PATHS.test(pathname)
+          ? 'sms'
+          : 'general';
+      return { product: product, country: country };
+    }
+
     posthog.init(posthogKey, {
       api_host: posthogHost,
       defaults: '2025-05-24', // history_change pageviews — ClientRouter soft-navs tracked automatically
       person_profiles: 'identified_only',
+      cross_subdomain_cookie: true, // share identity with waba./app.startmessaging.com
       custom_campaign_params: ['smref'],
-      session_recording: { maskAllInputs: true },
+      disable_session_recording: true, // Clarity records the site
       before_send: function (event) {
-        if (event) event.properties.environment = phEnvironment(location.hostname);
+        if (event) {
+          var ctx = phContext(location.pathname);
+          event.properties.environment = phEnvironment(location.hostname);
+          event.properties.product = ctx.product;
+          event.properties.country = ctx.country;
+        }
         return event;
       },
       loaded: function (ph) {
@@ -69,5 +91,105 @@ const posthogHost = import.meta.env.PUBLIC_POSTHOG_HOST ?? 'https://us.i.posthog
         }
       },
     });
+
+    // Where on the site this is: drives "which content brings signups".
+    function phContentType(pathname) {
+      var seg = pathname.split('/').filter(Boolean);
+      if (PH_COUNTRIES.indexOf(seg[0]) > -1 || /^[a-z]{2}$/.test(seg[0] || '')) seg.shift();
+      var first = seg[0] || '';
+      if (!first) return 'home';
+      if (first === 'blog') return seg.length > 1 ? 'blog_post' : 'blog_index';
+      if (first === 'docs') return 'docs';
+      if (first === 'pricing') return 'pricing';
+      if (first === 'use-cases') return 'use_case';
+      if (/(^|-)(vs|alternative|alternatives)(-|$)/.test(seg.join('-'))) return 'comparison';
+      return 'landing';
+    }
+
+    // Which part of the page the CTA sat in: header, footer, or the nearest section.
+    function phCtaLocation(el) {
+      var explicit = el.closest('[data-cta-location]');
+      if (explicit) return explicit.getAttribute('data-cta-location');
+      if (el.closest('#main-header')) return 'header';
+      if (el.closest('#main-footer')) return 'footer';
+      if (el.closest('[data-plan]')) return 'pricing_card';
+      var section = el.closest('section');
+      if (section) {
+        var label = section.id || section.getAttribute('data-section') || '';
+        var all = Array.prototype.slice.call(document.querySelectorAll('main section'));
+        return label || 'section_' + (all.indexOf(section) + 1);
+      }
+      return 'body';
+    }
+
+    // Conversion clicks. One delegated listener survives ClientRouter soft navigations.
+    // Signup targets match SIGNUP_URL_PATTERN in src/lib/content-tokens.mjs; the app
+    // host tells the product apart (waba. = whatsapp, app. = sms).
+    document.addEventListener('click', function (e) {
+      var a = e.target && e.target.closest && e.target.closest('a[href]');
+      if (!a) return;
+      var url;
+      try {
+        url = new URL(a.href, location.href);
+      } catch (_) {
+        return;
+      }
+      var path = url.pathname.replace(/\/$/, '');
+      var props = {
+        href: url.href,
+        link_text: (a.textContent || '').trim().slice(0, 80),
+        page_path: location.pathname,
+        content_type: phContentType(location.pathname),
+        cta_location: phCtaLocation(a),
+      };
+      var card = a.closest('[data-plan]');
+      if (card) props.plan = card.getAttribute('data-plan');
+      if (/^(waba|app)\.startmessaging\.com$/.test(url.hostname) && path === '/signup') {
+        props.target_product = url.hostname.startsWith('waba') ? 'whatsapp' : 'sms';
+        posthog.capture('cta_signup_click', props);
+        if (card) posthog.capture('pricing_plan_click', props);
+      } else if (url.origin === location.origin && /(^|\/)contact$/.test(path)) {
+        posthog.capture('cta_contact_click', props);
+        if (card) posthog.capture('pricing_plan_click', props);
+      }
+    });
+
+    // Read depth on blog posts: 50% and 90% once each per page view. Lets us tell a
+    // post people finish from one they bounce off before the signup click.
+    (function () {
+      var fired = {};
+      var lastPath = '';
+      var queued = false;
+      window.addEventListener(
+        'scroll',
+        function () {
+          if (queued) return;
+          queued = true;
+          requestAnimationFrame(function () {
+            queued = false;
+            checkDepth();
+          });
+        },
+        { passive: true },
+      );
+      function checkDepth() {
+        var path = location.pathname;
+        if (path !== lastPath) {
+          lastPath = path;
+          fired = {};
+        }
+        if (phContentType(path) !== 'blog_post') return;
+        var doc = document.documentElement;
+        var max = doc.scrollHeight - window.innerHeight;
+        if (max <= 0) return;
+        var pct = (window.scrollY / max) * 100;
+        [50, 90].forEach(function (mark) {
+          if (pct >= mark && !fired[mark]) {
+            fired[mark] = true;
+            posthog.capture('blog_read_depth', { page_path: path, depth: mark });
+          }
+        });
+      }
+    })();
   }
 </script>
