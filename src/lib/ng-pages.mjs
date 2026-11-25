@@ -9,6 +9,7 @@
  */
 export const NG_OWN_PAGES = [
   'pricing',
+  'get-started',
   'partners',
   'privacy-policy',
   'refund-policy',

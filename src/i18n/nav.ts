@@ -8,6 +8,7 @@
  */
 import { type Country, hasSms, urlPrefix } from '@/config/countries';
 import { t } from './t';
+import { WA_LOGIN_URL, SMS_APP_URL } from '@/lib/content-tokens.mjs';
 
 export interface NavItem {
   key: string;
@@ -61,6 +62,7 @@ export function getFooterColumns(country: Country): FooterColumn[] {
 
   // Column 1: Products
   const productLinks: FooterLink[] = [
+    { label: t('nav.getStarted', country), href: `${prefix}/get-started` },
     { label: t('nav.whatsapp', country), href: `${prefix}/whatsapp` },
   ];
   if (hasSms(country)) {
@@ -70,8 +72,13 @@ export function getFooterColumns(country: Country): FooterColumn[] {
   productLinks.push(
     { label: t('nav.features', country), href: `${prefix}/features` },
     { label: t('nav.pricing', country), href: `${prefix}/pricing` },
-    { label: t('footer.limits', country), href: `${prefix}/limits` }
+    { label: t('footer.limits', country), href: `${prefix}/limits` },
+    // Login is not in the header (one Get Started CTA there); existing users find it here.
+    { label: t('footer.loginWhatsapp', country), href: WA_LOGIN_URL },
   );
+  if (hasSms(country)) {
+    productLinks.push({ label: t('footer.loginSms', country), href: SMS_APP_URL });
+  }
   cols.push({ heading: t('footer.product', country), links: productLinks });
 
   // Column 2: WhatsApp Business

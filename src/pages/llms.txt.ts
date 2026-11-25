@@ -100,6 +100,7 @@ StartMessaging is a Meta Tech Provider. Its WhatsApp CRM runs on the official Wh
 - [WhatsApp Developer API](${siteUrl}whatsapp/api)
 - [WhatsApp API Developer Plan (API-only, free to start)](${siteUrl}whatsapp/developer)
 - [SMS](${siteUrl}sms)
+- [Get Started (choose WhatsApp or SMS)](${siteUrl}get-started)
 - [Blog](${siteUrl}blog)
 - [Contact](${siteUrl}contact)
 
