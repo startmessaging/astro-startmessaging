@@ -18,10 +18,14 @@ import { resolve } from 'node:path';
 
 const PREVIEW = process.env.SHOW_SCHEDULED === '1' || process.argv.includes('dev');
 
+// Frontmatter dates parse as 00:00 UTC. A post goes live at 09:00 IST on its
+// date, which is 03:30 UTC, the same time the publish workflow runs.
+const GO_LIVE_OFFSET_MS = (3 * 60 + 30) * 60 * 1000;
+
 /** True when a post dated `publishedAt` should be on the site at `now`. */
 export function isLive(publishedAt, now = new Date()) {
   if (PREVIEW) return true;
-  return new Date(publishedAt).getTime() <= now.getTime();
+  return new Date(publishedAt).getTime() + GO_LIVE_OFFSET_MS <= now.getTime();
 }
 
 /**
