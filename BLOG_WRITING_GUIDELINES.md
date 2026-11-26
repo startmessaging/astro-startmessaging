@@ -118,7 +118,7 @@ publishedAt: "YYYY-MM-DD"
 updatedAt: "YYYY-MM-DD"           # Add whenever you meaningfully update the post
 category: "guides"                # Must be one of: tutorials | guides | comparisons | compliance | use-cases | business
 country: "in"                     # Must match the folder: in | br | mx | id | ae | tr | ng
-author: "StartMessaging Team"
+author: "Madhav Dadhich"          # A named author from src/lib/authors.ts, or "StartMessaging Team"
 keywords:
   - "primary keyword phrase"      # 6–10 keywords max. All lowercase. Natural phrases, not single words.
   - "secondary keyword phrase"
@@ -138,6 +138,8 @@ canonicalCountry: "in"           # ONLY add this if this post is a DUPLICATE sha
 - `title`: 50–65 characters. Include the year if writing a "best of" or annual guide (e.g., "2026"). Never wrap in `#` — Astro uses this as the document H1.
 - `description`: Precisely 150–160 characters. Count them. Use a tool. Do not exceed 160 — Google truncates.
 - `keywords`: 6–10 phrases maximum. Prioritise long-tail, conversational phrases over single words. First keyword = primary keyword (matches title intent). No keyword duplication across `title`, `description`, and `keywords`.
+- `publishedAt`: Doubles as the schedule. A post dated in the future is not built: no page, no blog-index or category card, no feed or sitemap entry, and links to it from other posts render as plain text until it is live (`src/lib/scheduled.mjs`). Commit it whenever it is ready; `.github/workflows/publish-scheduled-posts.yml` rebuilds production at 09:00 IST on the day a post is dated. Cadence is three a week (Monday, Wednesday, Friday). Set `updatedAt` to the same date so IndexNow submits the URL on publish day. `astro dev` shows scheduled posts; `SHOW_SCHEDULED=1 npm run build` includes them in a local build.
+- `author`: From 26 November 2026 new posts carry a named byline: `"Madhav Dadhich"` (Founder) for product, engineering and tutorial posts, `"Bhanu Prakash Mahant"` (Co-founder) for business, compliance and market posts. The name must match a key in `src/lib/authors.ts` exactly; that file supplies the role shown under the name and the `jobTitle` in the Article schema. Older posts keep `"StartMessaging Team"`.
 - `category`: Only the six allowed enum values. `tutorials` = code walk-throughs. `guides` = conceptual explanations. `comparisons` = vs posts. `compliance` = regulatory content. `use-cases` = industry applications. `business` = strategy, cost, ROI.
 - `relatedSlugs`: Must be real, existing slugs in the same country folder. Verify before adding.
 - `canonicalCountry`: Only add if this exact post content is duplicated. Points to the master copy's country folder.

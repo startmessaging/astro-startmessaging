@@ -3,12 +3,12 @@
  * Per ASTRO_COUNTRY_PLAN.md §9.
  */
 import type { APIRoute } from 'astro';
-import { getCollection } from 'astro:content';
+import { getPublishedPosts } from '@/lib/blog';
 
 export const prerender = true;
 
 export const GET: APIRoute = async ({ site }) => {
-  const posts = await getCollection('blog');
+  const posts = await getPublishedPosts();
   const siteUrl = site?.href ?? 'https://startmessaging.com';
 
   const sortedPosts = posts

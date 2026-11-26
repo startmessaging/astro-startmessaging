@@ -5,12 +5,12 @@
  */
 import rss from '@astrojs/rss';
 import type { APIContext } from 'astro';
-import { getCollection } from 'astro:content';
+import { getPublishedPosts } from '@/lib/blog';
 
 export const prerender = true;
 
 export async function GET(context: APIContext) {
-  const posts = await getCollection('blog');
+  const posts = await getPublishedPosts();
   
   // Sort by date (newest first) and take top 50
   const sortedPosts = posts

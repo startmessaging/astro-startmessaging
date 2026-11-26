@@ -1,0 +1,54 @@
+name: Publish scheduled blog posts
+
+# A blog post with a future `publishedAt` is left out of the build
+# (src/lib/scheduled.mjs). This workflow runs every morning and, when a post is
+# dated today, asks Vercel to rebuild production so the post goes live.
+#
+# Setup, once:
+#   1. Vercel > Project > Settings > Git > Deploy Hooks: create a hook for the
+#      production branch (main) and copy its URL.
+#   2. GitHub > Settings > Secrets and variables > Actions: add the URL as the
+#      repository secret VERCEL_DEPLOY_HOOK.
+
+on:
+  schedule:
+    # 03:30 UTC = 09:00 IST, every day. GitHub can start a scheduled run a few
+    # minutes late.
+    - cron: '30 3 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Rebuild even if no post is dated today'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find posts dated today (IST)
+        id: due
+        run: |
+          today=$(TZ=Asia/Kolkata date +%F)
+          due=$(grep -rlE "^publishedAt:[[:space:]]*\"?${today}\"?[[:space:]]*$" src/content/blog || true)
+          echo "today=${today}" >> "$GITHUB_OUTPUT"
+          echo "count=$(printf '%s' "$due" | grep -c . || true)" >> "$GITHUB_OUTPUT"
+          echo "Posts dated ${today}:"
+          echo "${due:-none}"
+
+      - name: Trigger Vercel production build
+        if: steps.due.outputs.count != '0' || inputs.force == true
+        env:
+          VERCEL_DEPLOY_HOOK: ${{ secrets.VERCEL_DEPLOY_HOOK }}
+        run: |
+          if [ -z "$VERCEL_DEPLOY_HOOK" ]; then
+            echo "::error::Repository secret VERCEL_DEPLOY_HOOK is not set"
+            exit 1
+          fi
+          curl --fail --silent --show-error -X POST "$VERCEL_DEPLOY_HOOK"
+          echo "Build triggered for ${{ steps.due.outputs.today }}"

@@ -13,6 +13,7 @@ import mdx from '@astrojs/mdx';
 import remarkGfm from 'remark-gfm';
 import { remarkContentTokens } from './src/lib/content-tokens.mjs';
 import { ngRepeatsRoot } from './src/lib/ng-pages.mjs';
+import { scheduledBlogPaths, remarkUnlinkScheduled } from './src/lib/scheduled.mjs';
 
 /* ------------------------------------------------------------------ */
 /*  Content date map — built once at config-load time (sync fs reads) */
@@ -104,6 +105,10 @@ function buildContentDateMap() {
 }
 
 const contentDateMap = buildContentDateMap();
+
+// Posts with a future publishedAt: not built, and links to them render as plain text.
+const scheduledPosts = scheduledBlogPaths(resolve(__dirname, 'src/content/blog'));
+if (scheduledPosts.size) console.log(`🗓️  ${scheduledPosts.size} scheduled post(s) held back: ${[...scheduledPosts].join(', ')}`);
 const todayStr = new Date().toISOString().split('T')[0];
 const todayCount = [...contentDateMap.values()].filter((d) => d === todayStr).length;
 console.log(`📅 Content date map: ${contentDateMap.size} URLs mapped, ${todayCount} modified today (${todayStr})`);
@@ -186,7 +191,7 @@ export default defineConfig({
         return item;
       },
     }),
-    mdx({ remarkPlugins: [remarkGfm, remarkContentTokens] }),
+    mdx({ remarkPlugins: [remarkGfm, remarkContentTokens, remarkUnlinkScheduled(scheduledPosts)] }),
     // IndexNow: submit only URLs whose content was modified today
     {
       name: 'indexnow-submit',

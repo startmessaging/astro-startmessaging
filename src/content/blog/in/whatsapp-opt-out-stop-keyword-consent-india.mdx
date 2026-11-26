@@ -1,0 +1,155 @@
+---
+title: "WhatsApp Opt-Out in India: STOP Keywords, Consent and DPDP Rules"
+description: "WhatsApp opt-out handling for Indian businesses: STOP keywords, consent records, the in-app marketing switch and what the DPDP Act expects from May 2027."
+publishedAt: "2026-12-11"
+updatedAt: "2026-12-11"
+category: "compliance"
+country: "in"
+author: "Bhanu Prakash Mahant"
+keywords:
+  - "whatsapp opt-out"
+  - "whatsapp stop keyword unsubscribe"
+  - "whatsapp consent management india"
+  - "dpdp act whatsapp marketing consent"
+  - "whatsapp opt in opt out rules business api"
+  - "withdraw consent whatsapp marketing"
+  - "whatsapp marketing consent record"
+  - "error 131050 whatsapp marketing stopped"
+relatedSlugs:
+  - "dpdp-deadline-checklist-otp-sms-whatsapp"
+  - "whatsapp-broadcast-without-ban-quality-rating"
+  - "dpdp-consent-managers-apps-phone-numbers"
+  - "whatsapp-template-rejected-reasons-fix"
+image: "/blog/images/whatsapp-opt-out-stop-keyword-consent-india.webp"
+featured: false
+---
+
+Faisal runs a 14-outlet pharmacy chain in Hyderabad. His team sends refill reminders and monthly health-camp offers on WhatsApp to about 31,000 customers, and until this autumn nobody had asked how a WhatsApp opt-out should work. In September a customer walked into the Banjara Hills outlet, held up her phone and said she had typed STOP three times since July and was still getting the offers. She was right. The pharmacy's old provider had no keyword handling; "STOP" arrived in a shared inbox, an agent replied "Noted, ma'am", and nothing changed in the campaign list. A fortnight later the same customer's number came back into the system through a billing-software sync, flagged as a fresh contact. Her WhatsApp opt-out had been acknowledged three times and honoured zero times.
+
+Before 2027 that was a customer-service failure and a risk to the number's quality rating. From May 2027, when the DPDP Act's main obligations begin to apply, it is also a legal exposure: continuing to send marketing after consent is withdrawn, with no record to show otherwise. This guide covers how opt-out should work on the [WhatsApp Business Platform](/whatsapp), what Meta's policy and Indian law each require, and how to build a consent record that holds up when someone asks for it. It is informational content, not legal advice; consult a lawyer for your specific situation.
+
+## Two Sets of Rules: Meta's Policy and Indian Law
+
+A business messaging customers on WhatsApp in India answers to two rulebooks at once, and they overlap without being identical.
+
+**Meta's WhatsApp Business Messaging Policy** is a contract condition. It requires that you have an opt-in before you message someone, and that you respect every request to stop, whether the person makes it on WhatsApp or anywhere else. Meta's [business policy page](https://business.whatsapp.com/policy) sets this out. The penalty is commercial: recipients who cannot stop your messages block and report you, your quality rating falls, templates get paused, and persistent violations can restrict or disable the WhatsApp Business Account.
+
+**The Digital Personal Data Protection Act, 2023**, with the DPDP Rules notified in 2025, is law. A phone number is personal data, and using it to send marketing is processing that needs a lawful basis, which for promotions means consent. Section 6 of the Act requires consent to be free, specific, informed, unconditional and unambiguous, given by a clear affirmative action. It gives the person the right to withdraw consent at any time, and says withdrawing must be as easy as giving it. After withdrawal the business must stop processing within a reasonable time. And if there is a dispute, the burden of proving that consent was given lies on the business. The Act's substantive obligations commence in May 2027; the [DPDP checklist for OTP, SMS and WhatsApp senders](/blog/dpdp-deadline-checklist-otp-sms-whatsapp) has the dated timeline.
+
+One thing that does not apply: TRAI's DND registry and the TCCCPR rules govern SMS and voice calls over telecom networks, not WhatsApp, which is an internet service. A customer registered on DND is not automatically opted out of your WhatsApp messages. That is not a loophole. DPDP consent still applies, and a customer who went to the trouble of registering on DND is telling you something about how they feel regarding promotions.
+
+### What "as easy as giving it" means on WhatsApp
+
+If a customer opted in by ticking a box at checkout or sending "Hi" to your number, then opting out cannot require an email to a grievance officer, a call to a helpline between 10 and 6, or logging in to an account they forgot they had. The fair equivalent of a one-tap opt-in is a one-word reply. That is the practical case for keyword handling: it is the cheapest way to make withdrawal as easy as consent.
+
+## How STOP Keyword Handling Should Work
+
+A keyword opt-out has four parts, and Faisal's old setup had none of them.
+
+**Recognition.** The system must recognise an opt-out without a human reading it. In StartMessaging a contact is opted out when their whole message is one of: STOP, UNSUBSCRIBE, OPT OUT, OPTOUT, CANCEL, रुको or بند. Case and surrounding spaces do not matter. Requiring the whole message to be the keyword is deliberate: "please stop sending me the wrong medicine" is a complaint for an agent, not an unsubscribe.
+
+**Confirmation.** The customer gets an automatic reply confirming they are opted out and telling them how to come back. This closes the loop for the person and gives you a timestamped message in the thread as part of your record.
+
+**Enforcement.** This is the part that failed in Hyderabad. An opted-out contact cannot be selected for a campaign, and anyone who opts out after a campaign is queued is skipped when their turn comes. An API send to an opted-out number is refused with `422 CONTACT_OPTED_OUT`. The block is on the send itself, so it does not depend on anyone remembering to update a spreadsheet.
+
+**Re-entry.** A person can change their mind. Sending START, SUBSCRIBE, OPT IN or OPTIN opts them back in. Nothing else should, which the next section explains.
+
+Tell customers the keyword exists. A marketing template should end with a line such as "Reply STOP to unsubscribe". The StartMessaging template builder warns when a Marketing template has no opt-out line. Meta may approve a template without one, but recipients who see no exit reach for Block, and a block costs you far more than an unsubscribe.
+
+## The Opt-Out Must Belong to the Number
+
+The pharmacy's second failure was the sync. Billing software pushed the customer's record back in, the CRM treated it as new, and "new" meant "opted in".
+
+Three design rules prevent this, and they are worth checking in any tool you evaluate.
+
+First, an opt-out is stored against the phone number, not only against the contact record. In StartMessaging, deleting a contact does not delete the opt-out. If the same number is created again by an API call, a CSV import or the customer writing in, it starts opted out.
+
+Second, a routine sync must never be able to opt someone back in. `POST /api/v1/contacts` applies `optedIn: false` to a number you already have, and ignores `optedIn: true`. An order export that carries a default "true" in every row cannot overwrite a customer's STOP.
+
+Third, lifting an opt-out requires a deliberate act: the customer sends START, or your system records a real, fresh opt-in with a `PATCH` and `optedIn: true`. The second route exists because consent can be collected elsewhere, for example a customer who re-subscribes at the counter by scanning a QR code. Use it only when you can show that event happened.
+
+When someone withdraws consent somewhere other than WhatsApp, on a call, by email, at an outlet, record it the same day. The request below opts a number out; the `+` in the phone number is URL-encoded as `%2B`.
+
+```bash
+curl -X PATCH "https://waba-api.startmessaging.com/api/v1/contacts/%2B919812345678" \
+  -H "Authorization: Bearer sm_live_your_api_key" \
+  -H "Content-Type: application/json" \
+  -d '{ "optedIn": false }'
+```
+
+From that moment campaigns skip the number and API sends to it are refused. If your own CRM or billing system keeps a marketing flag, subscribe to the `contact.opted_out` webhook so a STOP typed on WhatsApp reaches those systems too. Withdrawal of consent for WhatsApp marketing should not leave the same person receiving promotional SMS or email from a system that never heard about it. The [contacts documentation](/docs/whatsapp/contacts) describes the fields and the webhook payload.
+
+## The Marketing Switch Inside WhatsApp Is a Different Thing
+
+WhatsApp gives users their own control: from the chat, a customer can choose to stop receiving marketing messages from a business. Teams often assume this is the same as STOP. It is not, and treating them alike causes mistakes in both directions.
+
+| | Replies STOP | Turns off marketing in WhatsApp |
+|---|---|---|
+| Who records it | Your system | Meta |
+| Scope | All business-initiated messages from your workspace | Marketing templates only |
+| Utility and authentication templates | Refused | Still delivered |
+| Your contact's `optedIn` | Becomes `false` | Unchanged |
+| `contact.opted_out` webhook | Fires | Does not fire |
+| What a marketing send returns | `422 CONTACT_OPTED_OUT` | Meta error `131050` |
+| Campaign behaviour | Skipped until they opt back in | Marketing campaigns skip them for 90 days, or until they switch it back on |
+| How it is reversed | Customer sends START, or a fresh opt-in is recorded | Customer turns marketing back on in WhatsApp |
+
+The distinction matters for a pharmacy. A customer who switches off marketing in WhatsApp has said no to health-camp offers. They have not said no to "your prescription is ready for pickup", which is a utility message about something they started, and it should still reach them. A customer who replies STOP has asked for everything to end.
+
+Under DPDP the in-app switch is still a withdrawal of consent for marketing, even though it arrives through Meta and not through your keyword. Treat error `131050` as a signal and reflect it in your own records, so that the next campaign from a different tool or channel does not target the same person.
+
+## Building a Consent Record You Can Produce
+
+The Act puts the burden of proof on the business. A record that will hold up answers five questions for every number you message.
+
+1. **What did the person agree to?** The exact wording shown at the point of consent, including that it covers WhatsApp and covers promotions if you send them. Keep versions; the wording will change.
+2. **When and where?** Timestamp and source: checkout form, in-store QR code, click-to-WhatsApp ad, inbound message.
+3. **For which purposes?** Order updates and offers are separate purposes. Bundling them into one unavoidable tick-box is the opposite of "specific".
+4. **Has it been withdrawn, when, and how?** The STOP message, the confirmation, or the API call, each with a timestamp.
+5. **What did you do after withdrawal?** Evidence that sends stopped: the refused API calls and the campaign reports showing the number as skipped.
+
+Contacts imported from a CSV without confirmed consent deserve a specific note. StartMessaging starts them as opted out until consent is confirmed, which is the safe default. If your historical list has no record of how numbers were collected, the cleanest path before May 2027 is a re-permission message: one utility-style message asking people to confirm they want to keep hearing from you, with the rest left alone.
+
+Retention cuts both ways. You need the consent record for as long as you rely on it and for a period after, to answer a complaint. You should not keep marketing profiles of people who left years ago. Decide the period, write it down, and apply it.
+
+## A Pre-May-2027 Checklist for WhatsApp Senders
+
+| Item | Done when |
+|---|---|
+| Opt-in wording names WhatsApp and the purpose | Reviewed on every form, QR poster and ad flow |
+| No pre-ticked consent boxes | Checked on web and app checkout |
+| Marketing templates carry a STOP line | Every active Marketing template reviewed |
+| Keyword opt-out is automatic | Test: send STOP from a staff phone, confirm the reply and the refused send |
+| Opt-out survives delete and re-import | Test: delete the contact, re-import by CSV, confirm it starts opted out |
+| Syncs cannot opt anyone back in | Integration reviewed; no job sets consent to true by default |
+| Offline withdrawals are recorded same day | Outlet and call-centre process written and trained |
+| Other channels hear about a WhatsApp STOP | Webhook wired to CRM, SMS and email systems |
+| Consent log is exportable | A sample export produced for one customer |
+
+The fourth and fifth rows are tests, not paperwork. Run them yourself. Faisal's team ran the first one on the old system and watched the next campaign arrive on the staff phone that had sent STOP an hour earlier. That was the end of the old system. Getting consent wrong also shows up in deliverability, as the [broadcast quality guide](/blog/whatsapp-broadcast-without-ban-quality-rating) explains, and with [Consent Managers](/blog/dpdp-consent-managers-apps-phone-numbers) now registering under the DPDP Rules, some withdrawals will soon arrive through a third channel you also need to honour.
+
+## Frequently Asked Questions
+
+**Q: Is a WhatsApp opt-out mandatory for business messages in India?**
+
+A: Yes, in effect. Meta's WhatsApp Business Messaging Policy requires businesses to respect requests to stop, and the DPDP Act gives every person the right to withdraw consent as easily as they gave it. From May 2027 a business must be able to show it stopped marketing after withdrawal.
+
+**Q: What keywords opt a customer out of WhatsApp messages?**
+
+A: It depends on the platform you use. StartMessaging treats STOP, UNSUBSCRIBE, OPT OUT, OPTOUT, CANCEL and the Hindi and Urdu equivalents as an opt-out when the whole message is the keyword, replies with a confirmation, and blocks later sends. START, SUBSCRIBE, OPT IN or OPTIN opts the customer back in.
+
+**Q: Does DND registration stop WhatsApp marketing messages?**
+
+A: No. TRAI's DND registry applies to SMS and voice calls on telecom networks, not to WhatsApp. WhatsApp marketing is governed by Meta's policy and by consent under the DPDP Act, so you still need the customer's agreement and must stop when they withdraw it.
+
+**Q: What is the difference between STOP and turning off marketing in WhatsApp?**
+
+A: STOP is recorded by your system and ends all business-initiated messages from you. The in-app switch is recorded by Meta and blocks marketing templates only, so utility messages such as order updates still arrive. Meta returns error 131050 when you send marketing to someone who used the switch.
+
+**Q: Can I message a customer again after they opt out?**
+
+A: Only after a fresh opt-in. The customer can send START, or you can record a new, provable consent collected elsewhere. Re-importing the contact, deleting and recreating it, or syncing from another system must not restore consent, and a well-built platform will not let them.
+
+---
+
+The customer from Banjara Hills has not received a single message from Faisal's pharmacy since the new system went live. Her STOP sits against her number with a timestamp, and the billing sync that re-added her in September now bounces off it. If she ever wants refill reminders again, one word, START, brings them back. If your opt-outs still depend on an agent replying "Noted", see how the [WhatsApp CRM](/whatsapp) handles consent, read the [plans](/pricing), and [start a 14-day free trial](https://waba.startmessaging.com) with your own WhatsApp Business Account before the May 2027 deadline arrives.
