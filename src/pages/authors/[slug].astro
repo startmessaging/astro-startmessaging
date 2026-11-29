@@ -1,0 +1,62 @@
+---
+// Author profile pages (English, root-only): /authors/madhav-dadhich
+import { getPublishedPosts } from '@/lib/blog';
+import { BLOG_AUTHORS } from '@/lib/authors';
+import { buildProfilePage } from '@/lib/jsonld';
+import { urlPrefix, type Country } from '@/config/countries';
+import MarketingLayout from '@/layouts/MarketingLayout.astro';
+
+export function getStaticPaths() {
+  return Object.entries(BLOG_AUTHORS).map(([name, author]) => ({
+    params: { slug: author.slug },
+    props: { name, author },
+  }));
+}
+
+const { name, author } = Astro.props;
+const posts = (await getPublishedPosts())
+  .filter((p) => p.data.author === name)
+  .sort((a, b) => b.data.publishedAt.getTime() - a.data.publishedAt.getTime());
+
+const hrefOf = (id: string) => {
+  const [country, ...rest] = id.split('/');
+  return `${urlPrefix(country as Country)}/blog/${rest.join('/')}`;
+};
+const fmt = (d: Date) => d.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+---
+
+<MarketingLayout
+  seo={{
+    title: `${name}, ${author.role} | StartMessaging`,
+    description: author.bio,
+    jsonLd: buildProfilePage(name, author.url, author.role, author.bio, author.sameAs),
+  }}
+  country="in"
+  pageCountries={['in']}
+  slug={`authors/${author.slug}`}
+>
+  <div class="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
+    <h1 class="text-3xl font-bold tracking-tight text-gray-900 dark:text-gray-100">{name}</h1>
+    <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">{author.role}, StartMessaging</p>
+    <p class="mt-4 text-lg text-gray-700 dark:text-gray-300">{author.bio}</p>
+    <ul class="mt-4 flex flex-wrap gap-4 text-sm">
+      {author.sameAs.map((href) => (
+        <li><a href={href} rel="me noopener" target="_blank" class="text-primary hover:underline">LinkedIn</a></li>
+      ))}
+    </ul>
+
+    <h2 class="mt-12 text-xl font-semibold text-gray-900 dark:text-gray-100">Articles by {name}</h2>
+    {posts.length === 0
+      ? <p class="mt-4 text-gray-500 dark:text-gray-400">No articles yet.</p>
+      : (
+        <ul class="mt-4 divide-y divide-gray-200 dark:divide-gray-800">
+          {posts.map((p) => (
+            <li class="py-4">
+              <a href={hrefOf(p.id)} class="font-medium text-primary hover:underline">{p.data.title}</a>
+              <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{fmt(p.data.publishedAt)}</p>
+            </li>
+          ))}
+        </ul>
+      )}
+  </div>
+</MarketingLayout>

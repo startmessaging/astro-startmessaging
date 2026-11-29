@@ -21,19 +21,10 @@
 import { componentMap } from './componentMap';
 import { COUNTRY_CONFIG, hasSms, isIndia, type Country } from '@/config/countries';
 import { localizeUrl } from '@/lib/seo';
-import { replaceContentTokens as replaceTokens, WA_APP_URL, waSignupOpen, SIGNUP_URL_PATTERN } from '@/lib/constants';
-import chrome from '@/i18n/chrome.json';
+import { replaceContentTokens as replaceTokens, WA_APP_URL } from '@/lib/constants';
 import { withUsd } from '@/lib/usd';
 
 const SMS_APP_PATTERN = /^https:\/\/app\.startmessaging\.com(?=\/|$)/;
-
-/** CTA link keys and the label key that goes with each. */
-const CTA_PAIRS: [string, string][] = [
-  ['primaryHref', 'primaryCta'],
-  ['secondaryHref', 'secondaryCta'],
-  ['ctaHref', 'ctaLabel'],
-  ['secondaryCtaHref', 'secondaryCtaLabel'],
-];
 
 interface Props {
   type: string;
@@ -69,7 +60,7 @@ function localizeProps(obj: unknown, keepInr = false): unknown {
   if (obj === null || obj === undefined) return obj;
   if (Array.isArray(obj)) return obj.map((item) => localizeProps(item, keepInr));
   if (typeof obj === 'object') {
-    return toContactSales(Object.fromEntries(
+    return Object.fromEntries(
       Object.entries(obj as Record<string, unknown>).map(([k, v]) => {
         // Resolve magic placeholders first
         if (v === '$hasSms')   return [k, hasSms(country as Country)];
@@ -92,33 +83,9 @@ function localizeProps(obj: unknown, keepInr = false): unknown {
 
         return [k, v];
       })
-    ));
+    );
   }
   return obj;
-}
-
-/**
- * Where self-serve signup isn't open (see WA_SIGNUP_COUNTRIES), signup CTAs
- * become "Contact Sales" → /<country>/contact. A secondary CTA that already
- * pointed to contact is dropped so the two buttons don't repeat.
- */
-function toContactSales(o: Record<string, unknown>): Record<string, unknown> {
-  if (waSignupOpen(country)) return o;
-  const contactHref = localizeUrl('/contact', country as Country);
-  let changed = false;
-  for (const [hrefKey, labelKey] of CTA_PAIRS) {
-    const href = o[hrefKey];
-    if (typeof href === 'string' && SIGNUP_URL_PATTERN.test(href)) {
-      o[hrefKey] = contactHref;
-      if (labelKey in o) o[labelKey] = chrome.cta.contactSales;
-      changed = true;
-    }
-  }
-  if (changed && o.primaryHref === contactHref && o.secondaryHref === contactHref) {
-    delete o.secondaryHref;
-    delete o.secondaryCta;
-  }
-  return o;
 }
 
 const resolved = localizeProps(props ?? {}) as Record<string, unknown>;

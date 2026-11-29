@@ -5,10 +5,11 @@
 import type { APIRoute } from 'astro';
 import { WA_APP_URL } from '@/lib/constants';
 import { usdFor, USD_RATE_NOTE } from '@/lib/usd';
+import pricingPage from '@/content/pages/pricing.json';
 
 export const prerender = true;
 
-const UPDATED = '2026-11-08';
+const UPDATED = pricingPage.updatedAt;
 
 /** "₹2,999 (≈ US$34)" */
 const inr = (n: number) => {
@@ -25,9 +26,11 @@ Last updated: ${UPDATED}. Prices are in INR and include 18% GST. ${USD_RATE_NOTE
 
 ## WhatsApp CRM (global)
 
+Quick answers: Team is ${inr(999)} a month and Business is ${inr(2999)} a month. Meta bills WhatsApp message charges directly to your own WhatsApp Business Account; StartMessaging adds no per-message fee and has no wallet.
+
 StartMessaging is a Meta Tech Provider. You pay StartMessaging a flat monthly CRM subscription. Meta bills WhatsApp message charges directly to your own WhatsApp Business Account; StartMessaging adds no per-message markup.
 
-Every new workspace starts with a 14-day free trial of the Business plan. No card is needed for the trial.
+Every new workspace starts with a 14-day free trial of the Business plan, for up to 3 people, 1,000 contacts and 1,000 API messages. No card is needed for the trial.
 
 | Plan | Monthly | Yearly (12 months for the price of 10) | Seats | For |
 |---|---|---|---|---|
@@ -42,14 +45,20 @@ Every new workspace starts with a 14-day free trial of the Business plan. No car
 - Business adds: chatbot flow builder, WhatsApp Forms, sales pipeline, A/B tests, follow-ups, retargeting.
 - Every plan includes the REST API and signed webhooks.
 - A workspace without a paid plan moves to Developer Free when the trial ends.
-- Self-serve signup currently verifies Indian (+91) mobile numbers. Teams in other countries start through sales: ${siteUrl}contact
+- Self-serve signup is open in every country: verify your mobile with a code sent on WhatsApp at ${WA_APP_URL}/signup
 
 ### Meta message charges (paid to Meta, not StartMessaging)
 
 - Since 1 October 2026 every delivered template message is charged by Meta, including utility templates sent inside the 24-hour window.
-- Service replies inside the 24-hour customer window are free up to Meta's monthly allowance per number.
-- Chats that start from a Click-to-WhatsApp ad get a 72-hour free entry point window.
+- Service replies inside the 24-hour customer window are free up to 1,000 per business phone number per month.
+- Chats that start from a Click-to-WhatsApp ad get a free entry point window of up to 7 days.
 - Rates vary by recipient country and template category. Per-country table: ${siteUrl}whatsapp/meta-pricing (source: https://developers.facebook.com/docs/whatsapp/pricing)
+
+### Common questions
+
+- How much does a WhatsApp CRM cost? Team ${inr(999)} a month (3 seats), Business ${inr(2999)} a month (10 seats), Developer (API only) free for 100 API messages a month or from ${inr(100)} a month. A year costs ten months.
+- Who bills WhatsApp messages? Meta, directly to your WhatsApp Business Account, per delivered template message by category and recipient country.
+- Is there a per-message fee on top of the plan? No.
 
 ## SMS OTP API (India only)
 

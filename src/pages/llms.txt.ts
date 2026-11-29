@@ -6,16 +6,39 @@
 import type { APIRoute } from 'astro';
 import { WA_APP_URL, WA_API_BASE } from '@/lib/constants';
 import { USD_RATE_NOTE } from '@/lib/usd';
+import { getPublishedPosts } from '@/lib/blog';
+
+const pageModules = import.meta.glob<{ default: { updatedAt?: string } }>(
+  '/src/content/pages/**/*.json',
+  { eager: true },
+);
+const UPDATED = Object.values(pageModules)
+  .map((m) => m.default?.updatedAt ?? '')
+  .filter(Boolean)
+  .sort()
+  .pop();
 
 export const prerender = true;
 
 export const GET: APIRoute = async ({ site }) => {
-  const siteUrl = site?.href ?? 'https://startmessaging.com';
+  const siteUrl = site?.href ?? 'https://startmessaging.com/';
+  const posts = (await getPublishedPosts()).filter(
+    (post) =>
+      post.id.startsWith('in/') &&
+      /alternatives|-vs-startmessaging/.test(post.id),
+  );
+  const comparisonLinks = posts
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map(
+      (post) =>
+        `- [${post.data.title}](${siteUrl}blog/${post.id.replace(/^in\//, '')})`,
+    )
+    .join('\n');
 
   const content = `# StartMessaging
 > WhatsApp CRM and Business API for sales and support teams, plus a DLT-free SMS OTP API for India.
 
-Last updated: 2026-11-08. Machine-readable pricing: ${siteUrl}pricing.md
+Last updated: ${UPDATED}. Machine-readable pricing: ${siteUrl}pricing.md
 
 ## About
 StartMessaging is a Meta Tech Provider. Its WhatsApp CRM runs on the official WhatsApp Business Platform: a shared team inbox, campaigns, no-code chatbot flows, a CRM with a sales pipeline, and a REST API. Customers connect their own WhatsApp Business Account, and Meta bills message charges to that account directly; StartMessaging charges a flat monthly CRM subscription. It also offers an SMS OTP API for India that needs no DLT registration.
@@ -35,14 +58,14 @@ StartMessaging is a Meta Tech Provider. Its WhatsApp CRM runs on the official Wh
 - WhatsApp Forms (Meta Flows, Business) with answers delivered to the inbox, API and webhooks
 - Analytics: template performance, message errors, Meta volume and charges by pricing category; agent performance and Meta template insights on Business
 - Developer API (every plan): REST at ${WA_API_BASE}/api/v1 with Bearer API keys and 10 scopes, idempotency keys, cursor pagination, signed webhooks (12 event types), OpenAPI reference; send templates (including carousels and limited-time offers) and session messages; conversions API (POST /api/v1/conversions, Business, scope conversions:write); GET /me shows the plan and this month's API message count
-- Plans (INR, GST included): Developer (API + view-only dashboard, by API messages a month: Developer Free ₹0 for 100, then 1K / 10K / 100K from ₹100 a month), Team ₹999 a month (3 seats), Business ₹2,999 a month (10 seats), Enterprise custom contract; extra seats ₹199 a month, viewers free; a year costs ten months. Every workspace starts with a 14-day free trial of Business; a workspace without a paid plan moves to Developer Free
-- Meta pricing (since 1 Oct 2026): every delivered template is charged, utility included even inside the 24-hour window; service replies are free up to a monthly allowance per number; Click-to-WhatsApp ad chats get a 72-hour free entry point window
+- Plans (INR, GST included): Developer (API + view-only dashboard, by API messages a month: Developer Free ₹0 for 100, then 1K / 10K / 100K from ₹100 a month), Team ₹999 a month (3 seats), Business ₹2,999 a month (10 seats), Enterprise custom contract; extra seats ₹199 a month, viewers free; a year costs ten months. Every workspace starts with a 14-day free trial of Business (up to 3 people, 1,000 contacts and 1,000 API messages); a workspace without a paid plan moves to Developer Free
+- Meta pricing (since 1 Oct 2026): every delivered template is charged, utility included even inside the 24-hour window; service replies are free up to 1,000 per business phone number per month; Click-to-WhatsApp ad chats get a free entry point window of up to 7 days
 
 ### SMS OTP API (India Only)
 - Send OTP via SMS at ₹0.25 per message
 - No DLT registration required — compliance handled by StartMessaging
 - Two endpoints: /otp/send and /otp/verify
-- 97–99% delivery rate across Jio, Airtel, Vi, and BSNL
+- 99%+ delivery rate across Jio, Airtel, Vi, and BSNL
 - Built-in rate limiting, bcrypt hashing, and fraud detection
 - INR prepaid wallet billing with no monthly fees
 - API key authentication via X-API-Key header
@@ -70,7 +93,7 @@ StartMessaging is a Meta Tech Provider. Its WhatsApp CRM runs on the official Wh
 - SMS: no monthly fees, no minimum commitment, prepaid wallet
 - WhatsApp CRM: flat subscription after a 14-day free trial of Business. Developer from ₹100 (≈ US$1.1) a month (Developer Free ₹0), Team ₹999 (≈ US$11), Business ₹2,999 (≈ US$34) a month, GST included; Enterprise custom. Meta bills message charges directly to your WhatsApp Business Account
 - ${USD_RATE_NOTE}
-- Self-serve signup currently verifies Indian (+91) mobile numbers; teams elsewhere start through ${siteUrl}contact
+- Self-serve signup is open in every country (mobile verified with a code sent on WhatsApp): ${WA_APP_URL}/signup
 - Full plan table: ${siteUrl}pricing.md
 
 ## API Base URLs
@@ -89,7 +112,7 @@ StartMessaging is a Meta Tech Provider. Its WhatsApp CRM runs on the official Wh
 - [Features](${siteUrl}features)
 - [Pricing](${siteUrl}pricing) · [pricing.md](${siteUrl}pricing.md)
 - [WhatsApp](${siteUrl}whatsapp)
-- [WhatsApp Business API pricing by country (Meta rates)](${siteUrl}whatsapp/meta-pricing)
+- [WhatsApp Business API pricing by country (Meta rates table)](${siteUrl}whatsapp/meta-pricing)
 - [WhatsApp Shared Team Inbox](${siteUrl}whatsapp/shared-inbox)
 - [WhatsApp CRM & Pipeline](${siteUrl}whatsapp/crm)
 - [WhatsApp Campaigns & Broadcasts](${siteUrl}whatsapp/broadcast)
@@ -102,6 +125,9 @@ StartMessaging is a Meta Tech Provider. Its WhatsApp CRM runs on the official Wh
 - [SMS](${siteUrl}sms)
 - [Get Started (choose WhatsApp or SMS)](${siteUrl}get-started)
 - [Blog](${siteUrl}blog)
+
+## Comparisons and alternatives
+${comparisonLinks}
 - [Contact](${siteUrl}contact)
 
 ## Contact

@@ -174,7 +174,7 @@ export function getFooterLegal(country: Country): {
   terms: string;
 } {
   return {
-    copyright: t('footer.copyright', country),
+    copyright: t('footer.copyright', country).replace('{year}', String(new Date().getFullYear())),
     privacy:   t('footer.privacy', country),
     terms:     t('footer.terms', country),
   };

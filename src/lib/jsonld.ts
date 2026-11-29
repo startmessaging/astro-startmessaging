@@ -6,6 +6,7 @@
  */
 import type { Country } from '@/config/countries';
 import { COUNTRY_CONFIG, ALL_COUNTRIES } from '@/config/countries';
+import { BLOG_AUTHORS } from '@/lib/authors';
 
 const SITE = 'https://startmessaging.com';
 const ORG_NAME = 'StartMessaging';
@@ -19,19 +20,18 @@ export function buildOrganization() {
     url: SITE,
     logo: `${SITE}/icons/icon-512.png`,
     sameAs: [
-      'https://twitter.com/startmessaging',
+      'https://x.com/startmessaging',
       'https://linkedin.com/company/startmessaging',
       'https://youtube.com/@startmessaging',
       'https://instagram.com/startmessaging',
     ],
-    founder: [
-      {
-        '@type': 'Person',
-        name: 'Madhav Dadhich',
-        jobTitle: 'Co-founder',
-        sameAs: ['https://www.linkedin.com/in/madhavdadhich/'],
-      },
-    ],
+    founder: Object.entries(BLOG_AUTHORS).map(([name, a]) => ({
+      '@type': 'Person',
+      name,
+      jobTitle: a.role,
+      url: `${SITE}${a.url}`,
+      sameAs: a.sameAs,
+    })),
     areaServed: ALL_COUNTRIES.map((c) => ({
       '@type': 'Country',
       name: COUNTRY_CONFIG[c].name,
@@ -50,7 +50,12 @@ export function buildWebSite() {
 }
 
 /** WebPage schema — on every page */
-export function buildWebPage(title: string, description: string, url: string, hreflang: string) {
+export function buildWebPage(
+  title: string,
+  description: string,
+  url: string,
+  hreflang: string,
+) {
   return {
     '@context': 'https://schema.org',
     '@type': 'WebPage',
@@ -81,7 +86,7 @@ export function buildService(
   serviceType: string,
   description: string,
   url: string,
-  countries: Country[] = ALL_COUNTRIES as Country[]
+  countries: Country[] = ALL_COUNTRIES as Country[],
 ) {
   return {
     '@context': 'https://schema.org',
@@ -122,7 +127,7 @@ export function buildFaqPage(items: { question: string; answer: string }[]) {
 export function buildHowTo(
   name: string,
   description: string,
-  steps: { name: string; text: string }[]
+  steps: { name: string; text: string }[],
 ) {
   return {
     '@context': 'https://schema.org',
@@ -145,7 +150,7 @@ export function buildArticle(
   url: string,
   publishedAt: Date,
   updatedAt?: Date,
-  ogImage?: string
+  ogImage?: string,
 ) {
   return {
     '@context': 'https://schema.org',
@@ -170,7 +175,7 @@ export function buildSoftwareApplication() {
     applicationCategory: 'BusinessApplication',
     operatingSystem: 'Web',
     description:
-      'WhatsApp CRM on the official WhatsApp Business Platform (campaigns, shared team inbox, chatbot flows, REST API) and SMS OTP platform for India.',
+      'WhatsApp CRM and Business API from a Meta Tech Provider: campaigns, shared team inbox, chatbot flows and a REST API. Also offers an SMS OTP API in India.',
     url: SITE,
     provider: { '@type': 'Organization', name: ORG_NAME, url: SITE },
     featureList: [
@@ -254,7 +259,14 @@ export function buildContactPage(options: {
         telephone: options.telephone,
         email: options.email,
         contactType: 'customer service',
-        availableLanguage: options.availableLanguages || ['en', 'pt', 'es', 'id', 'ar', 'tr'],
+        availableLanguage: options.availableLanguages || [
+          'en',
+          'pt',
+          'es',
+          'id',
+          'ar',
+          'tr',
+        ],
         areaServed: ALL_COUNTRIES.map((c) => ({
           '@type': 'Country',
           name: COUNTRY_CONFIG[c].name,
@@ -272,18 +284,25 @@ export function buildContactPage(options: {
  * `A: answer`, with the section ending at a heading or a `---` rule (the
  * closing CTA after the rule is not part of the last answer).
  */
-export function faqFromMarkdown(body: string | undefined): { question: string; answer: string }[] {
+export function faqFromMarkdown(
+  body: string | undefined,
+): { question: string; answer: string }[] {
   if (!body) return [];
   // English plus the localized headings used by the country blogs (pt, es, id, tr, ar).
-  const section = body.replace(/\r/g, '').split(/^##\s+(?:FAQ|Frequently Asked Questions|Perguntas Frequentes|Preguntas Frecuentes|Pertanyaan yang Sering Diajukan|Sıkça Sorulan Sorular|الأسئلة الشائعة)(?:\s.*)?$/m)[1];
+  const section = body
+    .replace(/\r/g, '')
+    .split(
+      /^##\s+(?:FAQ|Frequently Asked Questions|Perguntas Frequentes|Preguntas Frecuentes|Pertanyaan yang Sering Diajukan|Sıkça Sorulan Sorular|الأسئلة الشائعة)(?:\s.*)?$/m,
+    )[1];
   if (!section) return [];
   const faq = section.split(/^(?:##\s|---\s*$)/m)[0];
-  const plain = (s: string) => s
-    .replace(/```[\s\S]*?```/g, '')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/[*_`]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const plain = (s: string) =>
+    s
+      .replace(/```[\s\S]*?```/g, '')
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      .replace(/[*_`]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
   const items: { question: string; answer: string }[] = [];
   const re = /^\*\*(.+?)\*\*\s*$([\s\S]*?)(?=^\*\*.+?\*\*\s*$|(?![\s\S]))/gm;
   for (const m of faq.matchAll(re)) {
@@ -291,8 +310,34 @@ export function faqFromMarkdown(body: string | undefined): { question: string; a
     // A blog `A:` answer is its own paragraph; anything after the blank line
     // (often the closing CTA) is not part of it.
     const raw = m[2].trim();
-    const answer = plain(/^A:/.test(raw) ? raw.split(/\n\s*\n/)[0] : raw).replace(/^A:\s*/, '');
+    const answer = plain(
+      /^A:/.test(raw) ? raw.split(/\n\s*\n/)[0] : raw,
+    ).replace(/^A:\s*/, '');
     if (question && answer) items.push({ question, answer });
   }
   return items;
+}
+
+/** ProfilePage + Person schema — author pages */
+export function buildProfilePage(
+  name: string,
+  path: string,
+  role: string,
+  bio: string,
+  sameAs: string[],
+) {
+  return {
+    '@context': 'https://schema.org',
+    '@type': 'ProfilePage',
+    url: `${SITE}${path}`,
+    mainEntity: {
+      '@type': 'Person',
+      name,
+      url: `${SITE}${path}`,
+      jobTitle: role,
+      description: bio,
+      sameAs,
+      worksFor: { '@type': 'Organization', name: ORG_NAME, url: SITE },
+    },
+  };
 }

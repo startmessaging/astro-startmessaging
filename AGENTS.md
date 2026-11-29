@@ -71,3 +71,17 @@ Always follow the translation hierarchy in the codebase:
 - **Storage:** Blog posts are MDX files stored in folders named after their country (e.g., `src/content/blog/in/*.mdx`, `src/content/blog/br/*.mdx`).
 - **Frontmatter Schema:** Must contain `title`, `description`, `publishedAt`, `country`, and `category` (one of `'tutorials', 'guides', 'comparisons', 'compliance', 'use-cases', 'business'`).
 - **Canonical Overrides:** For duplicated posts across country folders, set `canonicalCountry: "in"` (or the primary country folder) on the duplicates so their canonical tag points back to the master copy.
+- **Full writing rules:** [BLOG_WRITING_GUIDELINES.md](./BLOG_WRITING_GUIDELINES.md). Read it before writing or editing a post.
+
+---
+
+## 6. Publishing, Scheduling and Deploys
+
+- **Every push to `main` deploys production** through Vercel's Git integration.
+- **`publishedAt` is the schedule.** A post dated in the future is left out of the build. It gets no page, no index or category card, and no feed, sitemap or `llms.txt` entry, and links to it from other posts render as plain text. Pages must load posts with `getPublishedPosts()` (`src/lib/blog.ts`), never `getCollection('blog')`. The logic lives in `src/lib/scheduled.mjs`.
+- **A post goes live at 09:00 IST on its date.** `isLive()` is evaluated when the build runs, so any build at or after that time includes the post.
+- **Daily rebuild:** `.github/workflows/publish-scheduled-posts.yml` runs at 03:30 UTC (09:00 IST). If a post in `src/content/blog` has today's IST date in `publishedAt`, it POSTs to the `VERCEL_DEPLOY_HOOK` repository secret.
+- **Manual deploy:** Actions → "Publish scheduled blog posts" → Run workflow with **force** ticked. This rebuilds without a post dated today.
+- **Set `updatedAt` equal to `publishedAt`** on a new post so IndexNow submits the URL on publish day.
+- **Previewing scheduled posts:** `astro dev` shows them. `SHOW_SCHEDULED=1 npm run build` includes them in a local build.
+- **Page JSON (`src/content/pages/*.json`) is not scheduled.** Its `updatedAt` only sets the sitemap `lastmod`, so changes go live on the next deploy.

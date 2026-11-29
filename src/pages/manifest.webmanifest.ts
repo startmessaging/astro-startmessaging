@@ -10,7 +10,7 @@ export const GET: APIRoute = async () => {
   const manifest = {
     name: 'StartMessaging',
     short_name: 'StartMsg',
-    description: 'SMS OTP & WhatsApp Business API Platform',
+    description: 'WhatsApp CRM and Business API (Meta Tech Provider), plus an SMS OTP API for India',
     start_url: '/',
     display: 'standalone',
     background_color: '#f7f7ff',

@@ -181,6 +181,10 @@ export default defineConfig({
           item.lastmod = new Date(dateStr).toISOString();
         }
 
+        if (/^https:\/\/startmessaging\.com(\/?$|\/whatsapp(?:\/|$)|\/docs\/whatsapp\/)/.test(item.url) && Array.isArray(item.links)) {
+          item.links = item.links.filter((/** @type {any} */ l) => l.lang !== 'en-IN');
+        }
+
         if (/\/blog\//.test(item.url)) {
           item.changefreq = 'weekly';
           item.priority = 0.7;

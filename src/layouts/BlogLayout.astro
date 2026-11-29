@@ -7,11 +7,12 @@
 import MarketingLayout from './MarketingLayout.astro';
 import BlogHeader from '@/components/blog/BlogHeader.astro';
 import AuthorCard from '@/components/blog/AuthorCard.astro';
-import { authorRole } from '@/lib/authors';
+import { authorInfo } from '@/lib/authors';
+import PreferredSource from '@/components/blog/PreferredSource.astro';
 import RelatedPosts from '@/components/blog/RelatedPosts.astro';
 import Breadcrumbs from '@/components/blog/Breadcrumbs.astro';
 import TableOfContents from '@/components/blog/TableOfContents.astro';
-import { urlPrefix, type Country } from '@/config/countries';
+import { urlPrefix, HREFLANG, COUNTRY_CONFIG, type Country } from '@/config/countries';
 import { buildFaqPage, faqFromMarkdown } from '@/lib/jsonld';
 import { Image } from 'astro:assets';
 import type { ImageMetadata } from 'astro';
@@ -30,6 +31,8 @@ interface Props {
   frontmatter: {
     title: string;
     description: string;
+    /** Optional 40-60 word direct answer, shown as a "Quick answer" box. */
+    summary?: string;
     publishedAt: Date | string;
     updatedAt?: Date | string;
     category?: string;
@@ -105,6 +108,9 @@ const computedOgImage = frontmatter.ogImage ?? imageAsset?.src ?? (prefix ? `/og
 
 
 
+const author = authorInfo(frontmatter.author);
+const postUrl = `https://startmessaging.com${prefix}/blog/${slug}`;
+
 const articleSchema = {
   '@context': 'https://schema.org',
   '@type': 'Article',
@@ -121,9 +127,11 @@ const articleSchema = {
       : {
           '@type': 'Person',
           name: frontmatter.author,
-          ...(authorRole(frontmatter.author)
+          ...(author
             ? {
-                jobTitle: authorRole(frontmatter.author),
+                url: `https://startmessaging.com${author.url}`,
+                sameAs: author.sameAs,
+                jobTitle: author.role,
                 worksFor: { '@type': 'Organization', name: 'StartMessaging', url: 'https://startmessaging.com' },
               }
             : {}),
@@ -134,10 +142,13 @@ const articleSchema = {
     url: 'https://startmessaging.com',
     logo: {
       '@type': 'ImageObject',
-      url: 'https://startmessaging.com/favicon.svg'
+      url: 'https://startmessaging.com/icons/icon-512.png'
     }
   },
-  url: `https://startmessaging.com${prefix}/blog/${slug}`,
+  mainEntityOfPage: { '@type': 'WebPage', '@id': postUrl },
+  inLanguage: HREFLANG[c],
+  articleSection: frontmatter.category ?? 'guides',
+  url: postUrl,
   image: new URL(computedOgImage, 'https://startmessaging.com').href
 };
 
@@ -150,18 +161,36 @@ const breadcrumbSchema = {
     { '@type': 'ListItem', position: 3, name: frontmatter.title, item: `https://startmessaging.com${prefix}/blog/${slug}` },
   ],
 };
+// Built as a variable so the BaseLayout-only `article` key passes through MarketingLayout's seo type.
+const publishedIso = new Date(frontmatter.publishedAt).toISOString();
+const seo = {
+  title: `${frontmatter.title} | StartMessaging Blog`,
+  description: frontmatter.description,
+  ogImage: computedOgImage,
+  ogType: 'article' as const,
+  jsonLd: faqItems.length > 0 ? [articleSchema, breadcrumbSchema, buildFaqPage(faqItems)] : [articleSchema, breadcrumbSchema],
+  canonical: canonicalOverride,
+  keywords: frontmatter.keywords,
+  article: {
+    publishedTime: publishedIso,
+    modifiedTime: frontmatter.updatedAt ? new Date(frontmatter.updatedAt).toISOString() : publishedIso,
+    author: frontmatter.author,
+  },
+};
+
+const QUICK_ANSWER: Record<string, string> = {
+  en: 'Quick answer',
+  pt: 'Resposta rápida',
+  es: 'Respuesta rápida',
+  id: 'Jawaban singkat',
+  ar: 'إجابة سريعة',
+  tr: 'Kısa cevap',
+};
+const quickAnswerLabel = QUICK_ANSWER[COUNTRY_CONFIG[c]?.lang ?? 'en'] ?? QUICK_ANSWER.en;
 ---
 
 <MarketingLayout
-  seo={{
-    title: `${frontmatter.title} | StartMessaging Blog`,
-    description: frontmatter.description,
-    ogImage: computedOgImage,
-    ogType: 'article',
-    jsonLd: faqItems.length > 0 ? [articleSchema, breadcrumbSchema, buildFaqPage(faqItems)] : [articleSchema, breadcrumbSchema],
-    canonical: canonicalOverride,
-    keywords: frontmatter.keywords,
-  }}
+  seo={seo}
   country={country}
   pageCountries={pageCountries}
   slug={`blog/${slug}`}
@@ -175,7 +204,7 @@ const breadcrumbSchema = {
       ]}
       homeHref={prefix || '/'}
     />
-    <div class="lg:grid lg:grid-cols-[1fr_280px] lg:gap-12 mt-8">
+    <div class="lg:grid lg:grid-cols-[1fr_310px] lg:gap-12 mt-8">
       <article class="min-w-0">
         <BlogHeader
           post={{
@@ -199,6 +228,12 @@ const breadcrumbSchema = {
             decoding="async"
           />
         )}
+        {frontmatter.summary && (
+          <aside class="mb-8 rounded-lg border border-hairline bg-surface-soft p-4">
+            <p class="text-xs font-semibold uppercase tracking-wide text-primary">{quickAnswerLabel}</p>
+            <p class="mt-1 text-base text-ink">{frontmatter.summary}</p>
+          </aside>
+        )}
         <div class:list={["prose prose-neutral dark:prose-invert max-w-none prose-headings:font-bold prose-code:before:content-none prose-code:after:content-none", proseLinkColor]}>
           <slot />
         </div>
@@ -206,6 +241,7 @@ const breadcrumbSchema = {
       </article>
       <aside class="hidden lg:block">
         <div class="sticky top-24">
+          <PreferredSource country={country} class="mb-6 w-full justify-center" />
           <TableOfContents headings={headings} />
         </div>
       </aside>

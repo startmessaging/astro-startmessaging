@@ -2,7 +2,7 @@
 
 > **This is the master reference for every blog post published on StartMessaging.**  
 > Every human writer and every AI agent generating blog content MUST read and follow this document before writing a single word.  
-> Last updated: 2026-11-06 (indexing rules, cover images, 2027 dating policy, validator script)
+> Last updated: 2026-11-29 (answer-first opening rule, `summary` field, persona rule, year-rename scope, question-shaped product H2s)
 
 ---
 
@@ -130,6 +130,7 @@ relatedSlugs:
 image: "/blog/images/your-slug.webp"  # Cover image. Generate it with scripts/generate-cover.mjs (see §17)
 featured: false                   # Set to true only for cornerstone/pillar content
 canonicalCountry: "in"           # ONLY add this if this post is a DUPLICATE shared across countries
+summary: ""                      # Optional. 40-60 word self-contained direct answer; rendered as a "Quick answer" box
 ---
 ```
 
@@ -139,7 +140,7 @@ canonicalCountry: "in"           # ONLY add this if this post is a DUPLICATE sha
 - `description`: Precisely 150–160 characters. Count them. Use a tool. Do not exceed 160 — Google truncates.
 - `keywords`: 6–10 phrases maximum. Prioritise long-tail, conversational phrases over single words. First keyword = primary keyword (matches title intent). No keyword duplication across `title`, `description`, and `keywords`.
 - `publishedAt`: Doubles as the schedule. A post dated in the future is not built: no page, no blog-index or category card, no feed or sitemap entry, and links to it from other posts render as plain text until it is live (`src/lib/scheduled.mjs`). Commit it whenever it is ready; `.github/workflows/publish-scheduled-posts.yml` rebuilds production at 09:00 IST on the day a post is dated. Cadence is three a week (Monday, Wednesday, Friday). Set `updatedAt` to the same date so IndexNow submits the URL on publish day. `astro dev` shows scheduled posts; `SHOW_SCHEDULED=1 npm run build` includes them in a local build.
-- `author`: From 26 November 2026 new posts carry a named byline: `"Madhav Dadhich"` (Founder) for product, engineering and tutorial posts, `"Bhanu Prakash Mahant"` (Co-founder) for business, compliance and market posts. The name must match a key in `src/lib/authors.ts` exactly; that file supplies the role shown under the name and the `jobTitle` in the Article schema. Older posts keep `"StartMessaging Team"`.
+- `author`: From 26 November 2026 new posts carry a named byline: `"Madhav Dadhich"` (Co-founder) for product, engineering and tutorial posts, `"Bhanu Prakash Mahant"` (Co-founder) for business, compliance and market posts. The name must match a key in `src/lib/authors.ts` exactly; that file supplies the role shown under the name and the `jobTitle` in the Article schema. Older posts keep `"StartMessaging Team"`.
 - `category`: Only the six allowed enum values. `tutorials` = code walk-throughs. `guides` = conceptual explanations. `comparisons` = vs posts. `compliance` = regulatory content. `use-cases` = industry applications. `business` = strategy, cost, ROI.
 - `relatedSlugs`: Must be real, existing slugs in the same country folder. Verify before adding.
 - `canonicalCountry`: Only add if this exact post content is duplicated. Points to the master copy's country folder.
@@ -250,11 +251,14 @@ Use this exact structural order for every blog post. Sections marked **[Required
 [frontmatter — see §3]
 ---
 
-[**Required**] Opening paragraph (2–4 sentences, NO H2 heading).
-Set the scene using a STORY HOOK — start with a relatable scenario, a real-world
-problem, or a mini-narrative that pulls the reader in immediately.
+[**Required**] Opening (NO H2 heading): at most ONE hook sentence (a relatable scenario or
+real-world problem), then a 40–60 word self-contained direct answer to the post's primary
+query, with the numbers stated plainly (prices, limits, dates). The answer must make sense
+if quoted alone, so it can be cited by search and AI answers.
 Who is this for? What will they learn? Why does it matter NOW?
 Include the primary keyword naturally in the first 100 words.
+Do not reuse a persona name across posts (check existing posts before naming a character;
+"Kavya" is already used in several). Invent a new name or use an anonymous "a fintech team".
 
 💡 STORYTELLING HOOKS — use one of these patterns to open:
   • "Ravi's fintech app was losing 12% of sign-ups to OTP failures. Here's what he found."
@@ -325,6 +329,10 @@ It's now at 98.7% — and his team hasn't touched the DLT portal once.").
 
 ## 7. SEO Rules — Technical
 
+### Question-shaped H2s on product pages
+
+- Product and pricing pages (page JSON, not blog posts) use 2-3 question-shaped H2s, such as "How much does a WhatsApp CRM cost?", each followed by a self-contained answer.
+
 ### Title Tag SEO
 
 - **Format:** `[Primary Keyword] — [Brand/Context]` or `[Primary Keyword]: [Benefit/Context]`
@@ -332,7 +340,7 @@ It's now at 98.7% — and his team hasn't touched the DLT portal once.").
   - `"OTP API for India: The Complete Developer Guide (2026)"`
   - `"Twilio vs StartMessaging for OTP in India: Pricing, DLT, API Comparison"`
   - `"What is DLT Registration? India SMS Compliance Explained"`
-- Include the year for time-sensitive guides. **The year goes in the title and description only, never in the slug** (see §18). From 1 December 2026 new dated posts say "2027", not "2026".
+- Include the year for time-sensitive guides. **The year goes in the title and description only, never in the slug** (see §18). From 1 December 2026 new dated posts say "2027", not "2026". Never put next year in a title before 1 December.
 - Do NOT use clickbait ("You Won't Believe…", "The Secret to…")
 
 ### Meta Description SEO
@@ -721,7 +729,7 @@ Every blog post — even a dry compliance guide — should follow this emotional
 
 #### 1. Open With a Scenario, Not a Definition
 
-The opening paragraph is where you win or lose the reader. Never start with a dry definition or generic statement. Start with a *moment* — something the reader can see, feel, or recognize from their own work.
+The opening is where you win or lose the reader. Never start with a dry definition or generic statement. Use at most one hook sentence (a *moment* the reader recognizes), then give the 40–60 word direct answer from §6. Do not reuse a persona name across posts. The hook should be something the reader can see, feel, or recognize from their own work.
 
 | ❌ Boring Opening (Reader Leaves) | ✅ Story Opening (Reader Stays) |
 |---|---|
@@ -1248,7 +1256,8 @@ Searchers add the next year to queries from December and the volume peaks Januar
 
 - **Title and description carry the year. The slug never does.** Refresh in place; the URL keeps its age and links.
 - **From 1 December 2026, every new time-sensitive post says "2027".** Pricing, "best of", regulation, trends, roundups.
-- **Refresh pass each December and January:** change "2026" to "2027" in the title, update the facts, bump `updatedAt`. The 14 existing slugs that contain "2026" are the exception: each gets a new year-free slug with a 301 from the old one, done in one batch so the redirect cost lands once.
+- **Refresh pass each December and January:** change "2026" to "2027" in the title, update the facts, bump `updatedAt`. 22 existing files across `src/content/blog/*/` contain 2024, 2025 or 2026 in the filename. The rename batch is limited to the annual pricing posts, chosen from Search Console data: each gets a new year-free slug with a 301 from the old one, done in one batch so the redirect cost lands once. All other dated slugs keep their URL and only get their titles refreshed.
+- **Rename batch done 2026-11-29.** The six annual pricing slugs were renamed to year-free slugs with permanent 301s in `vercel.json` (old to new, same country prefix): `whatsapp-business-api-pricing-india-2026` to `whatsapp-business-api-pricing-india`; `whatsapp-business-api-pricing-nigeria-2026` to `whatsapp-business-api-pricing-nigeria`; `whatsapp-business-api-ucretli-mi-fiyatlandirma-2026` to `whatsapp-business-api-ucretli-mi-fiyatlandirma`; `harga-whatsapp-business-api-resmi-2026` to `harga-whatsapp-business-api-resmi`; `precio-api-whatsapp-business-mexico-2026` to `precio-api-whatsapp-business-mexico`; `preco-api-whatsapp-business-brasil-2026` to `preco-api-whatsapp-business-brasil`. All remaining dated slugs keep their URLs.
 - **Dated posts are published four to eight weeks before the date** they target (INR billing cut-off 1 January 2027, Graph API v21 removal 21 January, new-account marketing cut-off 13 April, DPDP full obligations 13 May, Brazil BRL cut-off 30 June, Cloud API marketing sunset 13 October, government free messages end 31 December). Later than that and the post misses the search peak.
 - **"Best of" roundups** need a methodology section, a "last verified" date, and an honest StartMessaging row. Quarterly refresh.
 - The dated timeline with sources is in the local `docs/seo-research-2026-11/03-2027-timeline.md`. Verify any vendor-reported Meta figure against Meta's pricing page before publishing numbers.
