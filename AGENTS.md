@@ -80,8 +80,9 @@ Always follow the translation hierarchy in the codebase:
 - **Every push to `main` deploys production** through Vercel's Git integration.
 - **`publishedAt` is the schedule.** A post dated in the future is left out of the build. It gets no page, no index or category card, and no feed, sitemap or `llms.txt` entry, and links to it from other posts render as plain text. Pages must load posts with `getPublishedPosts()` (`src/lib/blog.ts`), never `getCollection('blog')`. The logic lives in `src/lib/scheduled.mjs`.
 - **A post goes live at 09:00 IST on its date.** `isLive()` is evaluated when the build runs, so any build at or after that time includes the post.
-- **Daily rebuild:** `.github/workflows/publish-scheduled-posts.yml` runs at 03:30 UTC (09:00 IST). If a post in `src/content/blog` has today's IST date in `publishedAt`, it POSTs to the `VERCEL_DEPLOY_HOOK` repository secret.
-- **Manual deploy:** Actions → "Publish scheduled blog posts" → Run workflow with **force** ticked. This rebuilds without a post dated today.
+- **Daily rebuild:** Vercel Cron (`crons` in `vercel.json`) calls `/api/cron/publish` at 03:30 and 04:30 UTC (09:00 and 10:00 IST). The route (`src/pages/api/cron/publish.ts`) triggers a production build only when a held-back post has come due. It needs `CRON_SECRET` and `VERCEL_DEPLOY_HOOK` in the Vercel project environment.
+- **Backup:** `.github/workflows/publish-scheduled-posts.yml` checks every post that came due in the last 14 days and POSTs to the `VERCEL_DEPLOY_HOOK` repository secret if one still returns 404 on the live site. GitHub starts scheduled runs hours late, so it is not the primary trigger.
+- **Manual deploy:** Actions → "Publish scheduled blog posts" → Run workflow with **force** ticked. This rebuilds even when every due post is already live.
 - **Set `updatedAt` equal to `publishedAt`** on a new post so IndexNow submits the URL on publish day.
 - **Previewing scheduled posts:** `astro dev` shows them. `SHOW_SCHEDULED=1 npm run build` includes them in a local build.
 - **Page JSON (`src/content/pages/*.json`) is not scheduled.** Its `updatedAt` only sets the sitemap `lastmod`, so changes go live on the next deploy.
