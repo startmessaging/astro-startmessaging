@@ -4,9 +4,10 @@
  * A post whose `publishedAt` is in the future is not built: no page, no card on
  * the blog index or category pages, no feed entry, no sitemap entry. Links to it
  * from other posts are rendered as plain text until it goes live, so nothing
- * points at a 404. The daily GitHub Actions workflow
- * (.github/workflows/publish-scheduled-posts.yml) triggers a Vercel build on the
- * morning a post is due, and that build picks it up.
+ * points at a 404. A Vercel Cron job calls /api/cron/publish at
+ * 09:00 IST; when a held-back post has come due it triggers a production build,
+ * and that build picks the post up. .github/workflows/publish-scheduled-posts.yml
+ * is the backup: it rebuilds if a due post still answers 404.
  *
  * `astro dev` shows scheduled posts so they can be previewed. Set
  * SHOW_SCHEDULED=1 to include them in a local `astro build` as well.
@@ -29,13 +30,13 @@ export function isLive(publishedAt, now = new Date()) {
 }
 
 /**
- * URL paths ("/blog/slug", "/br/blog/slug") of posts that are not live yet,
- * read straight from frontmatter so the Astro config can use it.
+ * Posts that are not live yet, read straight from frontmatter so the Astro
+ * config can use it. `path` is the URL path ("/blog/slug", "/br/blog/slug").
  * @param {string} blogDir absolute path of src/content/blog
- * @returns {Set<string>}
+ * @returns {{ path: string, date: string }[]}
  */
-export function scheduledBlogPaths(blogDir, now = new Date()) {
-  const paths = new Set();
+export function scheduledBlogPosts(blogDir, now = new Date()) {
+  const posts = [];
   for (const country of readdirSync(blogDir, { withFileTypes: true })) {
     if (!country.isDirectory()) continue;
     for (const file of readdirSync(resolve(blogDir, country.name))) {
@@ -44,10 +45,15 @@ export function scheduledBlogPaths(blogDir, now = new Date()) {
       const date = head.match(/^publishedAt:\s*"?(\d{4}-\d{2}-\d{2})/m)?.[1];
       if (!date || isLive(date, now)) continue;
       const slug = file.replace(/\.mdx?$/, '');
-      paths.add(country.name === 'in' ? `/blog/${slug}` : `/${country.name}/blog/${slug}`);
+      posts.push({ path: country.name === 'in' ? `/blog/${slug}` : `/${country.name}/blog/${slug}`, date });
     }
   }
-  return paths;
+  return posts;
+}
+
+/** URL paths of the posts that are not live yet. @returns {Set<string>} */
+export function scheduledBlogPaths(blogDir, now = new Date()) {
+  return new Set(scheduledBlogPosts(blogDir, now).map((p) => p.path));
 }
 
 /**

@@ -13,7 +13,7 @@ import mdx from '@astrojs/mdx';
 import remarkGfm from 'remark-gfm';
 import { remarkContentTokens } from './src/lib/content-tokens.mjs';
 import { ngRepeatsRoot } from './src/lib/ng-pages.mjs';
-import { scheduledBlogPaths, remarkUnlinkScheduled } from './src/lib/scheduled.mjs';
+import { scheduledBlogPosts, remarkUnlinkScheduled } from './src/lib/scheduled.mjs';
 
 /* ------------------------------------------------------------------ */
 /*  Content date map — built once at config-load time (sync fs reads) */
@@ -107,7 +107,8 @@ function buildContentDateMap() {
 const contentDateMap = buildContentDateMap();
 
 // Posts with a future publishedAt: not built, and links to them render as plain text.
-const scheduledPosts = scheduledBlogPaths(resolve(__dirname, 'src/content/blog'));
+const scheduledList = scheduledBlogPosts(resolve(__dirname, 'src/content/blog'));
+const scheduledPosts = new Set(scheduledList.map((p) => p.path));
 if (scheduledPosts.size) console.log(`🗓️  ${scheduledPosts.size} scheduled post(s) held back: ${[...scheduledPosts].join(', ')}`);
 const todayStr = new Date().toISOString().split('T')[0];
 const todayCount = [...contentDateMap.values()].filter((d) => d === todayStr).length;
@@ -135,6 +136,8 @@ export default defineConfig({
 
   vite: {
     plugins: [tailwindcss()],
+    // Read by /api/cron/publish to decide whether a held-back post has come due.
+    define: { __SCHEDULED_POSTS__: JSON.stringify(scheduledList) },
     resolve: {
       alias: {
         '@': resolve(__dirname, 'src'),

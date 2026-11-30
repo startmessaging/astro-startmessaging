@@ -1,8 +1,16 @@
 name: Publish scheduled blog posts
 
+# Backup for scheduled posts. The primary trigger is the Vercel Cron job that
+# calls /api/cron/publish at 09:00 IST (see `crons` in vercel.json).
+#
 # A blog post with a future `publishedAt` is left out of the build
-# (src/lib/scheduled.mjs). This workflow runs every morning and, when a post is
-# dated today, asks Vercel to rebuild production so the post goes live.
+# (src/lib/scheduled.mjs) and goes live at 09:00 IST on its date. This workflow
+# looks at every post that came due in the last 14 days and, if one still
+# answers 404 on the live site, asks Vercel to rebuild production. It is safe to
+# run at any time and any number of times.
+#
+# GitHub starts scheduled runs late, often by hours, which is why this is only
+# the backup.
 #
 # Setup, once:
 #   1. Vercel > Project > Settings > Git > Deploy Hooks: create a hook for the
@@ -12,18 +20,21 @@ name: Publish scheduled blog posts
 
 on:
   schedule:
-    # 03:30 UTC = 09:00 IST, every day. GitHub can start a scheduled run a few
-    # minutes late.
-    - cron: '30 3 * * *'
+    - cron: '15 5 * * *'   # 10:45 IST
+    - cron: '15 9 * * *'   # 14:45 IST
   workflow_dispatch:
     inputs:
       force:
-        description: 'Rebuild even if no post is dated today'
+        description: 'Rebuild even if every due post is already live'
         type: boolean
         default: false
 
 permissions:
   contents: read
+
+concurrency:
+  group: publish-scheduled-posts
+  cancel-in-progress: false
 
 jobs:
   publish:
@@ -31,18 +42,32 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Find posts dated today (IST)
+      - name: Find due posts that are not live
         id: due
         run: |
-          today=$(TZ=Asia/Kolkata date +%F)
-          due=$(grep -rlE "^publishedAt:[[:space:]]*\"?${today}\"?[[:space:]]*$" src/content/blog || true)
-          echo "today=${today}" >> "$GITHUB_OUTPUT"
-          echo "count=$(printf '%s' "$due" | grep -c . || true)" >> "$GITHUB_OUTPUT"
-          echo "Posts dated ${today}:"
-          echo "${due:-none}"
+          site="https://startmessaging.com"
+          now=$(date -u +%s)
+          missing=0
+          for f in src/content/blog/*/*.mdx src/content/blog/*/*.md; do
+            [ -f "$f" ] || continue
+            d=$(grep -m1 -oE '^publishedAt:[[:space:]]*"?[0-9]{4}-[0-9]{2}-[0-9]{2}' "$f" | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}' || true)
+            [ -n "$d" ] || continue
+            # Live at 03:30 UTC (09:00 IST) on the post's date.
+            live=$(( $(date -u -d "$d" +%s) + 12600 ))
+            [ "$live" -le "$now" ] || continue
+            [ "$live" -gt $(( now - 14 * 86400 )) ] || continue
+            country=$(basename "$(dirname "$f")")
+            slug=$(basename "$f"); slug="${slug%.*}"
+            if [ "$country" = "in" ]; then path="/blog/$slug"; else path="/$country/blog/$slug"; fi
+            code=$(curl -s -o /dev/null -w '%{http_code}' -L --max-time 30 "$site$path" || echo 000)
+            echo "$d  $code  $path"
+            if [ "$code" = "404" ]; then missing=$((missing + 1)); fi
+          done
+          echo "missing=$missing" >> "$GITHUB_OUTPUT"
+          echo "Due posts not live: $missing"
 
       - name: Trigger Vercel production build
-        if: steps.due.outputs.count != '0' || inputs.force == true
+        if: steps.due.outputs.missing != '0' || inputs.force == true
         env:
           VERCEL_DEPLOY_HOOK: ${{ secrets.VERCEL_DEPLOY_HOOK }}
         run: |
@@ -51,4 +76,4 @@ jobs:
             exit 1
           fi
           curl --fail --silent --show-error -X POST "$VERCEL_DEPLOY_HOOK"
-          echo "Build triggered for ${{ steps.due.outputs.today }}"
+          echo "Build triggered"
