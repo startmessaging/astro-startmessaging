@@ -2,7 +2,7 @@
 
 > **This is the master reference for every blog post published on StartMessaging.**  
 > Every human writer and every AI agent generating blog content MUST read and follow this document before writing a single word.  
-> Last updated: 2026-11-29 (answer-first opening rule, `summary` field, persona rule, year-rename scope, question-shaped product H2s)
+> Last updated: 2026-12-02 (post patterns replace the single storytelling pattern; answer-first skeleton; honesty rule for examples; brief before writing; sources in §20)
 
 ---
 
@@ -19,7 +19,7 @@
 9. [Country-Specific Keyword Strategy](#9-country-specific-keyword-strategy)
 10. [Internal Linking Rules](#10-internal-linking-rules)
 11. [Tone, Voice & Human Writing Rules](#11-tone-voice--human-writing-rules)
-11A. [Storytelling-Driven Writing — Keeping Readers Hooked](#11a-storytelling-driven-writing--keeping-readers-hooked)
+11A. [Post Patterns — Pick the Shape From the Search Intent](#11a-post-patterns--pick-the-shape-from-the-search-intent)
 12. [Category-Specific Rules](#12-category-specific-rules)
 13. [What Existing Blogs Get Wrong (Do Not Repeat)](#13-what-existing-blogs-get-wrong-do-not-repeat)
 14. [AI Agent Special Instructions](#14-ai-agent-special-instructions)
@@ -28,6 +28,7 @@
 17. [Cover Images](#17-cover-images)
 18. [Year Dating Policy and Refresh Calendar](#18-year-dating-policy-and-refresh-calendar)
 19. [Indexing Rules Learned From Search Console](#19-indexing-rules-learned-from-search-console)
+20. [Sources Behind the December 2026 Rewrite](#20-sources-behind-the-december-2026-rewrite)
 
 ---
 
@@ -174,10 +175,11 @@ summary: ""                      # Optional. 40-60 word self-contained direct an
 
 ### Required Sections for Every Post
 
-1. **Introduction paragraph** (no heading — appears right after frontmatter, before first H2)
+1. **Answer-first opening** (no heading — right after frontmatter, before the first H2; the direct answer comes in the first two sentences, see §6)
 2. **At least 4 H2 sections** with substantive content
 3. **FAQ section** (`## FAQ` or `## Frequently Asked Questions`) with **3–5 actual Q&As**
 4. **A clear CTA at the end** — link to sign-up, pricing, API docs, or a related product page
+5. **One information-gain element** — our own numbers, a worked calculation, a tested procedure, a decision table, a dated primary-source reading or our own screenshot (§11A)
 
 ---
 
@@ -244,71 +246,48 @@ All blog pages (both list views and individual post layouts) must dynamically su
 
 ## 6. Page Structure Template
 
-Use this exact structural order for every blog post. Sections marked **[Required]** cannot be omitted.
+Every post shares the skeleton below. What goes in the middle depends on the **pattern** you pick in §11A; the opening, FAQ and CTA rules are the same for all of them.
 
 ```mdx
 ---
 [frontmatter — see §3]
 ---
 
-[**Required**] Opening (NO H2 heading): at most ONE hook sentence (a relatable scenario or
-real-world problem), then a 40–60 word self-contained direct answer to the post's primary
-query, with the numbers stated plainly (prices, limits, dates). The answer must make sense
-if quoted alone, so it can be cited by search and AI answers.
-Who is this for? What will they learn? Why does it matter NOW?
-Include the primary keyword naturally in the first 100 words.
-Do not reuse a persona name across posts (check existing posts before naming a character;
-"Kavya" is already used in several). Invent a new name or use an anonymous "a fintech team".
+[**Required**] Opening (NO H2 heading), 80–150 words in total:
 
-💡 STORYTELLING HOOKS — use one of these patterns to open:
-  • "Ravi's fintech app was losing 12% of sign-ups to OTP failures. Here's what he found."
-  • "It's 2 AM. Your OTP delivery rate just dropped to 63%. The on-call Slack channel is on fire."
-  • "Last month, an Indian e-commerce startup cut OTP costs by 40% — without switching providers."
-  DO NOT open with: "In this guide, we will explore…" or "OTP stands for One-Time Password."
+  1. The answer. A 40–60 word self-contained direct answer to the post's primary query, with
+     the numbers stated plainly (prices, limits, dates). It must make sense if quoted alone,
+     so search and AI answers can cite it. This is the first or second sentence of the post,
+     never the fourth paragraph.
+  2. Who this is for and what the rest of the post adds beyond that answer (one or two sentences).
+  3. One product-page link, on a phrase already in the sentence (§10).
 
-[**Required**] ## [First Major Section — What/Why framing]
+  An opening line before the answer is optional and is at most ONE sentence. It may be a
+  concrete fact, a number, a date or a plainly hypothetical situation ("Say your app sends
+  8,000 login OTPs a month."). It may NOT be a named fictional person or an invented outcome
+  (see "Examples and honesty" in §11A).
 
-2–3 paragraphs explaining the core concept or problem.
-If a comparison: briefly introduce both sides here.
-If a tutorial: show the "before" state / what problem we solve.
-Anchor this section to the character/scenario you introduced in the opening.
-Build curiosity — present the tension or challenge before revealing the solution.
+  DO NOT open with: "In this guide, we will explore…", "OTP stands for One-Time Password.",
+  or a paragraph-long scene.
 
-### Sub-section if needed
+[**Required**] ## [Sections 1 to N — follow the skeleton of your pattern in §11A]
 
-Prose + optionally a list or code block.
+Each H2 answers one question a searcher has, and its first sentence answers it. A reader who
+only reads the first sentence under every H2 should still get the full argument. Detail,
+tables, code and caveats follow.
 
-[**Required**] ## [Second Major Section — How It Works / Deep Dive]
+For India: rupee figures, TRAI/RBI references where relevant.
+For other countries: local currency, regulations, platforms.
 
-The main content section. Substantive explanation with real-world context.
-For India: include rupee figures, TRAI/RBI references where relevant.
-For other countries: include local currency, regulations, cultural context.
-Weave mini-stories or real-world examples throughout — don't just list facts.
-Return to your opening scenario periodically to show progression ("This is where Ravi's
-team discovered the actual bottleneck…").
-
-### Sub-section
-
-### Another sub-section
-
-[**Required**] ## [Third Major Section — Practical Application / Steps / Comparison]
-
-For tutorials: working code with language-specific comments.
-For comparisons: feature table + pricing table.
-For use-cases: real numbers, volume estimates, ROI calculations.
-For guides: concrete examples, edge cases, pitfalls.
-Frame practical steps as the "resolution" of the tension set up earlier.
-Use before/after contrasts to make impact tangible.
-
-[Optional] ## [Fourth+ Major Section — Advanced / Edge Cases / Alternatives]
-
-## [Context-specific section title — cost optimization, migration, when to use X vs Y, etc.]
+[**Required**] One "information gain" element somewhere in the body (see §11A): our own
+numbers, a worked calculation, a tested procedure with real output, a decision table, a
+dated reading of a primary source, or a screenshot we took.
 
 [**Required**] ## Frequently Asked Questions
 
 **Q: [Question phrased exactly as users type it in Google]?**
 
-A: [2–4 sentence answer. Substantive. No fluff. If the answer warrants more, use a paragraph.]
+A: [2–4 sentence answer. Substantive. No fluff. One paragraph only: that paragraph is what goes into the schema.]
 
 **Q: [Second question]?**
 
@@ -318,14 +297,16 @@ A: [Answer.]
 
 A: [Answer.]
 
-[3–5 Q&As total. Questions must match real search intent.]
+[3–5 Q&As total. Questions must match real search intent, and must not repeat an H2.]
 
-[**Required**] Final CTA paragraph (no heading — just a closing paragraph with a link).
-Circle back to the opening story/scenario for closure ("Ravi's OTP delivery rate?
-It's now at 98.7% — and his team hasn't touched the DLT portal once.").
+---
+
+[**Required**] Final CTA paragraph (no heading). One or two sentences that state what the
+reader can now do, then the link. No recap of the post, no story callback.
 ```
 
 ---
+
 
 ## 7. SEO Rules — Technical
 
@@ -699,118 +680,166 @@ AI-generated content has patterns that readers (and Google) recognise. Actively 
 
 ---
 
-## 11A. Storytelling-Driven Writing — Keeping Readers Hooked
+## 11A. Post Patterns — Pick the Shape From the Search Intent
 
-> **Core principle: Every blog post should read like a story the reader doesn't want to put down — not like a textbook they're forced to skim.**
+> **Core principle: the query decides the shape of the post. One pattern for every post is the mistake this section replaces.**
 
-Technical content does not have to be boring. The best developer blogs in the world (Stripe's engineering blog, Cloudflare's blog, Basecamp's Signal v. Noise) succeed because they wrap hard technical concepts inside narratives that make you *want* to keep reading. Every StartMessaging blog post must do the same.
+Until December 2026 every post used one pattern: open on a fictional character ("Ravi's fintech app was losing 12% of sign-ups"), thread the character through the post, close the story at the CTA. It was applied to tutorials, price tables, compliance briefs and error-fix pages alike. Three problems came out of the December 2026 review (sources in §20):
 
-### Why Storytelling Matters for Our Blog
+- **The answer arrived late.** A searcher asking "is OTP without DLT legal" met 120 words about a CTO in Chennai first. Pages that put the answer in the first 150 to 200 words are cited by AI answers more often, and readers who want a fact leave when they do not see it.
+- **The stories were invented.** Named people, quotes and result numbers that never happened, published under a real founder's byline. Google's guidance treats fabricated experience as a quality problem, and its October 2026 update names invented creator identities and credentials as deception. An invented case study next to a real author's name is too close to that line.
+- **Every post looked the same.** 300 posts with one skeleton read as produced at scale. Google's own example of commodity content is the generic listicle; its example of what it wants is a first-hand account with a point of view.
 
-- **Retention:** Readers remember stories 22× more than raw facts. A developer who reads a story about an OTP failure at 2 AM will remember StartMessaging's retry logic far better than one who reads a bullet list of features.
-- **Engagement:** Story-driven posts have lower bounce rates and longer time-on-page — both direct Google ranking signals.
-- **Trust:** When you tell a story that mirrors the reader's own experience, they trust you. Trust converts readers into users.
-- **Differentiation:** Most competitor blogs read like dry documentation rewrites. Storytelling makes StartMessaging's content instantly recognizable and shareable.
+Stories are not banned. **Invented ones are.** A real account of something we did, measured or got wrong is the strongest material we have (Pattern 8).
 
-### The Narrative Arc for Technical Content
+### Step 1: write the brief before the post
 
-Every blog post — even a dry compliance guide — should follow this emotional arc:
+Five lines, kept in the PR description or the working notes. If you cannot fill line 4, do not write the post yet.
 
-```
-1. HOOK        → Open with a relatable scenario, problem, or moment of tension
-2. CONTEXT     → Establish why this matters (the stakes)
-3. TENSION     → Present the challenge, the friction, the "it's not that simple" reality
-4. EXPLORATION → Walk through the solution, weaving in technical detail
-5. RESOLUTION  → Show the outcome — the before/after, the measurable result
-6. CALLBACK    → Circle back to the opening scenario for satisfying closure
-```
+| # | Line | Example |
+|---|---|---|
+| 1 | Primary query and intent (know / do / compare / buy / fix) | "otp api cost india", compare-to-buy |
+| 2 | What the top five results are: format, depth, date | Four vendor price pages, one 2025 listicle, none show GST |
+| 3 | Pattern (from the table below) | Pattern 4, cost and data teardown |
+| 4 | Information gain: the one thing our post has that those five do not | First-year total at three volumes with GST and DLT fee, arithmetic shown |
+| 5 | Business fit: which product page it sends the reader to, and why they would go | `/pricing`; the reader is choosing a provider this month |
 
-### Storytelling Techniques — What to Use
+Line 2 is a real check: open the results. The pattern follows what the results page rewards, with one exception: when every result is a thin vendor page, the gap is the opportunity and you write the fuller format.
 
-#### 1. Open With a Scenario, Not a Definition
+### Step 2: pick one pattern
 
-The opening is where you win or lose the reader. Never start with a dry definition or generic statement. Use at most one hook sentence (a *moment* the reader recognizes), then give the 40–60 word direct answer from §6. Do not reuse a persona name across posts. The hook should be something the reader can see, feel, or recognize from their own work.
+| # | Pattern | Use when the query is | Usual category |
+|---|---|---|---|
+| 1 | Answer-first explainer | "what is", "how does X work", "is X legal", "X vs Y difference" | guides |
+| 2 | Build tutorial | "send otp nodejs", "whatsapp webhook signature", "how to set up X" | tutorials |
+| 3 | Comparison and alternatives | "X vs Y", "X alternatives", "best X in India 2027" | comparisons |
+| 4 | Cost and data teardown | "X pricing", "X cost", "how much", benchmarks, calculators | business |
+| 5 | Dated change brief | A rule or platform change with an effective date | compliance |
+| 6 | Troubleshooting runbook | "X not working", "X rejected", an error code, "why is X" | guides, tutorials |
+| 7 | Industry playbook | "whatsapp for clinics", "otp for fintech apps" | use-cases |
+| 8 | Field note (first-hand) | No query needed: something we built, measured, changed or got wrong | business, guides |
 
-| ❌ Boring Opening (Reader Leaves) | ✅ Story Opening (Reader Stays) |
-|---|---|
-| "OTP stands for One-Time Password. It is a security mechanism used for authentication." | "Your user is mid-checkout — ₹4,300 in the cart, thumb hovering over 'Place Order.' The OTP arrives 47 seconds late. They close the app. You just lost a customer to a 6-digit number that took too long." |
-| "DLT registration is a process mandated by TRAI for all businesses sending SMS in India." | "Priya's SaaS startup hit 50,000 users. Time to scale SMS. She opened the DLT portal, saw 14 form fields, 3 document uploads, and a 7-day approval queue — and immediately Googled 'send OTP without DLT India.'" |
-| "In this guide, we will explore WhatsApp Business API and its benefits for Nigerian businesses." | "Chinedu's Lagos electronics shop gets 200 WhatsApp messages a day. He replies to each one manually, between customers. Last Tuesday, he missed a bulk order worth ₦1.2 million because the message got buried. That's the day he searched for 'WhatsApp Business API Nigeria.'" |
+### The eight skeletons
 
-#### 2. Use Characters and Scenarios Throughout (Not Just the Opening)
+Each lists the opening, the H2 order, the proof the pattern needs, and the close. H2 wording is yours; the order is not.
 
-Don't drop the story after the first paragraph. Introduce a relatable character or scenario and **return to them** throughout the post. This creates a narrative thread that pulls the reader forward.
+**Pattern 1 — Answer-first explainer**
+- Opening: the definition or verdict in one or two sentences, then the one condition that changes it.
+- H2s: How it works (mechanism, not marketing) → The variants or cases → Where it breaks or what it costs → What to do in the reader's situation (decision table) → FAQ.
+- Proof: a diagram, table or worked example that makes the mechanism visible. A primary-source link for every rule stated.
+- Close: the decision, restated in one line, and the next step.
 
-- Introduce the character/scenario in the opening
-- Reference them when explaining how a feature solves their specific problem
-- Show their "before" state when discussing challenges
-- Show their "after" state when presenting the solution
-- Close the post by completing their story
+**Pattern 2 — Build tutorial**
+- Opening: what the reader will have working at the end, in what stack, and how long it takes. Then prerequisites as a short list.
+- H2s: Setup and keys → Step 1…N, one outcome per step, code with a sentence before and after → Run it and check the output → Errors you will hit (table: symptom, cause, fix) → Hardening for production → FAQ.
+- Proof: code that was run. Show the real response or log output. State versions.
+- Close: what to build next, with links to the two adjacent tutorials.
+- No scene-setting. A developer who searched for a framework name wants the first code block inside the first screen.
 
-**Example narrative thread for a comparison post:**
-> *Opening:* "Ankit's edtech startup was paying Twilio ₹0.45 per OTP. At 80,000 OTPs/month, that's ₹36,000 — for a startup burning runway."
-> *Mid-post (pricing section):* "At ₹0.25/OTP with StartMessaging, Ankit's monthly spend drops to ₹20,000 — saving ₹1.92 lakh annually."
-> *Closing:* "Ankit migrated in 3 hours with two REST calls. The OTP flow his users experience? Identical. The line item on his AWS bill? Very different."
->
-> (StartMessaging ships no SDKs. Never mention a Node.js, Python, PHP or Java SDK in stories or code; every example is a plain HTTP request.)
+**Pattern 3 — Comparison and alternatives**
+- Opening: the verdict by reader type ("pick A if…, B if…"), then how the comparison was done.
+- H2s: Summary table (first H2, not last) → Method and "last verified" date → Each option: best for, price as of date, strengths, weaknesses → Where we lose (required when StartMessaging is a row) → How to switch → FAQ.
+- Proof: every price and limit linked to the vendor's own page with the date read. A feature table of at least 8 rows.
+- Close: the choice by reader type again, in two lines.
 
-#### 3. Build Curiosity and Tension Before Revealing Solutions
+**Pattern 4 — Cost and data teardown**
+- Opening: the number the reader came for, then what it leaves out.
+- H2s: The headline figure and what it hides → Each cost component, one H2 or H3 each → Worked example at three volumes, arithmetic shown → When the cheaper-looking option wins (say so honestly) → Questions to ask a vendor → FAQ.
+- Proof: a table the reader can recompute. Source and date for every third-party number. Our own number stated exactly.
+- Close: the one-line rule of thumb.
 
-Don't rush to the answer. Let the reader *feel* the problem first. Tension creates the motivation to keep reading.
+**Pattern 5 — Dated change brief**
+- Opening: what changes, on what date, for whom. Three facts in the first two sentences.
+- H2s: What the rule or change says (with the primary source) → Timeline table → Who is affected and who is not → What to change in your account or code, as steps → What is still unknown or unconfirmed → FAQ.
+- Proof: link to the regulator's or platform's own text. Label anything vendor-reported as unconfirmed. Include the disclaimer for regulatory posts (§12).
+- Close: the nearest deadline and the first action.
+- Update in place when the facts move, and say what changed at the top with the date.
 
-- **Before explaining a solution**, spend 1–2 paragraphs on why the problem is hard, why naive approaches fail, or what most teams get wrong.
-- **Use "but" and "the problem is" transitions** to create micro-tension within sections.
-- **Pose questions the reader is already thinking:** "So why not just retry? Because TRAI's scrubbing rules mean a second attempt on the same template within 15 minutes gets blocked."
+**Pattern 6 — Troubleshooting runbook**
+- Opening: the symptom in the reader's words, then the most likely cause and its fix in one sentence.
+- H2s: Quick diagnosis table (symptom → likely cause → jump link) → Causes in order of likelihood, each with how to confirm and how to fix → How to tell it is fixed → How to stop it recurring → FAQ.
+- Proof: real error strings, codes and log lines, copied exactly. A check the reader can run.
+- Close: when to stop debugging and contact the provider or operator.
 
-#### 4. Use Micro-Stories and Concrete Examples Instead of Abstract Claims
+**Pattern 7 — Industry playbook**
+- Opening: the two or three message flows that matter in this industry and what each is worth.
+- H2s: The flows, one per H2, each with trigger, message, timing and what it replaces → Rules specific to the industry (regulator, consent, data) → Cost at a realistic volume (table) → Setup order → What to measure → FAQ.
+- Proof: volumes and costs computed from stated assumptions. Templates or flow outlines the reader can copy.
+- Close: the first flow to ship.
+- "A clinic with two receptionists" is a fine illustration. "Dr. Mehta's clinic recovered eleven Saturday bookings" is an invented result and is not.
 
-Every time you're tempted to write a generic claim, replace it with a specific, concrete micro-story.
+**Pattern 8 — Field note (first-hand)**
+- Opening: what we did or found, in one sentence, with the number.
+- H2s: What we set out to do → What we measured and how (method, dates, sample) → What happened, including what went wrong → What we changed → What you can take from it → FAQ.
+- Proof: the whole post is the proof. Real dates, real numbers, screenshots or query results.
+- Close: what we are doing next.
+- Written with or by the named author, in first person plural. **An AI agent cannot write this pattern from nothing**: it needs the facts supplied (an incident note, a dashboard export, a changelog, a founder's bullet points). No facts supplied, no field note.
 
-| ❌ Abstract Claim | ✅ Concrete Micro-Story |
-|---|---|
-| "OTP failures can lead to revenue loss." | "A food delivery app in Hyderabad found that every 10-second delay in OTP delivery increased cart abandonment by 3.2%. At 50,000 orders/day, that's 1,600 lost orders — daily." |
-| "WhatsApp Business API improves customer engagement." | "A Lagos fashion retailer switched from email to WhatsApp order confirmations. Open rates went from 18% to 94%. Return-related support tickets dropped 40% because customers actually read the sizing guide attached to the confirmation." |
-| "DLT registration can be complex." | "One Bengaluru fintech founder described DLT registration as 'filing taxes for your SMSes.' He spent 11 days getting a single template approved — for a 6-digit OTP message." |
+### Examples and honesty
 
-#### 5. Vary Emotional Pacing — Don't Be Monotone
+Every example in a post is one of three kinds. Say which, in the sentence itself.
 
-Technical writing often falls into a monotone rhythm: explain, list, explain, list. Break this pattern.
+| Kind | How it reads | Rule |
+|---|---|---|
+| **Real** | "In October 2026 we moved our own number…", "Across OTPs we sent in Q3…" | Must be true. Give the date and how it was measured. Confirm with the named author before publishing. |
+| **Illustrative** | "Say an app sends 20,000 OTPs a month.", "Take a clinic with one receptionist." | Plainly hypothetical. No name, no quote, no claimed result. Inputs are stated, outputs are arithmetic the reader can check. |
+| **Sourced** | "Meta's pricing page lists… (read 2 December 2026)." | Link the primary source and give the date read. |
 
-- **After a dense technical section**, insert a short, punchy observation or a one-line story.
-- **After a dramatic scenario**, follow with calm, methodical technical detail — the contrast keeps readers engaged.
-- **Use short paragraphs (even one-sentence paragraphs) for emphasis** after longer explanatory blocks.
-- **Rhetorical questions work** when used sparingly: "But what happens when the SMS never arrives?"
+Not allowed, in any pattern:
 
-#### 6. End With Closure, Not Just a CTA
+- A named fictional person or company presented as if real, with or without a city.
+- An invented quote ("One Bengaluru founder described DLT as…").
+- An invented outcome metric ("cart abandonment fell 3.2%", "saved ₹1.92 lakh a year") that is not the output of arithmetic shown in the post.
+- "A customer of ours…" unless it happened and the customer agreed.
 
-The final paragraph should do two things: (1) complete the narrative arc from the opening, and (2) naturally lead to the CTA. Don't just bolt on a "Sign up for StartMessaging" at the end.
+When a draft needs a real fact that nobody has supplied, the writer leaves the marker `[[NEEDS: what is missing]]` in the text and lists it in the hand-over. The validator fails any post that still contains `[[NEEDS`. A gap that is marked gets filled; a gap that is papered over with an invented number gets published.
 
-| ❌ Abrupt CTA | ✅ Story-Closed CTA |
-|---|---|
-| "To get started with OTP API, sign up at StartMessaging." | "Priya's OTP template? It went live in 4 minutes — no DLT portal, no 7-day wait. If your team is stuck in the same approval queue, you can start sending OTPs in under 5 minutes with StartMessaging's API. [Sign up here](https://app.startmessaging.com/register) and pay ₹0.25 per OTP, nothing else." |
+### Information gain: the one required extra
 
-Do not promise free credits, free OTPs or trial allowances in a CTA unless the pricing page states them on the day you publish. Nothing on the site currently does.
+Before a post ships, name the thing in it that is not on page one of the results for its query. At least one of:
 
-### Storytelling Don'ts
+- **Our own numbers**: delivery or latency figures from our platform, with period and method; counts from our own audits.
+- **A worked calculation** the reader can redo with their inputs.
+- **A tested procedure**: we ran it, here is the real output.
+- **A decision table** that turns the explanation into a choice.
+- **A dated primary-source reading**: what the regulator's or Meta's own page says today, when competing pages quote each other.
+- **Our own screenshot or diagram** of a screen or flow.
 
-- **Don't fabricate real company names or real people.** Use first-name-only fictional characters ("Ravi", "Priya", "Chinedu") or say "a Bengaluru-based fintech startup" — never "Razorpay did X" unless you can cite a public source.
-- **Don't make stories longer than the technical content.** The story is the vehicle — the technical content is the payload. Aim for ~20% narrative, ~80% substance.
-- **Don't use the same story structure in every post.** Vary your openings: sometimes a scenario, sometimes a striking statistic, sometimes a provocative question, sometimes a before/after contrast.
-- **Don't sacrifice accuracy for drama.** Numbers in stories must be realistic and defensible. "47-second OTP delay" is believable. "5-minute OTP delay" stretches credibility.
-- **Don't force stories into sections where a clean list or table is better.** Pricing tables, feature matrices, and code blocks don't need narrative wrapping — just ensure the sections *between* them maintain the storytelling thread.
+Restating what five other pages say, in better prose, is not information gain. If the brief's line 4 is empty, the post is commodity content and will sit in "Crawled, currently not indexed" with the rest (§19).
 
-### Storytelling Quick-Reference by Category
+### Rules that hold across all patterns
 
-| Category | Story Angle |
-|---|---|
-| `tutorials` | "Dev hits a wall → follows this guide → ships the feature." Frame the tutorial as the developer's journey from problem to working code. |
-| `guides` | "Team doesn't understand X → reads this → now they get it." Open with a common misconception or a costly mistake caused by ignorance. |
-| `comparisons` | "CTO needs to pick a provider → evaluates both → makes a data-driven choice." Put the reader in the decision-maker's seat. |
-| `compliance` | "Startup gets a TRAI notice / audit → scrambles → here's what they should have known." Compliance stories write themselves — use the fear of non-compliance as tension. |
-| `use-cases` | "Business in [industry] faces [specific problem] → implements [solution] → sees [measurable result]." Always anchor to a specific scenario with numbers. |
-| `business` | "Founder/CTO reviews monthly costs → discovers savings → switches." Lead with the business outcome, not the technology. |
+- **First sentence under every H2 answers that H2.** Then the detail.
+- **Headings are the reader's questions or the step's outcome**, not labels. They double as the table of contents.
+- **A table, list or code block wherever the content has that shape.** Prose for reasoning, tables for comparisons, numbered lists for sequences. Do not chop reasoning into bullets to look scannable, and do not break a page into tiny fragments for AI systems; Google says there is no such requirement.
+- **Write for the reader, not for a model.** No keyword variants stacked for coverage, no paragraph rewritten to "sound citable". The same clarity serves both.
+- **Images and diagrams when they carry information**, with descriptive alt text. Not decoration.
+- **Every figure has a date or a source.** "As read on 2 December 2026" beats "currently".
+- **Length follows the query.** The minimums in §4 are a floor against thin pages, not a target. Stop when the query is answered and the proof is shown.
+- **Say where we lose.** A comparison or cost post that never concedes anything is read as an advert, by people and by ranking systems.
+
+### Keeping the mix varied
+
+- In any calendar month, no single pattern is more than 40% of the posts published.
+- Before choosing an opening, read the openings of the last five published posts in that country folder and do not repeat their move.
+- At least one Pattern 8 field note a month, as soon as the authors can supply the material. It is the only pattern a competitor cannot copy.
+- Do not publish a separate page for each small variation of one query. One strong page per intent (§19, point 3). Google treats pages made mainly to cover query variations as scaled content abuse.
+
+### Pattern quick reference
+
+| Pattern | First thing on the page | Proof it needs | Never |
+|---|---|---|---|
+| 1 Explainer | The answer and its one condition | Mechanism made visible; primary sources | A dictionary definition followed by a sales pitch |
+| 2 Tutorial | What will work at the end | Code that ran, real output | A story before the first code block |
+| 3 Comparison | Verdict by reader type | Linked, dated prices; "where we lose" | A table where we win every row |
+| 4 Cost teardown | The number | Recomputable table | Rates with no date or source |
+| 5 Change brief | What, when, for whom | Primary-source link | Vendor rumour stated as fact |
+| 6 Runbook | Symptom, likely cause, fix | Exact error strings; a check to run | Causes in random order |
+| 7 Playbook | The flows and their value | Costs from stated assumptions | Invented customer results |
+| 8 Field note | What we found, with the number | Real dates and data | Anything not supplied by the author |
 
 ---
+
 
 ## 12. Category-Specific Rules
 
@@ -964,6 +993,11 @@ After reviewing the existing blog corpus, these patterns were identified as prob
 * **Details:** The indexed-page count fell from 199 to 153 between 19 September and 23 October 2026. The cause was our own URL changes (trailing-slash normalisation, 21 renamed docs and WhatsApp URLs, canonicalising 78 locale docs copies), not a Google penalty. Each change was correct on its own; together, on a crawl-starved domain, they removed pages faster than Google re-indexed the replacements.
 * **Fix:** Batch URL changes, never rename a published slug without a strong reason, never put a year in a slug, and request indexing of the replacement URLs the same day a redirect goes live.
 
+### 🚫 Issue 13: One Storytelling Pattern and Invented Personas on Every Post
+* **Status:** **Rules changed 2026-12-02. Existing posts not yet migrated.**
+* **Details:** Every post published before December 2026 opens on a fictional named character with invented numbers and closes the story at the CTA, whatever the query. See the three problems listed at the top of §11A.
+* **Fix:** New posts follow §6 and §11A. Old posts move across during refresh, highest-impression posts first: replace the persona opening with the direct answer, remove invented quotes and result figures, keep any arithmetic that is shown. Count it as an upgrade or a rewrite under §18 and bump `updatedAt`.
+
 ---
 
 ## 14. AI Agent Special Instructions
@@ -1004,27 +1038,31 @@ Write code inside fenced blocks exactly as it should appear. Do not escape backt
 1. **Read this entire document first.** Not just this section — all of it.
 2. **Identify the country** — which folder does this post go into? Apply all relevant country rules.
 3. **Confirm the category** — which of the six categories applies? Apply all category-specific rules.
-4. **Count your keywords** — decide on 1 primary keyword and 5–9 secondary keywords before writing.
-5. **Count the post length target** — what is the target word count for this category? Write to meet it.
-6. **Verify API Endpoints and Headers** — Always check and confirm the exact documentation (under `src/content/docs/`) before including any API endpoints, request bodies, or integration code snippets in blog posts. Never assume endpoints. The SMS OTP API uses `X-API-Key`; the WhatsApp API uses `Authorization: Bearer` (see the API facts table below).
+4. **Write the five-line brief and pick one pattern** (§11A). Open the current top five results for the primary query before choosing. If line 4 of the brief (information gain) is empty, stop and ask for material instead of writing.
+5. **Count your keywords** — decide on 1 primary keyword and 5–9 secondary keywords before writing.
+6. **Know the length floor** — the category minimum in §4 is a floor against thin pages, not a target. Length follows the query.
+7. **Verify API Endpoints and Headers** — Always check and confirm the exact documentation (under `src/content/docs/`) before including any API endpoints, request bodies, or integration code snippets in blog posts. Never assume endpoints. The SMS OTP API uses `X-API-Key`; the WhatsApp API uses `Authorization: Bearer` (see the API facts table below).
 
 ### Mandatory Writing Constraints
 
 **Structure you MUST follow:**
 - [ ] No H1 in the body (`#` is forbidden in MDX body)
-- [ ] Opening introduction paragraph — no heading — **must use a story hook** (see §11A)
+- [ ] Opening — no heading — **gives the direct answer in the first two sentences** (40–60 words, quotable alone; see §6)
 - [ ] Minimum 4 H2 sections
 - [ ] FAQ section with minimum 3 real Q&A pairs in `**Q:** / A:` format
-- [ ] Closing CTA paragraph (no heading) — **must circle back to the opening story** (see §11A)
+- [ ] Closing CTA paragraph (no heading) — one or two sentences and the link; no recap, no story callback
 - [ ] All frontmatter fields filled correctly
 
-**Storytelling constraints (see §11A for full details):**
-- [ ] Opening paragraph uses a scenario, character, or striking moment — NOT a definition or generic statement
-- [ ] At least one relatable character or scenario is introduced and referenced at least 2 more times throughout the post
-- [ ] Post follows a tension → resolution arc: the problem/challenge is established before the solution is revealed
-- [ ] Abstract claims are replaced with concrete micro-stories or specific examples with real numbers
-- [ ] Closing paragraph completes the narrative arc from the opening before delivering the CTA
-- [ ] Stories use fictional first-name characters or anonymised company descriptions — never real company names without a citable public source
+**Pattern and evidence constraints (see §11A for full details):**
+- [ ] One pattern chosen from the eight in §11A, and its H2 order followed
+- [ ] The first sentence under every H2 answers that H2
+- [ ] At least one information-gain element is present and named in the hand-over
+- [ ] Every example is real, illustrative or sourced, and reads as what it is
+- [ ] No named fictional person or company, no invented quote, no invented result metric
+- [ ] Anything that needs a real fact nobody supplied is marked `[[NEEDS: ...]]` and listed in the hand-over, never filled with a plausible number
+- [ ] Every third-party figure carries a source link or a "read on" date
+- [ ] Pattern 8 (field note) is written only from material the named author supplied
+- [ ] The opening does not repeat the move used by the last five posts in the same country folder
 
 **Tone constraints:**
 - [ ] Do NOT start with "In today's [adjective] world..."
@@ -1035,7 +1073,7 @@ Write code inside fenced blocks exactly as it should appear. Do not escape backt
 - [ ] Do NOT pad content to hit word count — every sentence must earn its place
 - [ ] Do NOT repeat the same idea in different sections with different words
 - [ ] DO vary sentence length — mix short punchy sentences with longer technical explanations
-- [ ] DO vary emotional pacing — alternate dense technical sections with punchy observations or short story beats
+- [ ] DO vary pacing — follow a dense technical section with a short plain statement of what it means for the reader
 
 **Content accuracy:**
 - [ ] All StartMessaging pricing must be exactly ₹0.25/OTP for India (not approximately, not "around")
@@ -1107,6 +1145,9 @@ AI agents must self-check against this list before finalising:
 [ ] FAQ section with at least 3 real Q&A pairs?
 [ ] Post meets minimum word count for its category?
 [ ] No AI clichés ("delve", "leverage", "Furthermore", etc.)?
+[ ] Direct answer in the first two sentences; one pattern from §11A followed?
+[ ] No named fictional people, invented quotes or invented results; no `[[NEEDS` markers left?
+[ ] One information-gain element present?
 [ ] Country-specific requirements (local currency, native context, regulations, languages) met?
 [ ] All internal links use relative paths with country-specific prefixes (e.g. /mx/docs/whatsapp/webhooks for Mexico) unless default routing is required?
 [ ] No raw `tags:` field in frontmatter?
@@ -1130,16 +1171,16 @@ Use this before every post goes live.
 ### Content Quality
 
 - [ ] Met minimum word count for the post's category
-- [ ] Opening paragraph uses a story hook — scenario, character, or striking moment (see §11A)
+- [ ] Opening gives the direct answer in the first two sentences (see §6)
 - [ ] Opening paragraph sets context without a heading
-- [ ] At least one narrative thread (character/scenario) runs through the post, referenced 2+ times
+- [ ] One pattern from §11A chosen and its section order followed; brief written first
 - [ ] 4–8 H2 sections with meaningful, keyword-informed titles
 - [ ] No orphan H2s with only 1 paragraph — each section has substance
 - [ ] FAQ section has 3–5 real questions and complete answers
-- [ ] Closing CTA links to sign-up or relevant product page AND circles back to the opening story
+- [ ] Closing CTA links to sign-up or a relevant product page in one or two sentences
 - [ ] All code blocks are syntactically correct and runnable
 - [ ] No passive "AI voice" phrases (see §11)
-- [ ] Post follows a tension → resolution arc, not a flat info-dump (see §11A)
+- [ ] One information-gain element present; every example is real, illustrative or sourced; nothing invented (see §11A)
 
 ### Frontmatter
 
@@ -1193,15 +1234,18 @@ H4:             rarely — deep detail only
 H5/H6:         never use
 
 REQUIRED SECTIONS:
-  1. Opening paragraph — STORY HOOK (scenario/character/moment)
-  2. 4+ H2 sections — maintain narrative thread throughout
+  1. Opening — DIRECT ANSWER in the first two sentences (40–60 words)
+  2. 4+ H2 sections — in the order of the chosen pattern (§11A)
   3. FAQ (3–5 real Q&As in **Q:** / A: format)
-  4. Closing CTA — circle back to opening story
+  4. Closing CTA — one or two sentences and the link
+  5. One information-gain element
 
-STORYTELLING ARC (every post):
-  HOOK → CONTEXT → TENSION → EXPLORATION → RESOLUTION → CALLBACK
-  Open with a moment. Build the problem. Walk through the solution.
-  Close by completing the story. (~20% narrative, ~80% substance)
+PATTERNS (pick ONE per post, §11A):
+  1 Explainer | 2 Tutorial | 3 Comparison | 4 Cost teardown
+  5 Change brief | 6 Runbook | 7 Playbook | 8 Field note (real only)
+  Brief first: query + intent, what ranks, pattern, information gain, business fit.
+  Examples are REAL, ILLUSTRATIVE or SOURCED. Nothing invented. Gaps -> [[NEEDS: ...]]
+  No pattern above 40% of a month's posts.
 
 INDIA SPECIFICS:
   Currency: ₹ or Rs (₹0.25/OTP is fixed — never change)
@@ -1259,6 +1303,7 @@ Searchers add the next year to queries from December and the volume peaks Januar
 - **Refresh pass each December and January:** change "2026" to "2027" in the title, update the facts, bump `updatedAt`. 22 existing files across `src/content/blog/*/` contain 2024, 2025 or 2026 in the filename. The rename batch is limited to the annual pricing posts, chosen from Search Console data: each gets a new year-free slug with a 301 from the old one, done in one batch so the redirect cost lands once. All other dated slugs keep their URL and only get their titles refreshed.
 - **Rename batch done 2026-11-29.** The six annual pricing slugs were renamed to year-free slugs with permanent 301s in `vercel.json` (old to new, same country prefix): `whatsapp-business-api-pricing-india-2026` to `whatsapp-business-api-pricing-india`; `whatsapp-business-api-pricing-nigeria-2026` to `whatsapp-business-api-pricing-nigeria`; `whatsapp-business-api-ucretli-mi-fiyatlandirma-2026` to `whatsapp-business-api-ucretli-mi-fiyatlandirma`; `harga-whatsapp-business-api-resmi-2026` to `harga-whatsapp-business-api-resmi`; `precio-api-whatsapp-business-mexico-2026` to `precio-api-whatsapp-business-mexico`; `preco-api-whatsapp-business-brasil-2026` to `preco-api-whatsapp-business-brasil`. All remaining dated slugs keep their URLs.
 - **Dated posts are published four to eight weeks before the date** they target (INR billing cut-off 1 January 2027, Graph API v21 removal 21 January, new-account marketing cut-off 13 April, DPDP full obligations 13 May, Brazil BRL cut-off 30 June, Cloud API marketing sunset 13 October, government free messages end 31 December). Later than that and the post misses the search peak.
+- **Three sizes of refresh.** Optimisation: small on-page edits (title, a figure, a link). Upgrade: roughly 15% to 70% of the content changes; bump `updatedAt`. Rewrite: more than 70% changes, usually to move an old storytelling post onto a §11A pattern; bump `updatedAt` and note the rewrite at the top. Merge overlapping posts instead of refreshing both.
 - **"Best of" roundups** need a methodology section, a "last verified" date, and an honest StartMessaging row. Quarterly refresh.
 - The dated timeline with sources is in the local `docs/seo-research-2026-11/03-2027-timeline.md`. Verify any vendor-reported Meta figure against Meta's pricing page before publishing numbers.
 
@@ -1273,7 +1318,35 @@ What that means for writers:
 3. **Fewer, stronger URLs beat more URLs.** Merge overlapping posts (the audit found ten cannibalising clusters: DLT, DPDP, voice OTP, SIM swap, passkeys, SEBI, TRAI, smishing, OTP fraud, WhatsApp pricing). One pillar per intent.
 4. **URL changes are expensive.** See Issue 12. Batch them, redirect them, and request re-indexing the same day.
 5. **Hold volume until the indexed line turns up.** Publish the dated pieces regardless, but scale to 8 to 12 posts a month only after Search Console shows the indexed count rising for two consecutive weeks.
-6. **Measure in Search Console, not in rankings.** Baseline 23 October 2026: 153 indexed, about 135 impressions a day. Targets: 250 indexed and 400 impressions a day by 31 January 2027; 400 and 1,500 by 30 April 2027.
+6. **One page per intent.** Do not publish a separate post for each wording of the same query. Google names pages made mainly to cover query variations as scaled content abuse, and they compete with each other anyway.
+7. **Check AI visibility where Google reports it.** The Search Console generative AI performance report and the Insights report show which query groups surface our pages in AI Overviews and AI Mode. Review monthly; rising query groups are the next briefs.
+8. **Measure in Search Console, not in rankings.** Baseline 23 October 2026: 153 indexed, about 135 impressions a day. Targets: 250 indexed and 400 impressions a day by 31 January 2027; 400 and 1,500 by 30 April 2027.
+
+---
+
+## 20. Sources Behind the December 2026 Rewrite
+
+The pattern rules in §6 and §11A came out of a review on 2 December 2026. Re-read the two primary sources before the next rewrite; both change.
+
+**Google, "Optimizing your website for generative AI features on Google Search"** (`developers.google.com/search/docs/fundamentals/ai-optimization-guide`, read 2 December 2026). What we took from it:
+
+- AI Overviews and AI Mode run on the normal Search index and ranking systems. A page must be indexed and snippet-eligible to appear. Optimising for them "is still SEO".
+- The item Google says matters most over time is non-commodity content: a unique point of view, first-hand experience, things "based on what you know about the topic", not a recycling of what other pages say. Its own contrast: "7 Tips for First-Time Homebuyers" (commodity) against a first-hand account of one specific decision (non-commodity).
+- Not needed, in Google's words: new machine-readable files or `llms.txt` (Google Search ignores them; keep ours for other services, spend no time on it), breaking content into tiny chunks, rewriting content in a special style for AI, long-tail keyword coverage, special schema. There is no ideal page length. Structured data stays useful for rich results only.
+- Seeking inauthentic mentions is discouraged. Making separate pages for every query variation or fan-out query is scaled content abuse.
+- Organise for readers: paragraphs, sections, clear headings; images and video where they help.
+- Measurement: the Search Console generative AI performance report and the Insights report show which query groups surface our pages in AI answers. Add both to the monthly review in §19.
+
+**Backlinko, "How to Create an Effective SEO Strategy"** (`backlinko.com/seo-strategy`, last updated 24 October 2026; a Semrush property, so tool recommendations are promotional). What we took from it:
+
+- Start from business outcomes, not rankings. For a lead-generation SaaS the priority is bottom-funnel commercial queries: comparison, pricing, problem-solution pages. Traffic to posts that do not convert is a vanity metric.
+- Topic research starts with customers (sales and support questions, cancellation reasons), then competitors' highest-traffic pages, then autocomplete, AI chat, YouTube and Reddit, and only then a keyword tool.
+- Check the results page before writing: format, depth, freshness, proof. Write a brief. Ask whether we can make something clearly better than what ranks. This is the brief in §11A.
+- "Information gain" options: original data, a unique framework, custom visuals, advanced tactics, clearer organisation. Any data needs a stated method.
+- Give each post a hook worth linking to: a stat, chart or quotable takeaway.
+- Refresh in three tiers: optimisation (small on-page edits), upgrade (roughly 15% to 70% of the content changed), rewrite (more than 70%). Consolidate overlapping pages. Adopted in §18.
+
+**Other inputs, weaker evidence.** Vendor-run citation studies from 2026 (CXL's review of 100 AI Overview citations, an AirOps analysis reported by Searchbloom, HubSpot's State of AEO report) agree on direction: content near the top of a page is cited most, answer-first pages are cited more than pages with a conventional intro, FAQ sections and a year in the title correlate with citations. All are correlational and published by companies selling the service, so we use the direction and ignore the exact percentages. A Contentful and Benchmarker survey of 321 B2B SaaS marketing leaders (2026) found only 18% of low performers' content budget goes to decision-stage content, which supports weighting Patterns 3 and 4. Google's 1 October 2026 update to its helpful-content page names fabricated author identities and credentials as deception; it does not mention invented anecdotes, and the rule against them in §11A is our own reading of the direction, not a quoted Google rule.
 
 ---
 

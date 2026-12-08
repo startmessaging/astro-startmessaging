@@ -72,6 +72,8 @@ Always follow the translation hierarchy in the codebase:
 - **Frontmatter Schema:** Must contain `title`, `description`, `publishedAt`, `country`, and `category` (one of `'tutorials', 'guides', 'comparisons', 'compliance', 'use-cases', 'business'`).
 - **Canonical Overrides:** For duplicated posts across country folders, set `canonicalCountry: "in"` (or the primary country folder) on the duplicates so their canonical tag points back to the master copy.
 - **Full writing rules:** [BLOG_WRITING_GUIDELINES.md](./BLOG_WRITING_GUIDELINES.md). Read it before writing or editing a post.
+- **Blog pipeline:** three project agents in `.claude/agents/` (`blog-researcher`, `blog-writer`, `blog-reviewer`) and two skills in `.claude/skills/` (`blog` runs the pipeline; `blog-rules` is the short working copy of the rules plus the eight post patterns). Hand-over between agents is a brief file in `docs/briefs/` (local, not in git). The reviewer is always a different agent from the writer.
+- **Nothing invented:** no fictional named people, quotes or results in posts. A missing fact is written as `[[NEEDS: ...]]`, which fails the validator until it is filled.
 
 ---
 
