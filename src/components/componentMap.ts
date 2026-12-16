@@ -13,6 +13,8 @@ import ComingSoon           from './sections/ComingSoon.astro';
 import HowItWorks           from './sections/HowItWorks.astro';
 import ServiceCards          from './sections/ServiceCards.astro';
 import FeatureMap            from './sections/FeatureMap.astro';
+import VideoHub              from './sections/VideoHub.astro';
+import VideoRoadmap          from './sections/VideoRoadmap.astro';
 import TestimonialsSection   from './sections/TestimonialsSection.astro';
 import FaqSection            from './sections/FaqSection.astro';
 import TrustBadges           from './sections/TrustBadges.astro';
@@ -51,6 +53,8 @@ export const componentMap: Record<string, any> = {
   stepFlow:        StepFlow,
   contactChannels: ContactChannels,
   videoEmbed:      VideoEmbed,
+  videoHub:        VideoHub,
+  videoRoadmap:    VideoRoadmap,
   richText:        RichText,
   policyBody:      PolicyBody,
   useCaseGrid:     UseCaseGrid,

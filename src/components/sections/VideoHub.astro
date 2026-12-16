@@ -1,0 +1,710 @@
+---
+/**
+ * VideoHub — the /videos library: hero with a few floating picks around a small video bento, a sticky chapter
+ * bar with search and scroll-spy, tracks → chapters → video cards, and "up next"
+ * hand-offs so the visitor always sees there is more below.
+ *
+ * Example JSON:
+ * {
+ *   "type": "videoHub",
+ *   "props": {
+ *     "badge": { "en": "Video Tutorials" },
+ *     "title": { "en": "Learn by Watching" },
+ *     "subtitle": { "en": "..." },
+ *     "subtitleNoSms": { "en": "..." },          // used where SMS is not sold
+ *     "leads":    { "wa": "videoId", "sms": "videoId", "waAlt": "videoId" },  // playable bento tiles; waAlt replaces SMS outside India
+ *     "floating": ["videoId", ...],                       // up to 5 picks floating at the sides (wide screens)
+ *     "tracks": [
+ *       {
+ *         "id": "sms", "theme": "sms", "countries": ["in"],
+ *         "title": { "en": "SMS & OTP" }, "subtitle": { "en": "..." },
+ *         "chapters": [
+ *           { "heading": { "en": "..." }, "subheading": { "en": "..." },
+ *             "videos": [ { "videoId": "abc", "title": {...}, "description": {...},
+ *                           "uploadDate": "2026-10-19T23:34:52-07:00", "duration": "PT5M35S" } ] }
+ *         ]
+ *       }
+ *     ]
+ *   }
+ * }
+ *
+ * Videos with `uploadDate` get VideoObject JSON-LD. Players load on click (no YouTube JS up front).
+ */
+import { r } from '@/i18n/r';
+import { COUNTRY_CONFIG, type Country } from '@/config/countries';
+import CurveBackground from '@/components/ui/CurveBackground.astro';
+import ChannelIcon from '@/components/ui/ChannelIcon.astro';
+
+const { badge, title, subtitle, subtitleNoSms, leads = {}, floating = [], tracks: rawTracks = [], country, theme = 'sms' } = Astro.props;
+// One theme for the whole page: indigo on the India root, teal everywhere else
+const isWa = theme === 'whatsapp';
+const accent = isWa ? 'var(--color-accent-wa)' : 'var(--color-primary)';
+
+const UI: Record<string, Record<string, string>> = {
+  videos: { en: 'videos', pt: 'vídeos', es: 'videos', id: 'video', ar: 'فيديو', tr: 'video' },
+  chapters: { en: 'chapters', pt: 'capítulos', es: 'capítulos', id: 'bab', ar: 'فصول', tr: 'bölüm' },
+  startHere: { en: 'Start here', pt: 'Comece aqui', es: 'Empiece aquí', id: 'Mulai dari sini', ar: 'ابدأ من هنا', tr: 'Buradan başlayın' },
+  startHereHint: { en: 'Four videos that cover the essentials.', pt: 'Quatro vídeos com o essencial.', es: 'Cuatro videos con lo esencial.', id: 'Empat video berisi hal-hal penting.', ar: 'أربعة فيديوهات تغطي الأساسيات.', tr: 'Temel konuları anlatan dört video.' },
+  browse: { en: 'Browse all videos', pt: 'Ver todos os vídeos', es: 'Ver todos los videos', id: 'Lihat semua video', ar: 'تصفح كل الفيديوهات', tr: 'Tüm videolara göz atın' },
+  search: { en: 'Search videos', pt: 'Buscar vídeos', es: 'Buscar videos', id: 'Cari video', ar: 'ابحث في الفيديوهات', tr: 'Videolarda ara' },
+  chapterNav: { en: 'Jump to a chapter', pt: 'Ir para um capítulo', es: 'Ir a un capítulo', id: 'Lompat ke bab', ar: 'انتقل إلى فصل', tr: 'Bir bölüme git' },
+  noResults: { en: 'No video matches that search. Try a shorter word, such as "template" or "API".', pt: 'Nenhum vídeo encontrado. Tente uma palavra mais curta, como "template" ou "API".', es: 'Ningún video coincide. Pruebe una palabra más corta, como "plantilla" o "API".', id: 'Tidak ada video yang cocok. Coba kata yang lebih pendek, misalnya "template" atau "API".', ar: 'لا يوجد فيديو مطابق. جرّب كلمة أقصر مثل "قالب" أو "API".', tr: 'Eşleşen video yok. "şablon" veya "API" gibi daha kısa bir sözcük deneyin.' },
+  clear: { en: 'Clear search', pt: 'Limpar busca', es: 'Borrar búsqueda', id: 'Hapus pencarian', ar: 'مسح البحث', tr: 'Aramayı temizle' },
+  results: { en: 'results', pt: 'resultados', es: 'resultados', id: 'hasil', ar: 'نتيجة', tr: 'sonuç' },
+  upNext: { en: 'Up next', pt: 'A seguir', es: 'Siguiente', id: 'Berikutnya', ar: 'التالي', tr: 'Sıradaki' },
+  nextTrack: { en: 'Next track', pt: 'Próxima trilha', es: 'Siguiente ruta', id: 'Jalur berikutnya', ar: 'المسار التالي', tr: 'Sonraki parkur' },
+  watchNext: { en: 'Go to', pt: 'Ir para', es: 'Ir a', id: 'Buka', ar: 'انتقل إلى', tr: 'Git:' },
+  endTitle: { en: 'That is every video', pt: 'Esses são todos os vídeos', es: 'Esos son todos los videos', id: 'Itu semua videonya', ar: 'هذه كل الفيديوهات', tr: 'Tüm videolar bu kadar' },
+  endBody: { en: 'Missing a topic? Tell us on the contact page and we will film it.', pt: 'Faltou um tema? Conte na página de contato e vamos gravar.', es: '¿Falta un tema? Cuéntenos en la página de contacto y lo grabaremos.', id: 'Ada topik yang belum ada? Beri tahu kami lewat halaman kontak dan kami akan membuatnya.', ar: 'ينقصك موضوع؟ أخبرنا عبر صفحة التواصل وسنصوّره.', tr: 'Eksik bir konu mu var? İletişim sayfasından bize yazın, çekelim.' },
+  top: { en: 'Back to top', pt: 'Voltar ao topo', es: 'Volver arriba', id: 'Kembali ke atas', ar: 'العودة للأعلى', tr: 'Başa dön' },
+  play: { en: 'Play video', pt: 'Reproduzir vídeo', es: 'Reproducir video', id: 'Putar video', ar: 'تشغيل الفيديو', tr: 'Videoyu oynat' },
+  part: { en: 'Part', pt: 'Parte', es: 'Parte', id: 'Bagian', ar: 'الجزء', tr: 'Bölüm' },
+  total: { en: 'total', pt: 'no total', es: 'en total', id: 'total', ar: 'إجمالاً', tr: 'toplam' },
+  realDash: { en: 'real dashboard, no slides', pt: 'painel real, sem slides', es: 'panel real, sin diapositivas', id: 'dasbor asli, tanpa slide', ar: 'لوحة تحكم حقيقية، بلا شرائح', tr: 'gerçek panel, slayt yok' },
+  smsVideos: { en: 'SMS videos', pt: 'vídeos de SMS', es: 'videos de SMS', id: 'video SMS', ar: 'فيديوهات SMS', tr: 'SMS videosu' },
+  waVideos: { en: 'WhatsApp videos', pt: 'vídeos de WhatsApp', es: 'videos de WhatsApp', id: 'video WhatsApp', ar: 'فيديوهات واتساب', tr: 'WhatsApp videosu' },
+  min: { en: 'min', pt: 'min', es: 'min', id: 'mnt', ar: 'دقيقة', tr: 'dk' },
+  contact: { en: 'Contact us', pt: 'Fale conosco', es: 'Contáctenos', id: 'Hubungi kami', ar: 'تواصل معنا', tr: 'Bize ulaşın' },
+};
+const lang = COUNTRY_CONFIG[country as Country]?.lang ?? 'en';
+const ui = (k: string) => UI[k]?.[lang] ?? UI[k]?.en ?? k;
+
+const fmtDuration = (iso?: string) => {
+  const m = iso?.match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/);
+  if (!m) return '';
+  const [h, min, s] = [Number(m[1] ?? 0), Number(m[2] ?? 0), Number(m[3] ?? 0)];
+  const ss = String(s).padStart(2, '0');
+  return h ? `${h}:${String(min).padStart(2, '0')}:${ss}` : `${min}:${ss}`;
+};
+
+// Tracks visible in this country, with stable ids and a flat chapter order
+const tracks = rawTracks
+  .filter((t: any) => !t.countries || t.countries.includes(country))
+  .map((t: any) => ({
+    ...t,
+    chapters: t.chapters.map((c: any, i: number) => ({ ...c, id: `${t.id}-${i + 1}`, trackId: t.id })),
+  }));
+const allChapters = tracks.flatMap((t: any) => t.chapters);
+const allVideos = allChapters.flatMap((c: any) => c.videos);
+const videoById: Record<string, any> = Object.fromEntries(allVideos.map((v: any) => [v.videoId, v]));
+const chapterOfVideo: Record<string, string> = {};
+allChapters.forEach((c: any) => c.videos.forEach((v: any) => (chapterOfVideo[v.videoId] = c.id)));
+
+const thumbOf = (v: any, q: 'mq' | 'hq' = 'hq') => v.thumbnail ?? `https://i.ytimg.com/vi/${v.videoId}/${q}default.jpg`;
+const secs = (iso?: string) => {
+  const m = iso?.match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/);
+  return m ? Number(m[1] ?? 0) * 3600 + Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0) : 0;
+};
+const trackVideos = (id: string) => tracks.find((t: any) => t.id === id)?.chapters.flatMap((c: any) => c.videos) ?? [];
+const minsOf = (list: any[]) => Math.round(list.reduce((n, v) => n + secs(v.duration), 0) / 60);
+const totalSecs = allVideos.reduce((n: number, v: any) => n + secs(v.duration), 0);
+const runtime = totalSecs >= 3600 ? `${Math.floor(totalSecs / 3600)}h ${Math.round((totalSecs % 3600) / 60)}m` : `${Math.round(totalSecs / 60)}m`;
+const smsList = trackVideos('sms');
+const waList = trackVideos('wa');
+const waLead = videoById[leads.wa] ?? waList[0];
+const smsLead = videoById[leads.sms] ?? smsList[0];
+const chapterLabel = (videoId: string) => {
+  const c = allChapters.find((x: any) => x.id === chapterOfVideo[videoId]);
+  const t = c && tracks.find((x: any) => x.id === c.trackId);
+  return !c ? '' : t.chapters.length === 1 ? r(t.title, country) : r(c.shortHeading ?? c.heading, country);
+};
+// Where SMS is not sold, the second tile shows another WhatsApp video instead
+const sideLead = smsLead ?? videoById[leads.waAlt] ?? waList[1];
+const sideLabel = smsLead ? r(tracks.find((t: any) => t.id === 'sms')?.title, country) : chapterLabel(sideLead?.videoId);
+// Floating picks sit at fixed spots around the bento; picks from a hidden track are skipped
+const FLOAT_SPOTS = [
+  { pos: 'left:2.5%;top:9%', rot: -4 }, { pos: 'left:4%;top:58%', rot: 3 },
+  { pos: 'right:2.5%;top:7%', rot: 4 }, { pos: 'right:4.5%;top:42%', rot: -3 }, { pos: 'right:2%;top:68%', rot: 2 },
+];
+const floats = floating.map((id: string) => videoById[id]).filter(Boolean).slice(0, 5)
+  .map((v: any, i: number) => ({ v, ...FLOAT_SPOTS[i] }));
+const big = (v: any) => v.thumbnail ?? `https://i.ytimg.com/vi/${v.videoId}/maxresdefault.jpg`;
+const heroSubtitle = tracks.length === 1 && subtitleNoSms ? subtitleNoSms : subtitle;
+
+const schemas = allVideos
+  .filter((v: any) => v.uploadDate)
+  .map((v: any) => ({
+    '@context': 'https://schema.org',
+    '@type': 'VideoObject',
+    name: r(v.title, country),
+    description: r(v.description ?? v.title, country),
+    thumbnailUrl: v.thumbnail ? new URL(v.thumbnail, Astro.site ?? 'https://startmessaging.com').href : `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`,
+    uploadDate: v.uploadDate,
+    ...(v.duration ? { duration: v.duration } : {}),
+    embedUrl: `https://www.youtube.com/embed/${v.videoId}`,
+  }));
+
+const ytIcon = `<svg viewBox="0 0 68 48" aria-hidden="true"><path d="M66.5 7.7c-.8-2.9-3-5.2-5.9-6C55.3.3 34 .3 34 .3s-21.3 0-26.6 1.4c-2.9.8-5.1 3.1-5.9 6C.1 13 .1 24 .1 24s0 11 1.4 16.3c.8 2.9 3 5.2 5.9 6C12.7 47.7 34 47.7 34 47.7s21.3 0 26.6-1.4c2.9-.8 5.1-3.1 5.9-6C67.9 35 67.9 24 67.9 24s0-11-1.4-16.3z" fill="#f00"/><path d="M45 24 27 14v20z" fill="#fff"/></svg>`;
+---
+
+{schemas.map((s: any) => <script type="application/ld+json" is:inline set:html={JSON.stringify(s)} />)}
+
+<div class="vh" data-video-hub style={`--t:${accent}`}>
+  {/* ───────── Hero: floating picks around a small video bento ───────── */}
+  <section class="vh-hero" aria-labelledby="vh-title">
+    <CurveBackground theme={isWa ? 'whatsapp' : 'sms'} />
+    {floats.map((f: any, i: number) => (
+      <a href={`#v-${f.v.videoId}`} class="vh-float" style={`${f.pos};--r:${f.rot}deg;--delay:${-i * 1.3}s`} data-goto={f.v.videoId}>
+        <span class="vh-float__thumb">
+          <img src={thumbOf(f.v, 'mq')} alt="" width="320" height="180" loading="eager" decoding="async" />
+          {f.v.duration && <span class="vh-time">{fmtDuration(f.v.duration)}</span>}
+        </span>
+        <span class="vh-float__cap"><small>{chapterLabel(f.v.videoId)}</small>{r(f.v.title, country)}</span>
+      </a>
+    ))}
+
+    <div class="vh-hero__inner">
+      {badge && <p class="vh-kicker">{r(badge, country)}</p>}
+      <h1 id="vh-title" class="vh-title">{r(title, country)}</h1>
+      <p class="vh-stats"><strong>{allVideos.length}</strong> {ui('videos')} <span>·</span> <strong>{runtime}</strong> {ui('total')} <span>·</span> {ui('realDash')}</p>
+      <p class="vh-sr">{r(heroSubtitle, country)}</p>
+
+      <div class:list={['vh-bento', !smsLead && 'vh-bento--single']}>
+        {waLead && (
+          <div class="vh-bt vh-bt--hero">
+            <button type="button" class="vh-bt__media" data-inline={waLead.videoId} data-title={r(waLead.title, country)} aria-label={`${ui('play')}: ${r(waLead.title, country)}`}>
+              <img src={big(waLead)} alt="" width="640" height="360" onerror="this.onerror=null;this.src=this.src.replace('maxresdefault','hqdefault')" />
+              <span class="vh-play" aria-hidden="true"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></span>
+              {waLead.duration && <span class="vh-time">{fmtDuration(waLead.duration)}</span>}
+            </button>
+            <p class="vh-bt__cap"><span><ChannelIcon name="whatsapp" class="w-4 h-4" /> {ui('startHere')}</span>{r(waLead.title, country)}</p>
+          </div>
+        )}
+        {sideLead && (
+          <div class="vh-bt vh-bt--sms">
+            <button type="button" class="vh-bt__media" data-inline={sideLead.videoId} data-title={r(sideLead.title, country)} aria-label={`${ui('play')}: ${r(sideLead.title, country)}`}>
+              <img src={big(sideLead)} alt="" width="640" height="360" onerror="this.onerror=null;this.src=this.src.replace('maxresdefault','hqdefault')" />
+              <span class="vh-play vh-play--sm" aria-hidden="true"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></span>
+              {sideLead.duration && <span class="vh-time">{fmtDuration(sideLead.duration)}</span>}
+            </button>
+            <p class="vh-bt__cap"><span><ChannelIcon name={smsLead ? 'sms' : 'whatsapp'} class="w-4 h-4" /> {sideLabel}</span>{r(sideLead.title, country)}</p>
+          </div>
+        )}
+        {smsList.length > 0 && (
+          <a href="#track-sms" class="vh-bt vh-bt--num vh-bt--num-sms">
+            <strong>{smsList.length}</strong>
+            <span>{ui('smsVideos')}<em>{minsOf(smsList)} {ui('min')}</em></span>
+          </a>
+        )}
+        {waList.length > 0 && (
+          <a href="#track-wa" class="vh-bt vh-bt--num vh-bt--num-wa">
+            <strong>{waList.length}</strong>
+            <span>{ui('waVideos')}<em>{minsOf(waList)} {ui('min')}</em></span>
+          </a>
+        )}
+      </div>
+    </div>
+  </section>
+
+  {/* ───────── Sticky chapter bar ───────── */}
+  <div id="library" class="vh-bar" data-bar>
+    <div class="vh-wrap vh-bar__row">
+      <nav class="vh-chips" aria-label={ui('chapterNav')} data-chips>
+        {tracks.map((t: any) => (
+          <>
+            {tracks.length > 1 && (
+              <a href={`#track-${t.id}`} class="vh-chip vh-chip--track" data-chip={`track-${t.id}`}>
+                {r(t.title, country)}
+              </a>
+            )}
+            {(tracks.length > 1 || t.chapters.length > 1) && t.chapters.length > 1 && t.chapters.map((c: any) => (
+              <a href={`#ch-${c.id}`} class="vh-chip" data-chip={`ch-${c.id}`}>
+                {r(c.shortHeading ?? c.heading, country)}
+              </a>
+            ))}
+          </>
+        ))}
+      </nav>
+      <div class="vh-search">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input type="search" data-search-input placeholder={ui('search')} aria-label={ui('search')} autocomplete="off" />
+      </div>
+    </div>
+    <div class="vh-progress" aria-hidden="true"><span data-progress></span></div>
+  </div>
+  <p class="vh-sr" role="status" aria-live="polite" data-status data-results-label={ui('results')}></p>
+
+  {/* ───────── Library ───────── */}
+  <div class="vh-library">
+    {tracks.map((t: any, ti: number) => {
+      const count = t.chapters.reduce((n: number, c: any) => n + c.videos.length, 0);
+      return (
+        <section id={`track-${t.id}`} class="vh-track" data-track>
+          <div class="vh-wrap">
+            <header class="vh-track__head">
+              <h2 class="vh-track__title">{r(t.title, country)}</h2>
+              <p class="vh-track__sub">{count} {ui('videos')}{t.chapters.length > 1 ? ` · ${t.chapters.length} ${ui('chapters')}` : ''}{t.subtitle && <>. {r(t.subtitle, country)}</>}</p>
+            </header>
+
+            {t.chapters.map((c: any) => {
+              const flatIdx = allChapters.findIndex((x: any) => x.id === c.id);
+              const next = allChapters[flatIdx + 1];
+              const nextTrack = next && next.trackId !== t.id ? tracks.find((x: any) => x.id === next.trackId) : null;
+              return (
+                <div id={`ch-${c.id}`} class="vh-chapter" data-chapter>
+                  <div class="vh-chapter__head">
+                    <h3 class="vh-chapter__title">{r(c.heading, country)}</h3>
+                    {c.subheading && <p class="vh-chapter__sub">{r(c.subheading, country)}</p>}
+                  </div>
+                  <ul class="vh-grid">
+                    {c.videos.map((v: any, vi: number) => {
+                      const text = `${r(v.title, country)} ${v.description ? r(v.description, country) : ''}`.toLowerCase();
+                      return (
+                        <li id={`v-${v.videoId}`} class="vh-card" data-video-card data-text={text}>
+                          <a
+                            href={`https://www.youtube.com/watch?v=${v.videoId}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            data-yt-facade={v.videoId}
+                            data-yt-title={r(v.title, country)}
+                            aria-label={`${ui('play')}: ${r(v.title, country)}`}
+                            class="vh-card__media"
+                          >
+                            <img src={thumbOf(v)} alt="" width="480" height="360" loading="lazy" decoding="async" />
+                            
+                            <span class="vh-card__yt" set:html={ytIcon}></span>
+                            {!v.thumbnail && <span class="vh-card__part">{ui('part')} {vi + 1}</span>}
+                            {v.duration && <span class="vh-card__time">{fmtDuration(v.duration)}</span>}
+                          </a>
+                          <div class="vh-card__body">
+                            <h4 class="vh-card__title">{r(v.title, country)}</h4>
+                            {v.description && <p class="vh-card__desc">{r(v.description, country)}</p>}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+
+                  {next && !nextTrack && (
+                    <a href={`#ch-${next.id}`} class="vh-next">
+                      <span class="vh-next__kicker">{ui('upNext')}</span>
+                      <span class="vh-next__name">{r(next.heading, country)}</span>
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"/></svg>
+                    </a>
+                  )}
+
+                  {nextTrack && (
+                    <a href={`#track-${nextTrack.id}`} class="vh-next vh-next--track">
+                      <span class="vh-next__kicker">{ui('nextTrack')}</span>
+                      <span class="vh-next__name">{r(nextTrack.title, country)}</span>
+                      <span class="vh-next__kicker">
+                        {nextTrack.chapters.reduce((n: number, x: any) => n + x.videos.length, 0)} {ui('videos')}{nextTrack.chapters.length > 1 ? ` · ${nextTrack.chapters.length} ${ui('chapters')}` : ''}
+                      </span>
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"/></svg>
+                    </a>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      );
+    })}
+
+    <div class="vh-wrap">
+      <p class="vh-empty" data-empty hidden>
+        <span>{ui('noResults')}</span>
+        <button type="button" data-clear>{ui('clear')}</button>
+      </p>
+      <div class="vh-end" data-end>
+        <h2>{ui('endTitle')}</h2>
+        <p>{ui('endBody')}</p>
+        <div class="vh-end__actions">
+          <a href="/contact" data-localize>{ui('contact')}</a>
+          <a href="#top" data-top>{ui('top')}</a>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<style>
+  .vh {
+    --vh-header: 4rem;
+    --vh-bar: 3.5rem;
+    color: var(--color-body);
+  }
+  @media (min-width: 1024px) {
+    .vh { --vh-header: 5rem; --vh-bar: 3.75rem; }
+  }
+  .vh-wrap {
+    margin-inline: auto;
+    width: 100%;
+    max-width: var(--container-max);
+    padding-inline: 1rem;
+  }
+  @media (min-width: 640px) { .vh-wrap { padding-inline: 1.5rem; } }
+  @media (min-width: 1024px) { .vh-wrap { padding-inline: 2rem; } }
+  .vh-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+  /* ── Hero: floating picks + video bento ── */
+  .vh-hero { position: relative; overflow: hidden; background: var(--color-canvas); padding-block: 3.5rem 4rem; }
+  .vh-hero__inner {
+    position: relative; z-index: 2; display: flex; flex-direction: column; align-items: center; gap: 0.9rem;
+    margin-inline: auto; padding-inline: 1rem; width: min(56rem, 100%); text-align: center;
+  }
+  @media (min-width: 1024px) { .vh-hero { padding-block: 4rem 4.5rem; } }
+  .vh-kicker { margin: 0; font-size: var(--text-body-sm); font-weight: 600; color: var(--t); }
+  .vh-title { margin: 0; font-size: clamp(2.75rem, 7vw, 5.5rem); line-height: 0.95; letter-spacing: -0.04em; font-weight: 700; color: var(--color-ink); text-wrap: balance; }
+  .vh-stats { margin: 0; font-size: var(--text-body-sm); color: var(--color-muted); }
+  .vh-stats strong { color: var(--color-ink); font-weight: 700; }
+  .vh-stats span { margin-inline: 0.35rem; opacity: 0.5; }
+
+  .vh-bento { display: grid; gap: 0.9rem; width: 100%; margin-top: 1.5rem; text-align: start; grid-template-columns: 1fr 1fr; }
+  .vh-bt--hero, .vh-bt--sms { grid-column: 1 / -1; }
+  @media (min-width: 900px) {
+    .vh-bento {
+      grid-template-columns: 1.75fr 0.5fr 0.5fr; grid-template-rows: auto 1fr;
+      grid-template-areas: 'hero sms sms' 'hero nsms nwa';
+    }
+    .vh-bt--hero { grid-area: hero; } .vh-bt--sms { grid-area: sms; }
+    .vh-bt--num-sms { grid-area: nsms; } .vh-bt--num-wa { grid-area: nwa; }
+    .vh-bento--single { grid-template-areas: 'hero sms sms' 'hero nwa nwa'; }
+  }
+  .vh-bt {
+    position: relative; display: flex; flex-direction: column; overflow: hidden; border-radius: 1.25rem;
+    background: var(--color-surface-card); border: 1px solid var(--color-hairline); text-decoration: none; color: inherit;
+    box-shadow: 0 24px 50px -34px rgba(39, 24, 126, 0.45); transition: border-color 0.2s, translate 0.2s;
+  }
+  a.vh-bt:hover { border-color: color-mix(in srgb, var(--t) 40%, transparent); translate: 0 -2px; }
+  a.vh-bt:focus-visible { outline: 2px solid var(--t); outline-offset: 3px; }
+  .vh-bt__media {
+    position: relative; display: block; width: 100%; padding: 0; border: 0; cursor: pointer; aspect-ratio: 16 / 9;
+    overflow: hidden; font: inherit; background: var(--color-surface-card);
+  }
+  .vh-bt__media img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transition: transform 0.5s; }
+  .vh-bt__media:hover img { transform: scale(1.03); }
+  .vh-bt__media:focus-visible { outline: 2px solid var(--t); outline-offset: -4px; }
+  .vh-bt__media :global(iframe) { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+  .vh-play {
+    position: absolute; inset-inline-start: 50%; top: 50%; translate: -50% -50%; display: grid; place-items: center;
+    width: 3.75rem; height: 3.75rem; border-radius: 9999px; background: #fff; color: var(--t); box-shadow: 0 10px 30px rgba(0,0,0,0.35); transition: scale 0.2s;
+  }
+  .vh-play--sm { width: 3rem; height: 3rem; }
+  .vh-bt__media:hover .vh-play { scale: 1.08; }
+  .vh-play svg { width: 45%; height: 45%; margin-inline-start: 0.15rem; }
+  .vh-time {
+    position: absolute; top: 0.6rem; inset-inline-end: 0.6rem; padding: 0.1rem 0.45rem; border-radius: 0.35rem;
+    background: rgba(0,0,0,0.72); color: #fff; font-size: 0.75rem; font-weight: 600; font-variant-numeric: tabular-nums;
+  }
+  .vh-bt__cap { margin: 0; display: flex; flex-direction: column; gap: 0.15rem; padding: 0.65rem 1rem 0.75rem; font-size: var(--text-body-sm); font-weight: 600; color: var(--color-ink); line-height: 1.35; }
+  .vh-bt__cap span { display: inline-flex; align-items: center; gap: 0.35rem; font-size: var(--text-caption-sm); color: var(--t); }
+  .vh-bt--num {
+    flex-direction: row; align-items: center; gap: 0.75rem; padding: 0.75rem 1rem;
+    background: color-mix(in srgb, var(--t) 7%, var(--color-surface-card));
+  }
+  .vh-bt--num strong { font-size: 2.75rem; line-height: 1; font-weight: 700; letter-spacing: -0.03em; color: var(--t); }
+  .vh-bt--num span { display: flex; flex-direction: column; gap: 0.2rem; font-size: var(--text-caption-sm); line-height: 1.35; color: var(--color-body); }
+  .vh-bt--num em { font-style: normal; font-weight: 600; color: var(--t); }
+
+  .vh-float {
+    position: absolute; z-index: 1; display: none; width: 12rem; padding: 0.4rem 0.4rem 0.6rem; border-radius: 0.9rem; text-decoration: none; color: inherit;
+    background: var(--color-surface-card); border: 1px solid var(--color-hairline); box-shadow: 0 22px 40px -24px rgba(20,15,60,0.45);
+    rotate: var(--r); animation: vh-float 7s ease-in-out var(--delay) infinite; transition: rotate 0.25s, box-shadow 0.25s;
+  }
+  @media (min-width: 1360px) { .vh-float { display: block; } }
+  .vh-float:hover { rotate: 0deg; box-shadow: 0 26px 46px -22px rgba(20,15,60,0.55); animation-play-state: paused; }
+  .vh-float:focus-visible { outline: 2px solid var(--t); outline-offset: 3px; }
+  .vh-float__thumb { position: relative; display: block; aspect-ratio: 16/9; border-radius: 0.6rem; overflow: hidden; background: var(--color-surface-card); }
+  .vh-float__thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .vh-float__cap {
+    padding: 0.5rem 0.35rem 0; font-size: 0.8125rem; font-weight: 600; line-height: 1.3; color: var(--color-ink);
+    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .vh-float__cap small { display: block; font-size: 0.6875rem; font-weight: 600; color: var(--t); }
+  @keyframes vh-float { 0%, 100% { translate: 0 0; } 50% { translate: 0 -8px; } }
+
+  /* ── Sticky bar ── */
+  .vh-bar {
+    position: sticky;
+    top: var(--vh-header);
+    z-index: 40;
+    scroll-margin-top: var(--vh-header);
+    background: var(--color-canvas);
+    border-block: 1px solid var(--color-hairline);
+  }
+  .vh-bar__row { display: flex; align-items: center; gap: 0.75rem; height: var(--vh-bar); }
+  .vh-chips {
+    flex: 1; min-width: 0; display: flex; align-items: center; gap: 0.4rem;
+    overflow-x: auto; scrollbar-width: none; padding-block: 0.25rem;
+    mask-image: linear-gradient(to right, #000 calc(100% - 1.5rem), transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 1.5rem), transparent 100%);
+    padding-inline-start: 2px;
+  }
+  .vh-chips::-webkit-scrollbar { display: none; }
+  .vh-chip {
+    flex: none; padding: 0.35rem 0.8rem; border-radius: 9999px; white-space: nowrap;
+    font-size: var(--text-body-sm); font-weight: 500; color: var(--color-muted); text-decoration: none;
+    border: 1px solid transparent; transition: color 0.15s, background 0.15s;
+  }
+  .vh-chip:hover { color: var(--color-ink); background: var(--color-surface-card); }
+  .vh-chip--track { font-weight: 700; color: var(--color-ink); border-color: var(--color-hairline); background: var(--color-surface-card); }
+  .vh-chip[aria-current='true'] {
+    color: #fff; background: var(--t); border-color: var(--t);
+  }
+  .vh-search { position: relative; flex: none; width: 2.5rem; transition: width 0.2s; }
+  .vh-search:focus-within, .vh-search.has-value { width: min(16rem, 46vw); }
+  .vh-search svg { position: absolute; inset-inline-start: 0.7rem; top: 50%; width: 1rem; height: 1rem; translate: 0 -50%; color: var(--color-muted); pointer-events: none; }
+  .vh-search input {
+    width: 100%; height: 2.5rem; padding-inline: 2.2rem 0.6rem; border-radius: 9999px;
+    border: 1px solid var(--color-hairline); background: var(--color-surface-card);
+    font: inherit; font-size: var(--text-body-sm); color: var(--color-ink);
+  }
+  .vh-search input::placeholder { color: transparent; }
+  .vh-search:focus-within input::placeholder, .vh-search.has-value input::placeholder { color: var(--color-muted-soft); }
+  .vh-search input:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 1px; }
+  @media (min-width: 1024px) {
+    .vh-search { width: 14rem; }
+    .vh-search input::placeholder { color: var(--color-muted-soft); }
+  }
+  .vh-progress { height: 2px; background: transparent; }
+  .vh-progress span { display: block; height: 100%; width: 0; background: var(--color-primary); transition: width 0.1s linear; }
+
+  /* ── Tracks & chapters ── */
+  .vh-track { padding-block: 3.5rem 1rem; scroll-margin-top: calc(var(--vh-header) + var(--vh-bar)); }
+  .vh-track + .vh-track { border-top: 1px solid var(--color-hairline); margin-top: 1rem; }
+  .vh-track__head { margin: 0 0 2.5rem; max-width: 44rem; }
+  .vh-track__title { margin: 0; font-size: var(--text-display-md); line-height: 1.15; font-weight: 700; color: var(--color-ink); }
+  .vh-track__title span { margin-inline-start: 0.5rem; font-size: var(--text-body-md); font-weight: 500; color: var(--color-muted); letter-spacing: 0; }
+  .vh-track__sub { margin: 0.6rem 0 0; font-size: var(--text-body-md); line-height: 1.6; }
+
+  .vh-chapter { padding-bottom: 3rem; scroll-margin-top: calc(var(--vh-header) + var(--vh-bar) + 1rem); }
+  .vh-chapter__head { margin-bottom: 1.25rem; }
+  .vh-chapter__title { margin: 0; font-size: var(--text-title-lg); font-weight: 700; color: var(--color-ink); }
+  .vh-chapter__sub { margin: 0.3rem 0 0; font-size: var(--text-body-sm); color: var(--color-muted); max-width: 42rem; }
+
+  .vh-grid { list-style: none; margin: 0; padding: 0; display: grid; gap: 1.25rem; grid-template-columns: 1fr; }
+  @media (min-width: 640px) { .vh-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (min-width: 1024px) { .vh-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.5rem; } }
+
+  .vh-card {
+    display: flex; flex-direction: column; overflow: hidden;
+    border-radius: var(--radius-md); background: var(--color-surface-card);
+    border: 1px solid var(--color-hairline); box-shadow: var(--shadow-card);
+    transition: box-shadow 0.2s, border-color 0.2s;
+    scroll-margin-top: calc(var(--vh-header) + var(--vh-bar) + 1.5rem);
+  }
+  .vh-card:hover { box-shadow: var(--shadow-card-hover); border-color: color-mix(in srgb, var(--t) 35%, transparent); }
+  .vh-card.is-flash { animation: vh-flash 1.8s ease-out; }
+  @keyframes vh-flash {
+    0%, 35% { box-shadow: 0 0 0 3px var(--t), var(--shadow-card-hover); }
+    100% { box-shadow: var(--shadow-card); }
+  }
+  .vh-card[hidden], .vh-chapter[hidden], .vh-track[hidden] { display: none; }
+  .vh-card__media { position: relative; display: block; aspect-ratio: 16 / 9; background: #000; overflow: hidden; }
+  .vh-card__media img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transition: transform 0.4s; }
+  .vh-card:hover .vh-card__media img { transform: scale(1.03); }
+  .vh-card__shade { position: absolute; inset: 0; background: linear-gradient(to top, rgba(0,0,0,0.45), transparent 55%); }
+  .vh-card__yt { position: absolute; inset: 0; display: grid; place-items: center; }
+  .vh-card__yt :global(svg) { width: 3.5rem; height: 2.5rem; filter: drop-shadow(0 2px 6px rgba(0,0,0,0.4)); transition: transform 0.15s; }
+  .vh-card:hover .vh-card__yt :global(svg) { transform: scale(1.08); }
+  .vh-card__part, .vh-card__time {
+    position: absolute; padding: 0.1rem 0.45rem; border-radius: 0.3rem;
+    background: rgba(0,0,0,0.72); color: #fff; font-size: 0.75rem; font-weight: 600; font-variant-numeric: tabular-nums;
+  }
+  .vh-card__part { inset-inline-start: 0.5rem; bottom: 0.5rem; }
+  .vh-card__time { inset-inline-end: 0.5rem; top: 0.5rem; }
+  .vh-card__body { padding: 1rem 1.1rem 1.2rem; }
+  .vh-card__title { margin: 0; font-size: var(--text-title-md); font-weight: 650; line-height: 1.35; color: var(--color-ink); }
+  .vh-card__desc { margin: 0.4rem 0 0; font-size: var(--text-body-sm); line-height: 1.55; color: var(--color-muted); }
+
+  /* Up next */
+  .vh-next {
+    display: flex; align-items: center; gap: 0.75rem; width: fit-content; max-width: 100%;
+    margin-top: 1.75rem; padding: 0.6rem 1rem; border-radius: 9999px;
+    border: 1px solid var(--color-border-strong); text-decoration: none; color: var(--color-ink);
+    background: var(--color-surface-card); transition: border-color 0.15s, transform 0.15s;
+  }
+  .vh-next:hover { border-color: var(--t); transform: translateY(2px); }
+  .vh-next__kicker { font-size: var(--text-caption-sm); color: var(--color-muted); }
+  .vh-next__name { font-size: var(--text-body-sm); font-weight: 600; }
+  .vh-next--track { margin-top: 2.5rem; padding: 0.8rem 1.25rem; border-color: var(--t); }
+  .vh-next--track .vh-next__name { font-size: var(--text-title-md); }
+  .vh-next svg { width: 1rem; height: 1rem; color: var(--t); flex: none; }
+
+  /* Empty + end */
+  .vh-empty {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; justify-content: center;
+    margin: 3rem auto; padding: 2rem 1rem; text-align: center; color: var(--color-muted);
+  }
+  .vh-empty[hidden] { display: none; }
+  .vh-empty button {
+    padding: 0.4rem 0.9rem; border-radius: 9999px; border: 1px solid var(--color-border-strong);
+    background: var(--color-surface-card); font: inherit; font-size: var(--text-body-sm); font-weight: 600; color: var(--color-ink); cursor: pointer;
+  }
+  .vh-end { padding-block: 3.5rem 4rem; text-align: center; }
+  .vh-end h2 { margin: 0; font-size: var(--text-display-sm); font-weight: 700; color: var(--color-ink); }
+  .vh-end p { margin: 0.5rem auto 0; max-width: 30rem; color: var(--color-muted); }
+  .vh-end[hidden] { display: none; }
+  .vh-end__actions { display: flex; justify-content: center; gap: 0.75rem; margin-top: 1.25rem; flex-wrap: wrap; }
+  .vh-end__actions a {
+    padding: 0.55rem 1.1rem; border-radius: 9999px; border: 1px solid var(--color-border-strong);
+    font-size: var(--text-body-sm); font-weight: 600; color: var(--color-ink); text-decoration: none; background: var(--color-surface-card);
+  }
+  .vh-end__actions a:hover { border-color: var(--color-primary); }
+
+  /* Mobile */
+  @media (max-width: 639px) {
+    .vh-pick { grid-template-columns: 6.25rem minmax(0, 1fr); }
+    .vh-track { padding-top: 2.5rem; }
+    .vh-bar__row { gap: 0.5rem; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .vh-float { animation: none; }
+
+    .vh-card.is-flash { animation: none; outline: 3px solid var(--t); }
+    .vh * { transition: none !important; }
+  }
+</style>
+
+<script>
+  function initVideoHub() {
+    const hub = document.querySelector<HTMLElement>('[data-video-hub]');
+    if (!hub || hub.dataset.ready) return;
+    hub.dataset.ready = '1';
+
+    const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const cards = [...hub.querySelectorAll<HTMLElement>('[data-video-card]')];
+    const chapters = [...hub.querySelectorAll<HTMLElement>('[data-chapter]')];
+    const tracks = [...hub.querySelectorAll<HTMLElement>('[data-track]')];
+    const chips = [...hub.querySelectorAll<HTMLAnchorElement>('[data-chip]')];
+    const chipsBox = hub.querySelector<HTMLElement>('[data-chips]');
+    const input = hub.querySelector<HTMLInputElement>('[data-search-input]');
+    const empty = hub.querySelector<HTMLElement>('[data-empty]');
+    const end = hub.querySelector<HTMLElement>('[data-end]');
+    const status = hub.querySelector<HTMLElement>('[data-status]');
+    const progress = hub.querySelector<HTMLElement>('[data-progress]');
+    const library = hub.querySelector<HTMLElement>('.vh-library');
+
+    // Play in place: swap the thumbnail link for a privacy-friendly iframe
+    hub.addEventListener('click', (e) => {
+      const link = (e.target as Element).closest<HTMLAnchorElement>('a[data-yt-facade]');
+      if (!link || e.metaKey || e.ctrlKey || e.shiftKey) return;
+      e.preventDefault();
+      const iframe = document.createElement('iframe');
+      iframe.src = `https://www.youtube-nocookie.com/embed/${link.dataset.ytFacade}?autoplay=1`;
+      iframe.title = link.dataset.ytTitle ?? '';
+      iframe.allow = 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture';
+      iframe.allowFullscreen = true;
+      const frame = document.createElement('div');
+      frame.className = 'vh-card__media';
+      iframe.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;border:0';
+      frame.appendChild(iframe);
+      link.replaceWith(frame);
+    });
+
+    // Hero bento: play inside the tile. The new box keeps every attribute (incl. Astro's scoped-style one).
+    hub.addEventListener('click', (e) => {
+      const btn = (e.target as Element).closest<HTMLElement>('[data-inline]');
+      if (!btn) return;
+      const box = document.createElement('div');
+      for (const a of Array.from(btn.attributes)) {
+        if (!['type', 'data-inline', 'data-title', 'aria-label'].includes(a.name)) box.setAttribute(a.name, a.value);
+      }
+      const t = (btn.dataset.title ?? '').replace(/"/g, '&quot;');
+      box.innerHTML = `<iframe src="https://www.youtube-nocookie.com/embed/${btn.dataset.inline}?autoplay=1" title="${t}" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen></iframe>`;
+      btn.replaceWith(box);
+    });
+
+    // Floating picks (and any #v-<id> link): scroll to the card and flash it
+    const flash = (id: string, smooth = true) => {
+      const card = document.getElementById(`v-${id}`);
+      if (!card) return false;
+      card.scrollIntoView({ behavior: reduce || !smooth ? 'auto' : 'smooth', block: 'center' });
+      card.classList.remove('is-flash');
+      void card.offsetWidth;
+      card.classList.add('is-flash');
+      return true;
+    };
+    hub.querySelectorAll<HTMLAnchorElement>('[data-goto]').forEach((a) => {
+      a.addEventListener('click', (e) => {
+        if (flash(a.dataset.goto!)) {
+          e.preventDefault();
+          history.replaceState(null, '', `#v-${a.dataset.goto}`);
+        }
+      });
+    });
+    if (location.hash.startsWith('#v-')) requestAnimationFrame(() => flash(location.hash.slice(3), false));
+
+    hub.querySelector<HTMLAnchorElement>('[data-top]')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
+    });
+
+    // Search
+    const apply = () => {
+      const q = (input?.value ?? '').trim().toLowerCase();
+      input?.parentElement?.classList.toggle('has-value', !!q);
+      let shown = 0;
+      cards.forEach((c) => {
+        const hit = !q || (c.dataset.text ?? '').includes(q);
+        c.hidden = !hit;
+        if (hit) shown++;
+      });
+      chapters.forEach((ch) => (ch.hidden = !ch.querySelector('[data-video-card]:not([hidden])')));
+      tracks.forEach((t) => (t.hidden = !t.querySelector('[data-chapter]:not([hidden])')));
+      hub.querySelectorAll<HTMLElement>('.vh-next').forEach((n) => (n.hidden = !!q));
+      if (empty) empty.hidden = shown > 0;
+      if (end) end.hidden = shown === 0;
+      if (status) status.textContent = q ? `${shown} ${status.dataset.resultsLabel}` : '';
+    };
+    input?.addEventListener('input', apply);
+    hub.querySelector('[data-clear]')?.addEventListener('click', () => {
+      if (input) input.value = '';
+      apply();
+      input?.focus();
+    });
+
+    // Scroll-spy for the chip bar + reading progress
+    const targetOf = (chip: HTMLElement) => document.getElementById(chip.dataset.chip!);
+    const setActive = (id: string | null) => {
+      chips.forEach((c) => {
+        const on = c.dataset.chip === id;
+        if (on) c.setAttribute('aria-current', 'true');
+        else c.removeAttribute('aria-current');
+        if (on && chipsBox) {
+          const left = c.offsetLeft - chipsBox.clientWidth / 2 + c.clientWidth / 2;
+          chipsBox.scrollTo({ left, behavior: reduce ? 'auto' : 'smooth' });
+        }
+      });
+    };
+    let ticking = false;
+    const onScroll = () => {
+      if (ticking) return;
+      ticking = true;
+      requestAnimationFrame(() => {
+        ticking = false;
+        const bar = hub.querySelector<HTMLElement>('[data-bar]');
+        const line = (bar?.getBoundingClientRect().bottom ?? 0) + 24;
+        let active: string | null = null;
+        let activeTrack: string | null = null;
+        chips.forEach((chip) => {
+          const t = targetOf(chip);
+          if (!t || t.hidden) return;
+          if (t.getBoundingClientRect().top <= line) {
+            if (chip.dataset.chip!.startsWith('ch-')) active = chip.dataset.chip!;
+            else activeTrack = chip.dataset.chip!;
+          }
+        });
+        // Chapters win; a track chip is lit only while no chapter of it is reached yet
+        // Nothing is lit until the bar is stuck under the header (still in the hero)
+        const header = parseFloat(getComputedStyle(hub).getPropertyValue('--vh-header')) * 16 || 64;
+        const stuck = (bar?.getBoundingClientRect().top ?? 1e9) <= header + 1;
+        const lit = stuck ? active ?? activeTrack : null;
+        if (lit !== (chips.find((c) => c.getAttribute('aria-current'))?.dataset.chip ?? null)) setActive(lit);
+        if (library && progress) {
+          const r = library.getBoundingClientRect();
+          const total = r.height - innerHeight * 0.6;
+          const done = Math.min(Math.max(-r.top + (bar?.getBoundingClientRect().bottom ?? 0), 0), total);
+          progress.style.width = total > 0 ? `${(done / total) * 100}%` : '0';
+        }
+      });
+    };
+    addEventListener('scroll', onScroll, { passive: true });
+    addEventListener('resize', onScroll, { passive: true });
+    onScroll();
+  }
+
+  initVideoHub();
+  document.addEventListener('astro:page-load', initVideoHub);
+</script>

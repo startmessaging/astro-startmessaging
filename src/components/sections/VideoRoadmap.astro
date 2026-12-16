@@ -1,0 +1,191 @@
+---
+/**
+ * VideoRoadmap — the tutorial chapters as stops on a winding road, ending at a
+ * finish flag. Each stop links to its chapter on /videos. Data comes from
+ * src/content/pages/videos.json, so the counts and thumbnails stay in sync.
+ *
+ * Example JSON:
+ * {
+ *   "type": "videoRoadmap",
+ *   "props": {
+ *     "heading":    { "en": "From first OTP to live on WhatsApp" },
+ *     "subheading": { "en": "..." },
+ *     "chapters":   ["sms-1", "wa-1", "wa-3", "wa-4", "wa-6"],   // optional; default = every chapter
+ *     "finish":     { "en": "Live on WhatsApp" },
+ *     "ctaLabel":   { "en": "Browse all videos" }
+ *   }
+ * }
+ * Chapter ids are "<track>-<n>" (sms-1, wa-1 … wa-6), the same anchors /videos uses.
+ * Stops from a track the country does not offer (SMS outside India) are dropped.
+ */
+import { getEntry } from 'astro:content';
+import Section from '@/components/ui/Section.astro';
+import Container from '@/components/ui/Container.astro';
+import Heading from '@/components/ui/Heading.astro';
+import Text from '@/components/ui/Text.astro';
+import { r } from '@/i18n/r';
+import { COUNTRY_CONFIG, urlPrefix, type Country } from '@/config/countries';
+
+const { heading, subheading, chapters: pick, finish, ctaLabel, country, theme = 'sms' } = Astro.props;
+const lang = COUNTRY_CONFIG[country as Country]?.lang ?? 'en';
+const UI: Record<string, Record<string, string>> = {
+  videos: { en: 'videos', pt: 'vídeos', es: 'videos', id: 'video', ar: 'فيديو', tr: 'video' },
+  start: { en: 'Start here', pt: 'Comece aqui', es: 'Empiece aquí', id: 'Mulai di sini', ar: 'ابدأ من هنا', tr: 'Buradan başlayın' },
+};
+const ui = (k: string) => UI[k][lang] ?? UI[k].en;
+
+const page = await getEntry('pages', 'videos');
+const hub: any = page?.data.sections.find((s: any) => s.type === 'videoHub')?.props ?? { tracks: [] };
+const all = hub.tracks
+  .filter((t: any) => !t.countries || t.countries.includes(country))
+  .flatMap((t: any) =>
+    t.chapters.map((c: any, i: number) => ({
+      id: `${t.id}-${i + 1}`,
+      name: t.chapters.length === 1 ? r(t.title, country) : r(c.shortHeading ?? c.heading, country),
+      count: c.videos.length,
+      thumb: `https://i.ytimg.com/vi/${c.videos[0].videoId}/mqdefault.jpg`,
+    })),
+  );
+const stops = pick ? pick.map((id: string) => all.find((c: any) => c.id === id)).filter(Boolean) : all;
+const prefix = urlPrefix(country as Country);
+
+// Serpentine: 3 points per row, alternating direction; the finish flag is the last point
+const n = stops.length + 1;
+const W = 1200, ROW = 250, TOP = 170, PER = 3;
+const xs = Array.from({ length: PER }, (_, i) => 150 + (i * (W - 300)) / (PER - 1));
+const rows = Math.ceil(n / PER);
+// A short last row is pushed to the far end of its direction, so the road ends at the finish flag (like the dev C mock)
+const pts = Array.from({ length: n }, (_, i) => {
+  const row = Math.floor(i / PER);
+  const inRow = row === rows - 1 ? n - row * PER : PER;
+  const col = (i % PER) + (PER - inRow);
+  return [row % 2 ? xs[PER - 1 - col] : xs[col], TOP + row * ROW];
+});
+const H = TOP + (rows - 1) * ROW + 110;
+// Row turns bulge out past the row ends, so the road never runs through a label
+const route: number[][] = [];
+pts.forEach((p, i) => {
+  route.push(p);
+  const next = pts[i + 1];
+  if (next && next[1] !== p[1]) route.push([p[0] > W / 2 ? W - 20 : 20, (p[1] + next[1]) / 2]);
+});
+const path = route.reduce((d: string, p, i) => {
+  if (i === 0) return `M ${p[0]} ${p[1]}`;
+  const p0 = route[i - 2] ?? route[i - 1], p1 = route[i - 1], p3 = route[i + 1] ?? p;
+  const c1 = [p1[0] + (p[0] - p0[0]) / 6, p1[1] + (p[1] - p0[1]) / 6];
+  const c2 = [p[0] - (p3[0] - p1[0]) / 6, p[1] - (p3[1] - p1[1]) / 6];
+  return `${d} C ${c1[0]} ${c1[1]}, ${c2[0]} ${c2[1]}, ${p[0]} ${p[1]}`;
+}, '');
+const at = (i: number) => `left:${(pts[i][0] / W) * 100}%;top:${(pts[i][1] / H) * 100}%`;
+const accent = theme === 'whatsapp' ? 'var(--color-accent-wa)' : 'var(--color-primary)';
+---
+
+{stops.length > 1 && (
+  <Section theme={theme}>
+    <Container>
+      <div class="vr" style={`--t:${accent}`} data-roadmap>
+        <div class="vr__head">
+          {heading && <Heading as="h2" class="text-balance">{r(heading, country)}</Heading>}
+          {subheading && <Text tone="muted" class="max-w-xl">{r(subheading, country)}</Text>}
+        </div>
+
+        <div class="vr__map" style={`aspect-ratio:${W}/${H}`}>
+          <svg class="vr__svg" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden="true">
+            <path d={path} class="vr__road" />
+            <path d={path} class="vr__line" pathLength="1" />
+          </svg>
+          <ol class="vr__stops">
+            {stops.map((s: any, i: number) => (
+              <li class="vr__stop" style={at(i)}>
+                <a href={`${prefix}/videos#ch-${s.id}`} class="vr__link">
+                  <span class="vr__card"><img src={s.thumb} alt="" width="320" height="180" loading="lazy" decoding="async" /></span>
+                  <span class="vr__dot">{i + 1}</span>
+                  <span class="vr__name">
+                    {i === 0 && <em>{ui('start')}</em>}
+                    {s.name}
+                    <small>{`${s.count} ${ui('videos')}`}</small>
+                  </span>
+                </a>
+              </li>
+            ))}
+          </ol>
+          {finish && (
+            <div class="vr__stop vr__stop--finish" style={at(stops.length)}>
+              <span class="vr__dot vr__dot--flag" aria-hidden="true"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M5 21V4h11l-1.5 3.5L16 11H7v10z"/></svg></span>
+              <span class="vr__name">{r(finish, country)}</span>
+            </div>
+          )}
+        </div>
+
+        {ctaLabel && (
+          <a href={`${prefix}/videos`} class="vr__cta">{r(ctaLabel, country)}</a>
+        )}
+      </div>
+    </Container>
+  </Section>
+)}
+
+<style>
+  .vr__head { display: flex; flex-direction: column; gap: 0.75rem; margin-bottom: 1rem; }
+  .vr__map { position: relative; }
+  .vr__svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+  .vr__road { fill: none; stroke: color-mix(in srgb, var(--t) 10%, transparent); stroke-width: 28; stroke-linecap: round; }
+  .vr__line { fill: none; stroke: var(--t); stroke-width: 3; stroke-linecap: round; stroke-dasharray: 1; stroke-dashoffset: 1; }
+  .vr.is-drawn .vr__line { transition: stroke-dashoffset 2.2s cubic-bezier(0.6, 0, 0.3, 1); stroke-dashoffset: 0; }
+  .vr__stops { list-style: none; margin: 0; padding: 0; }
+  .vr__stop { position: absolute; translate: -50% 0; width: var(--stop-w, 17%); margin-top: -1rem; }
+  .vr__link, .vr__stop--finish { display: flex; flex-direction: column; align-items: center; gap: 0.4rem; text-decoration: none; color: inherit; border-radius: 0.75rem; }
+  .vr__link:focus-visible { outline: 2px solid var(--t); outline-offset: 4px; }
+  .vr__card {
+    position: absolute; bottom: calc(100% + 0.5rem); width: 100%; aspect-ratio: 16 / 9; border-radius: 0.75rem; overflow: hidden;
+    border: 3px solid var(--color-surface-card); background: #000;
+    box-shadow: 0 16px 32px -18px rgba(20, 15, 60, 0.5); transition: translate 0.25s, rotate 0.25s;
+  }
+  .vr__stop:nth-child(odd) .vr__card { rotate: -2deg; }
+  .vr__stop:nth-child(even) .vr__card { rotate: 2deg; }
+  .vr__link:hover .vr__card { translate: 0 -6px; rotate: 0deg; }
+  .vr__card img { display: block; width: 100%; height: 100%; object-fit: cover; }
+  .vr__dot {
+    display: grid; place-items: center; width: 2rem; height: 2rem; border-radius: 9999px; font-size: 0.8125rem; font-weight: 700;
+    color: var(--t); background: var(--color-surface-card); border: 2.5px solid var(--t); transition: background 0.15s, color 0.15s;
+  }
+  .vr__link:hover .vr__dot, .vr__dot--flag { background: var(--t); color: #fff; }
+  .vr__dot--flag svg { width: 1rem; height: 1rem; }
+  .vr__name { display: flex; flex-direction: column; align-items: center; text-align: center; font-size: var(--text-body-sm); font-weight: 650; line-height: 1.3; color: var(--color-ink); }
+  .vr__name em { font-style: normal; font-size: var(--text-caption-sm); color: var(--t); }
+  .vr__name small { font-size: var(--text-caption-sm); font-weight: 400; color: var(--color-muted); }
+  .vr__cta {
+    display: inline-flex; margin-top: 1rem; padding: 0.6rem 1.2rem; border-radius: 9999px; font-size: var(--text-body-sm); font-weight: 600;
+    color: var(--t); border: 1px solid color-mix(in srgb, var(--t) 35%, transparent); text-decoration: none;
+  }
+  .vr__cta:hover { background: color-mix(in srgb, var(--t) 7%, transparent); }
+
+  /* Below desktop: a vertical timeline */
+  @media (max-width: 1023px) {
+    .vr__map { aspect-ratio: auto !important; display: grid; gap: 1.75rem; padding-inline-start: 2.75rem; margin-top: 1.5rem; }
+    .vr__map::before { content: ''; position: absolute; inset-block: 1rem; inset-inline-start: 0.95rem; width: 2px; background: color-mix(in srgb, var(--t) 25%, transparent); }
+    .vr__svg { display: none; }
+    .vr__stops { display: grid; gap: 1.75rem; }
+    .vr__stop { position: relative; left: auto !important; top: auto !important; translate: none; width: auto; margin: 0; }
+    .vr__link, .vr__stop--finish { flex-direction: row; align-items: center; gap: 1rem; }
+    .vr__card { position: static; width: 8.5rem; flex: none; rotate: 0deg !important; }
+    .vr__dot { position: absolute; inset-inline-start: -2.75rem; }
+    .vr__name { align-items: flex-start; text-align: start; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .vr__line { stroke-dashoffset: 0; }
+    .vr.is-drawn .vr__line { transition: none; }
+  }
+</style>
+
+<script>
+  document.querySelectorAll<HTMLElement>('[data-roadmap]').forEach((el) => {
+    const io = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) {
+        el.classList.add('is-drawn');
+        io.disconnect();
+      }
+    }, { threshold: 0.1 });
+    io.observe(el);
+  });
+</script>
