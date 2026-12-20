@@ -22,7 +22,7 @@ export const GET: APIRoute = ({ site }) => {
 
   const content = `# StartMessaging pricing
 
-Last updated: ${UPDATED}. Prices are in INR and include 18% GST. ${USD_RATE_NOTE}
+Last updated: ${UPDATED}. Prices are in INR. Invoices on request. ${USD_RATE_NOTE}
 
 ## WhatsApp CRM (global)
 
@@ -51,7 +51,7 @@ Every new workspace starts with a 14-day free trial of the Business plan, for up
 
 - Since 1 October 2026 every delivered template message is charged by Meta, including utility templates sent inside the 24-hour window.
 - Service replies inside the 24-hour customer window are free up to 1,000 per business phone number per month.
-- Chats that start from a Click-to-WhatsApp ad get a free entry point window of up to 7 days.
+- Free entry point: If a customer messages you from a qualifying Click-to-WhatsApp ad in the WhatsApp mobile app and you reply within 24 hours, Meta can waive messaging charges for up to 7 days from your reply. Once the 24-hour customer service window closes, you still need an approved template.
 - Rates vary by recipient country and template category. Per-country table: ${siteUrl}whatsapp/meta-pricing (source: https://developers.facebook.com/docs/whatsapp/pricing)
 
 ### Common questions
@@ -63,7 +63,9 @@ Every new workspace starts with a 14-day free trial of the Business plan, for up
 ## SMS OTP API (India only)
 
 - ₹0.25 per OTP SMS, flat rate. No DLT registration needed.
+- Charged only when the OTP is delivered. Failed messages are never charged.
 - Prepaid INR wallet. No monthly fee, no minimum commitment.
+- Wallet top-ups go through Razorpay, which adds a gateway fee of 2% plus GST on that fee at checkout (about ₹24 on a ₹1,000 top-up). The gateway fee is not refundable.
 - 40 free SMS credits to test.
 
 ## Links

@@ -1,6 +1,6 @@
 ---
 title: "SMS & OTP API Reference"
-description: "Complete REST API reference for sending OTPs, checking status, and verifying codes. Code examples in cURL, Node.js, Python, PHP, Java, and Go."
+description: "Complete REST API reference for sending OTPs and checking delivery status. Code examples in cURL, Node.js, Python, PHP, Java, and Go."
 product: sms
 order: 2
 countries: ["in"]
@@ -11,7 +11,7 @@ import PostmanButton from '@/components/PostmanButton.astro';
 import Accordion from '../../../components/ui/Accordion.astro';
 import AccordionItem from '../../../components/ui/AccordionItem.astro';
 
-A simple REST API to send OTPs via SMS, check delivery status, and verify codes. Works with any language or framework.
+A simple REST API to send OTPs via SMS and check delivery status. You generate the OTP and verify it in your own backend. Works with any language or framework.
 
 ---
 
@@ -40,7 +40,7 @@ Send a one-time password to a phone number.
 #### Request Body Schema
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `phoneNumber` | string | ✅ | Recipient phone number in E.164 format (e.g. `+919876543210`) |
+| `phoneNumber` | string | ✅ | Indian mobile number: `+91` followed by a 10-digit number starting with 6-9 (e.g. `+919876543210`) |
 | `templateId` | string | ❌ | DLT template ID (required for DLT routes in India) |
 | `variables` | object | ✅ | Must contain `"otp"`, a 4-6 digit code you generate |
 
@@ -54,35 +54,20 @@ Send a one-time password to a phone number.
   "data": {
     "otpRequestId": "uuid-of-otp-request",
     "messageId": "uuid-of-message",
-    "status": "queued"
+    "status": "queued",
+    "phoneNumber": "+919876543210",
+    "createdAt": "2026-02-15T10:30:00.000Z"
   }
 }
 ```
 
 ---
 
-### 2. Verify OTP (`POST /otp/verify`)
+### Verifying the OTP
 
-Verify the OTP code entered by your user.
+There is no public verify endpoint. You generate the 4-6 digit code, send it with `/otp/send`, and check what the user types against it in your own backend (store a hash with an expiry, and limit attempts).
 
-#### Request Body Schema
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `requestId` | string | ✅ | The `otpRequestId` returned by the `/otp/send` request |
-| `otpCode` | string | ✅ | The OTP code entered by the user to be verified |
-
-#### Response Schema (200 OK)
-```json
-{
-  "success": true,
-  "statusCode": 200,
-  "requestId": "req_xyz789",
-  "timestamp": "2026-02-15T10:31:00.000Z",
-  "data": {
-    "verified": true
-  }
-}
-```
+Hosted OTP generate + verify is available on request as part of the Auth API. [Contact us](/contact) if you need it.
 
 ---
 
@@ -94,9 +79,9 @@ Fork the ready-made collection, set the `apiKey` variable and send your first OT
 
 ---
 
-### 3. Check Delivery Status (`GET /messages/:id`)
+### 2. Check Delivery Status (`GET /messages/:id`)
 
-Fetch the real-time delivery status of an OTP request.
+Fetch the delivery status of a message by polling this endpoint. There is no delivery webhook for SMS OTPs.
 
 #### Path Parameters
 | Parameter | Type | Required | Description |
@@ -109,10 +94,13 @@ Fetch the real-time delivery status of an OTP request.
   "success": true,
   "statusCode": 200,
   "data": {
-    "messageId": "uuid-of-message",
+    "id": "uuid-of-message",
+    "phoneNumber": "+919876543210",
     "status": "delivered",
+    "failureReason": null,
+    "sentAt": "2026-02-15T10:30:01.000Z",
     "deliveredAt": "2026-02-15T10:30:05.000Z",
-    "error": null
+    "createdAt": "2026-02-15T10:30:00.000Z"
   }
 }
 ```
@@ -122,24 +110,43 @@ Fetch the real-time delivery status of an OTP request.
 - `queued`: Queued for dispatch to operators.
 - `sent`: Submitted to telecom operator.
 - `delivered`: Delivered successfully to handset.
-- `failed`: Delivery failed (e.g. invalid number, network issue).
+- `failed`: Delivery failed (e.g. invalid number, network issue). `failureReason` says why.
+- `expired`: The operator did not confirm delivery in time.
+
+You are charged Rs 0.25 only when the status becomes `delivered`. Failed or expired messages are never charged.
 
 ---
 
 ## API Limits & Usage Policies
 
-To ensure platform stability and prevent fraudulent activities like SMS pumping, we enforce the following rate limits:
+To keep the platform stable and prevent abuse such as SMS pumping, we enforce these limits:
 
-### Global Throughput
-Each account is allowed up to **20 requests per second** (1,200 requests per minute) globally. This is designed to support high-growth applications and bulk verification workflows.
+| Limit | Value | Error |
+|-------|-------|-------|
+| `POST /otp/send` | 200 requests per 10 seconds per IP | HTTP 429, `RATE_LIMIT_EXCEEDED` |
+| All API requests | 1,200 requests per minute per IP | HTTP 429, `RATE_LIMIT_EXCEEDED` |
+| Same phone number | 3 OTPs per 5 minutes | HTTP 400, `RATE_LIMIT_EXCEEDED` |
 
-### Security Protection
-To prevent malicious actors from spamming a single mobile number, we limit the number of OTPs that can be sent to a specific number to **3 attempts every 5 minutes**.
+Need higher limits? [Contact us](/contact) and we can raise them on request.
+
+### Error Codes
+
+Errors return `"success": false` with an `error` object containing `code` and `message`.
+
+| HTTP | Code | When |
+|------|------|------|
+| 400 | `VALIDATION_ERROR` | The body is invalid (e.g. phone number not `+91` format, OTP not 4-6 digits) |
+| 400 | `INSUFFICIENT_BALANCE` | Your wallet balance is below Rs 0.25 |
+| 400 | `RATE_LIMIT_EXCEEDED` | More than 3 OTPs to the same number in 5 minutes |
+| 400 | `OTP_SEND_FAILED` | The SMS could not be handed to an operator |
+| 401 | `UNAUTHORIZED` | Missing or invalid API key |
+| 404 | `NOT_FOUND` | The message ID does not exist on your account |
+| 429 | `RATE_LIMIT_EXCEEDED` | Request throttle exceeded |
 
 ### Best Practices
-- Handle `429 Too Many Requests` errors gracefully in your client-side code.
+- Handle `429` and `RATE_LIMIT_EXCEEDED` errors gracefully in your client-side code.
 - Implement your own client-side delays for the "Resend OTP" button (e.g., 30s or 60s).
-- Ensure you use the `idempotencyKey` to avoid double-charging on network retry.
+- Idempotency keys are not supported. Before retrying a request that timed out, check its status with `GET /messages/:id` (if you received a `messageId`) to avoid sending the OTP twice.
 
 ---
 
@@ -299,21 +306,21 @@ func main() {
     All requests require an API key passed in the `X-API-Key` header. API keys start with `sm_live_` and can be created from the dashboard.
   </AccordionItem>
   <AccordionItem title="What format should phone numbers be in?">
-    Phone numbers must be in E.164 format: `+{country code}{number}`. For Indian numbers: `+919876543210`.
+    Only Indian mobile numbers are supported: `+91` followed by a 10-digit number starting with 6, 7, 8 or 9, for example `+919876543210`.
   </AccordionItem>
   <AccordionItem title="What is the rate limit?">
-    We support a high throughput of 20 OTPs per second globally per account. Additionally, there is a security limit of 3 OTPs per 5 minutes per mobile number to prevent abuse.
+    `POST /otp/send` allows 200 requests per 10 seconds per IP, and all API requests together allow 1,200 per minute per IP (HTTP 429 when exceeded). Each mobile number can receive at most 3 OTPs per 5 minutes (HTTP 400, `RATE_LIMIT_EXCEEDED`). Higher limits are available on request.
   </AccordionItem>
   <AccordionItem title="Do you support webhooks for delivery status?">
-    Delivery status is available via the messages API endpoint. You can poll for status updates using the message ID returned from the send endpoint.
+    No. Delivery status is available by polling `GET /messages/:id` with the `messageId` returned from the send endpoint.
   </AccordionItem>
   <AccordionItem title="Is there a rate limit for bulk sending?">
-    The API supports high throughput for production use. If you need very high volume (100,000+ OTPs/month), contact us for optimized rate limits and volume pricing.
+    The API supports high throughput for production use. If you need very high volume (100,000+ OTPs/month), contact us for higher rate limits and volume pricing.
   </AccordionItem>
   <AccordionItem title="Can I send OTPs to multiple numbers in one API call?">
-    Each API call sends one OTP to one phone number. For bulk sending, make parallel API calls with unique idempotency keys for each request.
+    Each API call sends one OTP to one phone number. For bulk sending, make parallel API calls within the rate limits above.
   </AccordionItem>
   <AccordionItem title="How do I handle failures in bulk sends?">
-    Each request returns a unique `otpRequestId` and `messageId`. Track delivery status per message. Failed sends can be safely retried using the same idempotency key.
+    Each request returns a unique `otpRequestId` and `messageId`. Track delivery status per message with `GET /messages/:id`. Failed sends are never charged and can be retried with a new request; check the status first so you do not send the same OTP twice.
   </AccordionItem>
 </Accordion>

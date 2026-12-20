@@ -6,6 +6,8 @@ order: 3
 countries: ["in"]
 ---
 
+> **Coming soon.** The Auth API is not yet self-serve. Hosted OTP generate + verify is available on request: contact [support@startmessaging.com](mailto:support@startmessaging.com). To send OTPs today, use the [SMS OTP API](/docs/sms/send-sms).
+
 ## Endpoint
 
 ```
@@ -102,23 +104,28 @@ Verification attempts are rate-limited per phone number to prevent brute-force a
 
 ## Complete Flow Example
 
+Plain HTTP calls from your backend (Node.js 18+ `fetch`):
+
 ```javascript
 const express = require('express');
-const StartMessaging = require('@startmessaging/node');
 
 const app = express();
-const client = new StartMessaging(process.env.SM_API_KEY);
+const API = 'https://api.startmessaging.com';
+const headers = {
+  'Content-Type': 'application/json',
+  'X-API-Key': process.env.SM_API_KEY,
+};
 
 // Step 1: User requests OTP
 app.post('/auth/request-otp', async (req, res) => {
   const { phone } = req.body;
 
-  const result = await client.auth.sendOTP({
-    phone,
-    channel: 'auto',
-    otp_length: 6,
-    expiry_seconds: 300,
+  const r = await fetch(`${API}/v1/auth/send-otp`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ phone, channel: 'sms', otp_length: 6, expiry_seconds: 300 }),
   });
+  const result = await r.json();
 
   // Store request_id in session
   req.session.otpRequestId = result.request_id;
@@ -128,12 +135,13 @@ app.post('/auth/request-otp', async (req, res) => {
 // Step 2: User submits OTP
 app.post('/auth/verify-otp', async (req, res) => {
   const { otp } = req.body;
-  const requestId = req.session.otpRequestId;
 
-  const result = await client.auth.verifyOTP({
-    request_id: requestId,
-    otp,
+  const r = await fetch(`${API}/v1/auth/verify-otp`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ request_id: req.session.otpRequestId, otp }),
   });
+  const result = await r.json();
 
   if (result.verified) {
     // OTP verified — create session / JWT

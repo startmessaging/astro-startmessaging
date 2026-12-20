@@ -58,24 +58,26 @@ StartMessaging is a Meta Tech Provider. Its WhatsApp CRM runs on the official Wh
 - WhatsApp Forms (Meta Flows, Business) with answers delivered to the inbox, API and webhooks
 - Analytics: template performance, message errors, Meta volume and charges by pricing category; agent performance and Meta template insights on Business
 - Developer API (every plan): REST at ${WA_API_BASE}/api/v1 with Bearer API keys and 10 scopes, idempotency keys, cursor pagination, signed webhooks (12 event types), OpenAPI reference; send templates (including carousels and limited-time offers) and session messages; conversions API (POST /api/v1/conversions, Business, scope conversions:write); GET /me shows the plan and this month's API message count
-- Plans (INR, GST included): Developer (API + view-only dashboard, by API messages a month: Developer Free ₹0 for 100, then 1K / 10K / 100K from ₹100 a month), Team ₹999 a month (3 seats), Business ₹2,999 a month (10 seats), Enterprise custom contract; extra seats ₹199 a month, viewers free; a year costs ten months. Every workspace starts with a 14-day free trial of Business (up to 3 people, 1,000 contacts and 1,000 API messages); a workspace without a paid plan moves to Developer Free
-- Meta pricing (since 1 Oct 2026): every delivered template is charged, utility included even inside the 24-hour window; service replies are free up to 1,000 per business phone number per month; Click-to-WhatsApp ad chats get a free entry point window of up to 7 days
+- Plans (INR): Developer (API + view-only dashboard, by API messages a month: Developer Free ₹0 for 100, then 1K / 10K / 100K from ₹100 a month), Team ₹999 a month (3 seats), Business ₹2,999 a month (10 seats), Enterprise custom contract; extra seats ₹199 a month, viewers free; a year costs ten months. Every workspace starts with a 14-day free trial of Business (up to 3 people, 1,000 contacts and 1,000 API messages); a workspace without a paid plan moves to Developer Free
+- Meta pricing (since 1 Oct 2026): every delivered template is charged, utility included even inside the 24-hour window; service replies are free up to 1,000 per business phone number per month. Free entry point: If a customer messages you from a qualifying Click-to-WhatsApp ad in the WhatsApp mobile app and you reply within 24 hours, Meta can waive messaging charges for up to 7 days from your reply. Once the 24-hour customer service window closes, you still need an approved template.
 
 ### SMS OTP API (India Only)
 - Send OTP via SMS at ₹0.25 per message
 - No DLT registration required — compliance handled by StartMessaging
-- Two endpoints: /otp/send and /otp/verify
+- POST https://api.startmessaging.com/otp/send to send; poll GET /messages/:id for delivery status (no delivery webhook)
+- Indian mobile numbers only (+91 followed by 10 digits); you generate the 4-6 digit OTP and verify it in your own backend
+- Hosted OTP generate + verify available on request (part of the Auth API)
 - 99%+ delivery rate across Jio, Airtel, Vi, and BSNL
-- Built-in rate limiting, bcrypt hashing, and fraud detection
-- INR prepaid wallet billing with no monthly fees
+- Rate limits: /otp/send 200 requests per 10 seconds per IP; 1,200 API requests per minute per IP; 3 OTPs per phone number per 5 minutes; higher limits on request
+- No idempotency keys: before retrying a timed-out request, check its status via GET /messages/:id to avoid double sends
+- Charged only when delivered; failed messages are never charged
+- INR prepaid wallet billing with no monthly fees; Razorpay gateway fee (2% plus GST on the fee, about ₹24 on a ₹1,000 top-up) added at checkout and not refundable
 - API key authentication via X-API-Key header
 
 ### Auth API (India Only, coming soon)
 - Managed OTP verification flow
 - Send OTP and verify OTP endpoints
 - Configurable expiry (default 5 minutes)
-- 3 verification attempts per OTP
-- Idempotency key support
 
 ## Supported Countries
 | Country | Currency | Language | Products |
@@ -89,9 +91,10 @@ StartMessaging is a Meta Tech Provider. Its WhatsApp CRM runs on the official Wh
 | Nigeria | NGN ₦ | English | WhatsApp |
 
 ## Pricing
-- SMS OTP (India): ₹0.25 per OTP (flat rate, no DLT required)
-- SMS: no monthly fees, no minimum commitment, prepaid wallet
-- WhatsApp CRM: flat subscription after a 14-day free trial of Business. Developer from ₹100 (≈ US$1.1) a month (Developer Free ₹0), Team ₹999 (≈ US$11), Business ₹2,999 (≈ US$34) a month, GST included; Enterprise custom. Meta bills message charges directly to your WhatsApp Business Account
+- SMS OTP (India): ₹0.25 per OTP (flat rate, no DLT required), charged only when delivered
+- SMS: no monthly fees, no minimum commitment, prepaid wallet; Razorpay gateway fee (2% plus GST on the fee) added at checkout, not refundable
+- Invoices on request
+- WhatsApp CRM: flat subscription after a 14-day free trial of Business. Developer from ₹100 (≈ US$1.1) a month (Developer Free ₹0), Team ₹999 (≈ US$11), Business ₹2,999 (≈ US$34) a month; Enterprise custom. Meta bills message charges directly to your WhatsApp Business Account
 - ${USD_RATE_NOTE}
 - Self-serve signup is open in every country (mobile verified with a code sent on WhatsApp): ${WA_APP_URL}/signup
 - Full plan table: ${siteUrl}pricing.md
