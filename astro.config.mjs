@@ -154,7 +154,7 @@ export default defineConfig({
   },
 
   integrations: [
-    ...(ON_CLOUDFLARE ? [cloudflareBuild()] : []),
+    ...(ON_CLOUDFLARE ? [cloudflareBuild(scheduledList)] : []),
     sitemap({
       // Country copies of the WhatsApp docs are English duplicates that point
       // their canonical at /docs/whatsapp/*, so only the canonical URL is listed.
@@ -206,8 +206,10 @@ export default defineConfig({
       name: 'indexnow-submit',
       hooks: {
         'astro:build:done': async () => {
-          // Vercel sets VERCEL=1 during remote builds; skip local npm run build
-          if (process.env.VERCEL !== '1') return;
+          // Only the hosts' own production builds: Vercel sets VERCEL, Cloudflare
+          // sets WORKERS_CI. A local build or a branch must not ping search engines.
+          const { VERCEL, WORKERS_CI, WORKERS_CI_BRANCH } = process.env;
+          if (VERCEL !== '1' && !(WORKERS_CI === '1' && WORKERS_CI_BRANCH === 'main')) return;
 
           const { submitToIndexNow } = await import('./src/lib/indexnow.ts');
           const today = new Date().toISOString().split('T')[0]; // YYYY-MM-DD

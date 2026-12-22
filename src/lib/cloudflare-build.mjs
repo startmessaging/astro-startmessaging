@@ -7,6 +7,7 @@
  *  - share images: every /og/*.png a page points at is drawn once
  *  - _redirects: copied from vercel.json, so both hosts share one list, plus
  *    /page/ to /page for every page
+ *  - cloudflare/scheduled.json: held-back posts, for the worker's cron
  *  - _headers: long cache for hashed files, and no indexing on test addresses
  */
 import {
@@ -42,7 +43,8 @@ https://:worker.:account.workers.dev/*
   X-Robots-Tag: noindex, nofollow
 `;
 
-export function cloudflareBuild() {
+/** @param {{ path: string, date: string }[]} scheduled posts this build leaves out */
+export function cloudflareBuild(scheduled) {
   return {
     name: 'cloudflare-build',
     hooks: {
@@ -54,6 +56,8 @@ export function cloudflareBuild() {
       },
       'astro:build:done': async ({ dir, logger }) => {
         const out = fileURLToPath(dir);
+        writeFileSync('cloudflare/scheduled.json', JSON.stringify(scheduled));
+
         const files = readdirSync(out, { recursive: true }).filter((f) =>
           f.endsWith('.html'),
         );
