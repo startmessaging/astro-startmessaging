@@ -13,6 +13,7 @@ import mdx from '@astrojs/mdx';
 import remarkGfm from 'remark-gfm';
 import { remarkContentTokens } from './src/lib/content-tokens.mjs';
 import { ngRepeatsRoot } from './src/lib/ng-pages.mjs';
+import { cloudflareBuild } from './src/lib/cloudflare-build.mjs';
 import { scheduledBlogPosts, remarkUnlinkScheduled } from './src/lib/scheduled.mjs';
 
 /* ------------------------------------------------------------------ */
@@ -20,6 +21,8 @@ import { scheduledBlogPosts, remarkUnlinkScheduled } from './src/lib/scheduled.m
 /* ------------------------------------------------------------------ */
 
 const SITE = 'https://startmessaging.com';
+/** `DEPLOY_TARGET=cloudflare astro build` builds for Workers; anything else is Vercel. */
+const ON_CLOUDFLARE = process.env.DEPLOY_TARGET === 'cloudflare';
 const ALL_COUNTRIES = ['in', 'br', 'mx', 'id', 'ae', 'tr', 'ng'];
 const DEFAULT_COUNTRY = 'in';
 
@@ -130,9 +133,7 @@ export default defineConfig({
   trailingSlash: 'never',
 
   output: 'static',
-  adapter: vercel({
-    edgeMiddleware: false,
-  }),
+  adapter: ON_CLOUDFLARE ? undefined : vercel({ edgeMiddleware: false }),
 
   vite: {
     plugins: [tailwindcss()],
@@ -153,6 +154,7 @@ export default defineConfig({
   },
 
   integrations: [
+    ...(ON_CLOUDFLARE ? [cloudflareBuild()] : []),
     sitemap({
       // Country copies of the WhatsApp docs are English duplicates that point
       // their canonical at /docs/whatsapp/*, so only the canonical URL is listed.
