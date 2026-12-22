@@ -219,15 +219,14 @@ const redisClient = redis.createClient({ url: process.env.REDIS_URL });
 redisClient.connect().catch(console.error);
 
 // StartMessaging Configuration
-const STARTMESSAGING_API_URL = 'https://api.startmessaging.com/v1/sms/send';
+const STARTMESSAGING_API_URL = 'https://api.startmessaging.com/otp/send';
 const API_KEY = process.env.STARTMESSAGING_API_KEY;
-const DLT_SENDER_ID = 'STMSG'; // Your DLT approved Header
 
 /**
  * Endpoint triggered when a customer places a Cash on Delivery order
  */
 app.post('/api/orders/place-cod', async (req, res) => {
-  const { orderId, amount, phoneNumber, brandName } = req.body;
+  const { orderId, amount, phoneNumber } = req.body;
 
   if (!orderId || !amount || !phoneNumber) {
     return res.status(400).json({ success: false, error: 'Missing order parameters.' });
@@ -246,20 +245,19 @@ app.post('/api/orders/place-cod', async (req, res) => {
       attempts: 0
     }), { EX: 1800 });
 
-    // 3. Send the OTP using the StartMessaging API
+    // 3. Send the OTP using the StartMessaging API. The SMS wording is fixed,
+    //    so show the order number and amount on your own page.
     const response = await axios.post(STARTMESSAGING_API_URL, {
-      to: phoneNumber,
-      sender: DLT_SENDER_ID,
-      message: `Your order #${orderId} for Rs.${amount} has been placed on ${brandName}. Confirm with OTP ${otpCode} to proceed. Do not share. Valid 30 min.`,
-      templateId: '1207161829038491823' // DLT Template ID
+      phoneNumber, // +91 followed by 10 digits
+      variables: { otp: otpCode }
     }, {
-      headers: { 'Authorization': `Bearer ${API_KEY}`, 'Content-Type': 'application/json' }
+      headers: { 'X-API-Key': API_KEY, 'Content-Type': 'application/json' }
     });
 
     return res.status(200).json({
       success: true,
       message: 'OTP dispatched successfully.',
-      requestId: response.data.requestId
+      requestId: response.data.data.requestId
     });
 
   } catch (error) {

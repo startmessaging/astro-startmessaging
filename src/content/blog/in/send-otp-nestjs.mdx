@@ -110,11 +110,11 @@ export class StartMessagingService {
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(10_000),
     });
-    const json: SmEnvelope<T> & { message?: string } = await res
+    const json: SmEnvelope<T> & { error?: { code: string; message: string } } = await res
       .json()
       .catch(() => ({} as any));
     if (!res.ok) {
-      throw new HttpException(json.message ?? 'OTP API error', res.status);
+      throw new HttpException(json.error ?? 'OTP API error', res.status);
     }
     return json.data;
   }
@@ -186,13 +186,14 @@ import type { Response } from 'express';
 export class SmExceptionFilter implements ExceptionFilter {
   catch(exception: HttpException, host: ArgumentsHost) {
     const status = exception.getStatus();
+    const { code } = exception.getResponse() as { code?: string };
     const userMessage =
-      status === 402 ? 'Service temporarily unavailable.' :
+      code === 'INSUFFICIENT_BALANCE' ? 'Service temporarily unavailable.' :
       status === 410 ? 'OTP expired. Request a new one.' :
       exception.message;
 
     host.switchToHttp().getResponse<Response>()
-      .status(status === 402 ? 503 : status)
+      .status(code === 'INSUFFICIENT_BALANCE' ? 503 : status)
       .json({ error: userMessage });
   }
 }

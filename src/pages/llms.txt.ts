@@ -65,24 +65,19 @@ StartMessaging is a Meta Tech Provider. Its WhatsApp CRM runs on the official Wh
 - Send OTP via SMS at ₹0.25 per message
 - No DLT registration required — compliance handled by StartMessaging
 - POST https://api.startmessaging.com/otp/send to send; poll GET /messages/:id for delivery status (no delivery webhook)
-- Indian mobile numbers only (+91 followed by 10 digits); you generate the 4-6 digit OTP and verify it in your own backend
-- Hosted OTP generate + verify available on request (part of the Auth API)
+- Indian mobile numbers only (+91 followed by 10 digits); StartMessaging generates the code, or you send your own 4-6 digit code as variables.otp
+- POST https://api.startmessaging.com/otp/verify with requestId and otpCode to check the code: valid 5 minutes, 3 tries, single use, free
 - 99%+ delivery rate across Jio, Airtel, Vi, and BSNL
 - Rate limits: /otp/send 200 requests per 10 seconds per IP; 1,200 API requests per minute per IP; 3 OTPs per phone number per 5 minutes; higher limits on request
-- No idempotency keys: before retrying a timed-out request, check its status via GET /messages/:id to avoid double sends
+- Safe retries: send an X-Idempotency-Key header (or idempotencyKey in the body); a repeat within 24 hours returns the first response, with no second SMS or charge
 - Charged only when delivered; failed messages are never charged
 - INR prepaid wallet billing with no monthly fees; Razorpay gateway fee (2% plus GST on the fee, about ₹24 on a ₹1,000 top-up) added at checkout and not refundable
 - API key authentication via X-API-Key header
 
-### Auth API (India Only, coming soon)
-- Managed OTP verification flow
-- Send OTP and verify OTP endpoints
-- Configurable expiry (default 5 minutes)
-
 ## Supported Countries
 | Country | Currency | Language | Products |
 |---------|----------|----------|----------|
-| India (default) | INR ₹ | English | SMS OTP, Auth API, WhatsApp |
+| India (default) | INR ₹ | English | SMS OTP, WhatsApp |
 | Brazil | BRL R$ | Portuguese | WhatsApp |
 | Mexico | MXN $ | Spanish | WhatsApp |
 | Indonesia | IDR Rp | Indonesian | WhatsApp |
@@ -108,7 +103,7 @@ StartMessaging is a Meta Tech Provider. Its WhatsApp CRM runs on the official Wh
 - [WhatsApp API Reference](${siteUrl}docs/whatsapp/api-reference)
 - [WhatsApp Webhooks](${siteUrl}docs/whatsapp/webhooks)
 - [SMS API](${siteUrl}docs/sms/getting-started)
-- [Auth API](${siteUrl}docs/auth-api/getting-started)
+- [OTP login guide](${siteUrl}docs/auth-api/getting-started)
 
 ## Key Pages
 - [Home](${siteUrl})

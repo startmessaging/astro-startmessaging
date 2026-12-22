@@ -89,7 +89,7 @@ const API_KEY = process.env.STARTMESSAGING_API_KEY;
 
 export class StartMessagingError extends Error {
   constructor(status, body) {
-    super(body?.message ?? `StartMessaging request failed with ${status}`);
+    super(body?.error?.message ?? `StartMessaging request failed with ${status}`);
     this.status = status;
     this.body = body;
   }
@@ -198,7 +198,7 @@ app.post('/auth/otp/send', async (req, res) => {
     if (err instanceof StartMessagingError && err.status === 429) {
       return res.status(429).json({ error: 'TOO_MANY_REQUESTS' });
     }
-    if (err instanceof StartMessagingError && err.status === 402) {
+    if (err instanceof StartMessagingError && err.body?.error?.code === 'INSUFFICIENT_BALANCE') {
       // Wallet is empty: page whoever owns billing, don't blame the user.
       console.error('StartMessaging wallet balance too low');
       return res.status(503).json({ error: 'OTP_UNAVAILABLE' });
@@ -245,8 +245,8 @@ Arjun's load test exposed every failure mode in one afternoon. Here is how each 
 |---|---|---|
 | `400` | Invalid phone number or missing fields | Show a validation error. Do not retry. |
 | `401` | Missing or invalid API key | Check `X-API-Key` and that the key is active. Alert on-call. |
-| `402` | Insufficient wallet balance | Top up the wallet and alert whoever owns billing. |
-| `409` | Idempotency key conflict | The request was already processed. Do not send another code. |
+| `400` | `INSUFFICIENT_BALANCE`: wallet too low | Top up the wallet and alert whoever owns billing. |
+| `409` | `IDEMPOTENCY_CONFLICT` or `IDEMPOTENCY_IN_PROGRESS` | Key used for a different request, or the first one is still running. Use a new key, or retry shortly. |
 | `429` | Rate limit (account or per number) | Back off; show the user a wait message. |
 | `5xx` / timeout | Server or network failure | Retry with the same idempotency key and code. |
 

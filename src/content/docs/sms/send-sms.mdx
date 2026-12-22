@@ -1,300 +1,343 @@
 ---
-title: "SMS & OTP API Reference"
-description: "Complete REST API reference for sending OTPs and checking delivery status. Code examples in cURL, Node.js, Python, PHP, Java, and Go."
+title: "SMS OTP API Reference"
+description: "REST API reference for sending and verifying OTP SMS, safe retries with idempotency keys, delivery status and wallet balance. Examples in cURL, Node.js, Python, PHP, Java and Go."
 product: sms
 order: 2
 countries: ["in"]
 ---
 
 import PostmanButton from '@/components/PostmanButton.astro';
-
 import Accordion from '../../../components/ui/Accordion.astro';
 import AccordionItem from '../../../components/ui/AccordionItem.astro';
 
-A simple REST API to send OTPs via SMS and check delivery status. You generate the OTP and verify it in your own backend. Works with any language or framework.
+Four endpoints: send an OTP, verify it, check its delivery, and read your wallet balance. It is plain HTTPS and JSON, so it works from any language; there is no SDK to install.
 
 ---
 
-## Authentication & Base URL
+## Base URL and authentication
 
-### Base URL
-All requests must be sent to the following base URL:
 ```
 https://api.startmessaging.com
 ```
 
-### Authentication
-All API requests require an API key in the `X-API-Key` header. You can create API keys from your dashboard.
+Every request needs your API key in the `X-API-Key` header:
+
 ```
 X-API-Key: sm_live_your_api_key_here
 ```
 
 ---
 
-## API Endpoints
+## Send an OTP: `POST /otp/send`
 
-### 1. Send OTP (`POST /otp/send`)
+#### Request body
 
-Send a one-time password to a phone number.
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `phoneNumber` | string | ✅ | Indian mobile number in `+91` format, e.g. `+919876543210` |
+| `variables.otp` | string | ❌ | Your own 4–6 digit code. Leave out `variables` and we generate a 6-digit code |
+| `idempotencyKey` | string | ❌ | Makes the request safe to retry. Same as the `X-Idempotency-Key` header |
 
-#### Request Body Schema
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `phoneNumber` | string | ✅ | Indian mobile number: `+91` followed by a 10-digit number starting with 6-9 (e.g. `+919876543210`) |
-| `templateId` | string | ❌ | DLT template ID (required for DLT routes in India) |
-| `variables` | object | ✅ | Must contain `"otp"`, a 4-6 digit code you generate |
+`templateId`, `variables.appName` and `variables.expiry` from older integrations are still accepted and have no effect: every OTP goes out as one approved message.
 
-#### Response Schema (201 Created)
+```bash
+curl -X POST https://api.startmessaging.com/otp/send \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -H "X-Idempotency-Key: $(uuidgen)" \
+  -d '{
+    "phoneNumber": "+919876543210"
+  }'
+```
+
+#### Response: `201 Created`
+
 ```json
 {
   "success": true,
   "statusCode": 201,
-  "requestId": "req_abc123",
-  "timestamp": "2026-02-15T10:30:00.000Z",
+  "requestId": "req_fe3d7ab51f4a40be",
+  "timestamp": "2026-12-22T10:56:59.898Z",
   "data": {
-    "otpRequestId": "uuid-of-otp-request",
-    "messageId": "uuid-of-message",
-    "status": "queued",
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "expiresAt": "2026-12-22T11:01:59.894Z",
+    "attemptsLeft": 3,
+    "messageId": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+    "status": "sent",
     "phoneNumber": "+919876543210",
-    "createdAt": "2026-02-15T10:30:00.000Z"
+    "createdAt": "2026-12-22T10:56:59.894Z"
+  }
+}
+```
+
+> **Two different ids.** `data.requestId` is the OTP request, the one to verify with. The `requestId` at the top level identifies the HTTP call, for support.
+
+We never return the code itself. `sent` means the SMS was handed to the operator. Follow it to `delivered` or `failed` with the endpoint below.
+
+#### Safe retries: the idempotency key
+
+If a request times out, you cannot tell whether the SMS went. Send an idempotency key and you can simply repeat the request: the same key returns the first response instead of sending again.
+
+Use either one:
+
+- the `X-Idempotency-Key` header (recommended), or
+- `idempotencyKey` in the JSON body.
+
+| You send | You get |
+|----------|---------|
+| The same key and request within 24 hours | The first response again, with the header `Idempotent-Replayed: true`. No SMS, no charge, and it does not count toward the per-number limit |
+| The same key with a different number or code | `409 IDEMPOTENCY_CONFLICT` |
+| The same key while the first request is still running | `409 IDEMPOTENCY_IN_PROGRESS`. Retry in a few seconds with the same key |
+| The same key after a request that failed | A fresh attempt: a failed send frees its key |
+| No key | Every request sends |
+
+A key can be up to 255 characters; a UUID is ideal. Create it once per OTP and keep it for the retry, along with your own code if you send one. When your user presses "Resend", that is a new OTP: use a new key.
+
+#### Errors
+
+| HTTP | `error.code` | Meaning |
+|------|--------------|---------|
+| 400 | `VALIDATION_ERROR` | The number is not an Indian mobile in +91 format, or `variables` was sent without a 4–6 digit `otp` |
+| 400 | `INSUFFICIENT_BALANCE` | The wallet holds less than the price of one OTP |
+| 400 | `RATE_LIMIT_EXCEEDED` | More than 3 OTPs to this number in 5 minutes |
+| 400 | `OTP_SEND_FAILED` | The SMS could not be sent. You are not charged |
+| 401 | `UNAUTHORIZED` | Missing or invalid API key, or a request from an IP outside the key's allow list |
+| 403 | `FORBIDDEN` | Mobile verification or KYC is not finished on your account |
+| 409 | `IDEMPOTENCY_CONFLICT` | The idempotency key was already used for a different number or code |
+| 409 | `IDEMPOTENCY_IN_PROGRESS` | A request with this idempotency key is still running |
+| 429 | `RATE_LIMIT_EXCEEDED` | More than 200 requests in 10 seconds. Wait for `Retry-After` |
+
+Errors look like this. Branch on `error.code`; the wording of `message` can change.
+
+```json
+{
+  "success": false,
+  "statusCode": 400,
+  "requestId": "62d583b1-20dc-4ed7-a313-c618abb4ebea",
+  "timestamp": "2026-12-22T10:56:59.943Z",
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Phone number must be a valid Indian mobile in +91 format"
   }
 }
 ```
 
 ---
 
-### Verifying the OTP
-
-There is no public verify endpoint. You generate the 4-6 digit code, send it with `/otp/send`, and check what the user types against it in your own backend (store a hash with an expiry, and limit attempts).
-
-Hosted OTP generate + verify is available on request as part of the Auth API. [Contact us](/contact) if you need it.
-
----
-
-### Try it in Postman
-
-Fork the ready-made collection, set the `apiKey` variable and send your first OTP.
+Fork the Postman collection to try it:
 
 <PostmanButton collectionId="59439320-730d9360-eba1-4606-9487-5d60ef16e79a" />
 
 ---
 
-### 2. Check Delivery Status (`GET /messages/:id`)
+## Verify an OTP: `POST /otp/verify`
 
-Fetch the delivery status of a message by polling this endpoint. There is no delivery webhook for SMS OTPs.
+```bash
+curl -X POST https://api.startmessaging.com/otp/verify \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -d '{
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "otpCode": "482913"
+  }'
+```
 
-#### Path Parameters
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `id` | string | ✅ | The `messageId` returned from the `/otp/send` request |
-
-#### Response Schema (200 OK)
 ```json
 {
   "success": true,
   "statusCode": 200,
+  "requestId": "req_2f0f6b0c1d2e4a55",
+  "timestamp": "2026-12-22T10:58:31.204Z",
   "data": {
-    "id": "uuid-of-message",
+    "verified": true,
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
     "phoneNumber": "+919876543210",
-    "status": "delivered",
-    "failureReason": null,
-    "sentAt": "2026-02-15T10:30:01.000Z",
-    "deliveredAt": "2026-02-15T10:30:05.000Z",
-    "createdAt": "2026-02-15T10:30:00.000Z"
+    "verifiedAt": "2026-12-22T10:58:31.201Z"
   }
 }
 ```
 
-#### Status Values
-- `initiated`: Request received and processing.
-- `queued`: Queued for dispatch to operators.
-- `sent`: Submitted to telecom operator.
-- `delivered`: Delivered successfully to handset.
-- `failed`: Delivery failed (e.g. invalid number, network issue). `failureReason` says why.
-- `expired`: The operator did not confirm delivery in time.
+Works for codes we generated and for your own. Each code is valid for **5 minutes**, allows **3 tries** and works **once**. Verifying is free.
 
-You are charged Rs 0.25 only when the status becomes `delivered`. Failed or expired messages are never charged.
+#### Errors
 
----
-
-## API Limits & Usage Policies
-
-To keep the platform stable and prevent abuse such as SMS pumping, we enforce these limits:
-
-| Limit | Value | Error |
-|-------|-------|-------|
-| `POST /otp/send` | 200 requests per 10 seconds per IP | HTTP 429, `RATE_LIMIT_EXCEEDED` |
-| All API requests | 1,200 requests per minute per IP | HTTP 429, `RATE_LIMIT_EXCEEDED` |
-| Same phone number | 3 OTPs per 5 minutes | HTTP 400, `RATE_LIMIT_EXCEEDED` |
-
-Need higher limits? [Contact us](/contact) and we can raise them on request.
-
-### Error Codes
-
-Errors return `"success": false` with an `error` object containing `code` and `message`.
-
-| HTTP | Code | When |
-|------|------|------|
-| 400 | `VALIDATION_ERROR` | The body is invalid (e.g. phone number not `+91` format, OTP not 4-6 digits) |
-| 400 | `INSUFFICIENT_BALANCE` | Your wallet balance is below Rs 0.25 |
-| 400 | `RATE_LIMIT_EXCEEDED` | More than 3 OTPs to the same number in 5 minutes |
-| 400 | `OTP_SEND_FAILED` | The SMS could not be handed to an operator |
-| 401 | `UNAUTHORIZED` | Missing or invalid API key |
-| 404 | `NOT_FOUND` | The message ID does not exist on your account |
-| 429 | `RATE_LIMIT_EXCEEDED` | Request throttle exceeded |
-
-### Best Practices
-- Handle `429` and `RATE_LIMIT_EXCEEDED` errors gracefully in your client-side code.
-- Implement your own client-side delays for the "Resend OTP" button (e.g., 30s or 60s).
-- Idempotency keys are not supported. Before retrying a request that timed out, check its status with `GET /messages/:id` (if you received a `messageId`) to avoid sending the OTP twice.
+| HTTP | `error.code` | Meaning | What to do |
+|------|--------------|---------|------------|
+| 400 | `OTP_INVALID` | Wrong code. `error.details.attemptsLeft` says how many tries remain | Let the user try again |
+| 400 | `OTP_ATTEMPTS_EXCEEDED` | All 3 tries were used | Send a new OTP |
+| 410 | `OTP_EXPIRED` | More than 5 minutes since it was sent | Send a new OTP |
+| 409 | `OTP_ALREADY_VERIFIED` | This code was already used | Send a new OTP |
+| 404 | `NOT_FOUND` | No such request on your account | Check the `requestId` |
+| 400 | `VALIDATION_ERROR` | `requestId` is not a UUID, or `otpCode` is not 4–6 digits | Fix the request |
 
 ---
 
-## Code Examples
+## Check delivery: `GET /messages/:id`
 
-### cURL
-```bash
-curl -X POST https://api.startmessaging.com/otp/send \
-  -H "Content-Type: application/json" \
-  -H "X-API-Key: sm_live_your_api_key_here" \
-  -d '{
+`id` is the `messageId` from the send response.
+
+```json
+{
+  "success": true,
+  "statusCode": 200,
+  "requestId": "req_78d5d703df2b44da",
+  "timestamp": "2026-12-22T10:57:04.120Z",
+  "data": {
+    "id": "9fce002c-1519-422e-bff0-843a27dd3f0d",
     "phoneNumber": "+919876543210",
-    "templateId": "YOUR_TEMPLATE_ID",
-    "variables": {
-      "otp": "123456"
-    }
-  }'
+    "status": "delivered",
+    "renderedContent": "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.",
+    "failureReason": null,
+    "costAmount": "0.2500",
+    "createdAt": "2026-12-22T10:56:59.894Z",
+    "deliveredAt": "2026-12-22T10:57:02.310Z"
+  }
+}
 ```
 
+The response also carries `userId`, `apiKeyId`, `statusHistory` and a few other fields, left out here.
+
+| Status | Meaning |
+|--------|---------|
+| `initiated`, `queued` | Being prepared |
+| `sent` | Handed to the operator |
+| `delivered` | Reached the phone. This is when you are charged |
+| `failed` | Not delivered; `failureReason` says why. Not charged |
+
+There are no delivery webhooks on the SMS API; poll this endpoint.
+
+---
+
+## Wallet balance: `GET /wallet/balance`
+
+```json
+{
+  "success": true,
+  "statusCode": 200,
+  "requestId": "req_09342417f70e4cd3",
+  "timestamp": "2026-12-22T10:56:59.922Z",
+  "data": {
+    "balance": 2340.5,
+    "currency": "INR",
+    "pricePerOtp": 0.25,
+    "otpsRemaining": 9362,
+    "asOf": "2026-12-22T10:56:59.922Z"
+  }
+}
+```
+
+---
+
+## Limits
+
+| Limit | Value |
+|-------|-------|
+| `POST /otp/send` | 200 requests in 10 seconds, then `429` |
+| `POST /otp/verify` | 200 requests in 10 seconds, then `429` |
+| All endpoints together | 1,200 requests a minute per IP, then `429` |
+| Tries per code | 3 |
+| Code validity | 5 minutes |
+| OTPs to one mobile number | 3 in 5 minutes, then `400 RATE_LIMIT_EXCEEDED` |
+| `GET /wallet/balance` | 60 a minute per API key |
+
+Add a resend timer (30–60 seconds) on your side so users do not run into the per-number limit.
+
+---
+
+## Code examples
+
+Each one creates the key once, so a retry of the same OTP cannot send twice. Keep the printed request id to verify with.
+
 ### Node.js
+
 ```javascript
-const response = await fetch("https://api.startmessaging.com/otp/send", {
-  method: "POST",
+import { randomUUID } from 'node:crypto';
+
+const response = await fetch('https://api.startmessaging.com/otp/send', {
+  method: 'POST',
   headers: {
-    "Content-Type": "application/json",
-    "X-API-Key": "sm_live_your_api_key_here",
+    'Content-Type': 'application/json',
+    'X-API-Key': process.env.STARTMESSAGING_API_KEY,
+    'X-Idempotency-Key': randomUUID(),
   },
-  body: JSON.stringify({
-    phoneNumber: "+919876543210",
-    templateId: "YOUR_TEMPLATE_ID",
-    variables: {
-      otp: "123456",
-    },
-  }),
+  body: JSON.stringify({ phoneNumber: '+919876543210' }),
 });
 
-const data = await response.json();
-console.log(data);
+const result = await response.json();
+if (!response.ok) throw new Error(result.error.code);
+console.log(result.data.requestId);
 ```
 
 ### Python
+
 ```python
+import os, uuid
 import requests
 
 response = requests.post(
     "https://api.startmessaging.com/otp/send",
     headers={
-        "Content-Type": "application/json",
-        "X-API-Key": "sm_live_your_api_key_here",
+        "X-API-Key": os.environ["STARTMESSAGING_API_KEY"],
+        "X-Idempotency-Key": str(uuid.uuid4()),
     },
-    json={
-        "phoneNumber": "+919876543210",
-        "templateId": "YOUR_TEMPLATE_ID",
-        "variables": {
-            "otp": "123456"
-        },
-    },
+    json={"phoneNumber": "+919876543210"},
+    timeout=15,
 )
-
-data = response.json()
-print(data)
+response.raise_for_status()
+print(response.json()["data"]["requestId"])
 ```
 
 ### PHP
-```php
-$ch = curl_init("https://api.startmessaging.com/otp/send");
 
+```php
+$ch = curl_init('https://api.startmessaging.com/otp/send');
 curl_setopt_array($ch, [
     CURLOPT_RETURNTRANSFER => true,
     CURLOPT_POST => true,
     CURLOPT_HTTPHEADER => [
-        "Content-Type: application/json",
-        "X-API-Key: sm_live_your_api_key_here",
+        'Content-Type: application/json',
+        'X-API-Key: ' . getenv('STARTMESSAGING_API_KEY'),
+        'X-Idempotency-Key: ' . bin2hex(random_bytes(16)),
     ],
-    CURLOPT_POSTFIELDS => json_encode([
-        "phoneNumber" => "+919876543210",
-        "templateId" => "YOUR_TEMPLATE_ID",
-        "variables" => [
-            "otp" => "123456"
-        ]
-    ]),
+    CURLOPT_POSTFIELDS => json_encode(['phoneNumber' => '+919876543210']),
 ]);
-
-$response = curl_exec($ch);
+$result = json_decode(curl_exec($ch), true);
 curl_close($ch);
-
-$data = json_decode($response, true);
+echo $result['data']['requestId'];
 ```
 
 ### Java
+
 ```java
-import java.net.http.*;
 import java.net.URI;
+import java.net.http.*;
 
-HttpClient client = HttpClient.newHttpClient();
-
-String body = """
-    {
-      "phoneNumber": "+919876543210",
-      "templateId": "YOUR_TEMPLATE_ID",
-      "variables": {
-        "otp": "123456"
-      }
-    }
-    """;
+String body = "{\"phoneNumber\":\"+919876543210\"}";
 
 HttpRequest request = HttpRequest.newBuilder()
     .uri(URI.create("https://api.startmessaging.com/otp/send"))
     .header("Content-Type", "application/json")
-    .header("X-API-Key", "sm_live_your_api_key_here")
+    .header("X-API-Key", System.getenv("STARTMESSAGING_API_KEY"))
+    .header("X-Idempotency-Key", java.util.UUID.randomUUID().toString())
     .POST(HttpRequest.BodyPublishers.ofString(body))
     .build();
 
-HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+HttpResponse<String> response = HttpClient.newHttpClient()
+    .send(request, HttpResponse.BodyHandlers.ofString());
 System.out.println(response.body());
 ```
 
 ### Go
+
 ```go
-package main
+payload, _ := json.Marshal(map[string]any{"phoneNumber": "+919876543210"})
 
-import (
-  "bytes"
-  "encoding/json"
-  "fmt"
-  "net/http"
-  "io"
-)
+req, _ := http.NewRequest("POST", "https://api.startmessaging.com/otp/send", bytes.NewReader(payload))
+req.Header.Set("Content-Type", "application/json")
+req.Header.Set("X-API-Key", os.Getenv("STARTMESSAGING_API_KEY"))
+req.Header.Set("X-Idempotency-Key", rand.Text()) // crypto/rand, Go 1.24+
 
-func main() {
-  payload, _ := json.Marshal(map[string]interface{}{
-    "phoneNumber": "+919876543210",
-    "templateId":  "YOUR_TEMPLATE_ID",
-    "variables": map[string]string{
-      "otp": "123456",
-    },
-  })
-
-  req, _ := http.NewRequest("POST", "https://api.startmessaging.com/otp/send", bytes.NewBuffer(payload))
-  req.Header.Set("Content-Type", "application/json")
-  req.Header.Set("X-API-Key", "sm_live_your_api_key_here")
-
-  resp, _ := http.DefaultClient.Do(req)
-  defer resp.Body.Close()
-
-  body, _ := io.ReadAll(resp.Body)
-  fmt.Println(string(body))
-}
+resp, err := http.DefaultClient.Do(req)
 ```
 
 ---
@@ -302,25 +345,22 @@ func main() {
 ## FAQ
 
 <Accordion>
-  <AccordionItem title="What authentication does the API use?" open={true}>
-    All requests require an API key passed in the `X-API-Key` header. API keys start with `sm_live_` and can be created from the dashboard.
+  <AccordionItem title="Can I use my own code?" open={true}>
+    Yes. Send it as `variables.otp`, 4–6 digits. You can check it yourself or with `POST /otp/verify`; both work.
   </AccordionItem>
-  <AccordionItem title="What format should phone numbers be in?">
-    Only Indian mobile numbers are supported: `+91` followed by a 10-digit number starting with 6, 7, 8 or 9, for example `+919876543210`.
+  <AccordionItem title="Does verifying cost anything?">
+    No. You pay Rs 0.25 per delivered OTP and nothing for verifying.
   </AccordionItem>
-  <AccordionItem title="What is the rate limit?">
-    `POST /otp/send` allows 200 requests per 10 seconds per IP, and all API requests together allow 1,200 per minute per IP (HTTP 429 when exceeded). Each mobile number can receive at most 3 OTPs per 5 minutes (HTTP 400, `RATE_LIMIT_EXCEEDED`). Higher limits are available on request.
+  <AccordionItem title="Can I send to numbers outside India?">
+    Not by SMS. The API accepts Indian mobile numbers in `+91` format only.
   </AccordionItem>
-  <AccordionItem title="Do you support webhooks for delivery status?">
-    No. Delivery status is available by polling `GET /messages/:id` with the `messageId` returned from the send endpoint.
+  <AccordionItem title="Can I change the message text or sender name?">
+    No. Every OTP uses one approved message, which is what lets you send without your own DLT registration.
   </AccordionItem>
-  <AccordionItem title="Is there a rate limit for bulk sending?">
-    The API supports high throughput for production use. If you need very high volume (100,000+ OTPs/month), contact us for higher rate limits and volume pricing.
+  <AccordionItem title="Can I send to several numbers in one call?">
+    No. Each call sends one OTP to one number. Make parallel calls, each with its own idempotency key.
   </AccordionItem>
-  <AccordionItem title="Can I send OTPs to multiple numbers in one API call?">
-    Each API call sends one OTP to one phone number. For bulk sending, make parallel API calls within the rate limits above.
-  </AccordionItem>
-  <AccordionItem title="How do I handle failures in bulk sends?">
-    Each request returns a unique `otpRequestId` and `messageId`. Track delivery status per message with `GET /messages/:id`. Failed sends are never charged and can be retried with a new request; check the status first so you do not send the same OTP twice.
+  <AccordionItem title="Am I charged for failed messages?">
+    No. Rs 0.25 is charged when the operator confirms delivery.
   </AccordionItem>
 </Accordion>

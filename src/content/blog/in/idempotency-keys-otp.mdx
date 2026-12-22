@@ -2,7 +2,7 @@
 title: "Idempotency Keys in OTP APIs Explained"
 description: "Learn what idempotency keys are, why they matter for OTP APIs, and how to implement them correctly to prevent duplicate SMS charges and improve reliability."
 publishedAt: "2026-01-28"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-22"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
@@ -92,17 +92,16 @@ The idempotency pattern works like this:
 
 Here is the flow visualized for an OTP send:
 
-      
 ```
 First request (key = "abc-123"):
-  Client ── POST /otp/send { phoneNumber, idempotencyKey: "abc-123" } ──> Server
-  Server: Key "abc-123" not found. Send OTP. Store key + response.
-  Server ──> { data: { otpRequestId: "otp_001", messageId: "msg_001", status: "queued" } }
+  Client ── POST /otp/send, X-Idempotency-Key: abc-123 ──> Server
+  Server: key not seen before. Send the SMS. Store the key and the response.
+  Server ──> { messageId: "9fce002c-…", status: "sent" }
 
-Retry request (same key = "abc-123"):
-  Client ── POST /otp/send { phoneNumber, idempotencyKey: "abc-123" } ──> Server
-  Server: Key "abc-123" found. Return stored response. No new OTP sent.
-  Server ──> { data: { otpRequestId: "otp_001", messageId: "msg_001", status: "queued" } }  (same response)
+Retry (same key = "abc-123"):
+  Client ── POST /otp/send, X-Idempotency-Key: abc-123 ──> Server
+  Server: key found. Return the stored response. No SMS.
+  Server ──> { messageId: "9fce002c-…", status: "sent" }   + Idempotent-Replayed: true
 ```
 
 
@@ -112,32 +111,32 @@ The client receives the same response both times. No duplicate SMS is
 
 ## How StartMessaging Uses Idempotency Keys
 
-The StartMessaging `/otp/send` endpoint accepts an optional 
-        `idempotencyKey` field in the request body:
+Send the key with [`POST /otp/send`](/docs/sms/send-sms) in either place:
 
-      
+- the `X-Idempotency-Key` header (recommended), or
+- the `idempotencyKey` field in the JSON body.
+
 ```
 POST https://api.startmessaging.com/otp/send
 Content-Type: application/json
-X-API-Key: sm_live_xxxxxxxxxxxxxxxxxxxx
+X-API-Key: sm_live_your_api_key_here
+X-Idempotency-Key: f47ac10b-58cc-4372-a567-0e02b2c3d479
 
 {
   "phoneNumber": "+919876543210",
-  "variables": { "otp": "482916" },
-  "idempotencyKey": "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+  "variables": { "otp": "123456" }
 }
 ```
 
+What happens next:
 
-Here is how StartMessaging handles it internally:
+- **New key:** the SMS is sent and the response is stored against the key for **24 hours**.
+- **Same key, same number and code:** you get the first response again, with the header `Idempotent-Replayed: true`. No second SMS, no second charge, and it does not count toward the limit of 3 OTPs per number in 5 minutes.
+- **Same key, different number or code:** `409` with the code `IDEMPOTENCY_CONFLICT`. A key belongs to the first request that used it.
+- **Same key while the first request is still running:** `409` with the code `IDEMPOTENCY_IN_PROGRESS`. Wait a few seconds and retry with the same key.
+- **Same key after a failed send:** it sends. A failure frees the key, so you can always retry with it.
 
-
-
-- The `idempotencyKey` is stored in the database with a unique constraint on the `OtpRequest` entity.
-- If a request arrives with a key that already exists, the API returns the original response (same `otpRequestId`, `messageId`, etc.) without creating a new OTP or triggering SMS delivery.
-- If the key is new, the OTP request is created, SMS is sent with the code you passed in `variables.otp`, the wallet is debited, and the response is returned and stored against the key.
-- If you send a request with the same idempotency key but a different phone number, the API returns a `409 Conflict` error. The key is bound to the original request parameters.
-
+Keys are private to your account and can be up to 255 characters.
 
 
 ## Generating Idempotency Keys
@@ -188,7 +187,9 @@ function makeIdempotencyKey(userId, purpose) {
 
 This approach means that if the same user triggers the same OTP
         purpose within the same minute, the second request is automatically
-        deduplicated. Choose the time window based on your use case.
+        deduplicated. Choose the time window based on your use case, and reuse
+        the same OTP code for the same key: a new code with an old key is
+        refused with `409`.
 
 
 ### Option 3: Frontend-generated key
@@ -212,7 +213,7 @@ const handleSendOtp = async () => {
       body: JSON.stringify({ phoneNumber, idempotencyKey }),
     });
     const data = await response.json();
-    setRequestId(data.requestId); // your backend returns StartMessaging's data.otpRequestId
+    if (!response.ok) showError(data.message);
   } finally {
     setLoading(false);
   }
@@ -241,11 +242,11 @@ const response = await fetch('https://api.startmessaging.com/otp/send', {
   headers: {
     'Content-Type': 'application/json',
     'X-API-Key': process.env.STARTMESSAGING_API_KEY,
+    'X-Idempotency-Key': randomUUID(),
   },
   body: JSON.stringify({
     phoneNumber: '+919876543210',
-    variables: { otp },
-    idempotencyKey: randomUUID(),
+    variables: { otp }, // the 4-6 digit code you generated
   }),
 });
 
@@ -271,12 +272,11 @@ response = requests.post(
     "https://api.startmessaging.com/otp/send",
     json={
         "phoneNumber": "+919876543210",
-        "variables": {"otp": otp},
-        "idempotencyKey": str(uuid.uuid4()),
+        "variables": {"otp": otp},  # the 4-6 digit code you generated
     },
     headers={
-        "Content-Type": "application/json",
         "X-API-Key": API_KEY,
+        "X-Idempotency-Key": str(uuid.uuid4()),
     },
     timeout=10,
 )
@@ -294,7 +294,7 @@ $otp = (string) random_int(100000, 999999); // your backend generates the code
 
 $payload = json_encode([
     'phoneNumber'    => '+919876543210',
-    'variables'      => ['otp' => $otp],
+    'variables'      => ['otp' => $otp], // the 4-6 digit code you generated
     'idempotencyKey' => bin2hex(random_bytes(16)),
 ]);
 
@@ -314,21 +314,20 @@ Idempotency keys are simple in concept but easy to misuse. Here are
 
 ### 1. Using the same key for different intentions
 
-If you hardcode a key or reuse the same key for multiple OTP sends to
-        the same user, the second and all subsequent sends will return the
-        cached response from the first request instead of sending a new OTP.
-        The user will never receive a new code.
+If you hardcode a key or reuse it for a new OTP, the send is refused
+        with `409 IDEMPOTENCY_CONFLICT` because the key belongs to the first
+        one. The user will not receive the new code.
 
       
 ```typescript
 // WRONG: Same key for every request
 const KEY = 'my-otp-key';
-await sendOtp('+919876543210', KEY); // Sends OTP
-await sendOtp('+919876543210', KEY); // Returns cached response, no new OTP
+await sendOtp('+919876543210', '481920', KEY); // Sends OTP
+await sendOtp('+919876543210', '735164', KEY); // 409: the key belongs to the first OTP
 
 // CORRECT: New key for each intentional send
-await sendOtp('+919876543210', randomUUID()); // Sends OTP
-await sendOtp('+919876543210', randomUUID()); // Sends new OTP
+await sendOtp('+919876543210', '481920', randomUUID()); // Sends OTP
+await sendOtp('+919876543210', '735164', randomUUID()); // Sends new OTP
 ```
 
 
@@ -341,17 +340,17 @@ If your retry logic generates a new UUID on each attempt, you lose the
       
 ```typescript
 // WRONG: New key on each retry
-async function sendWithRetry(phone, maxRetries = 3) {
+async function sendWithRetry(phone, otp, maxRetries = 3) {
   for (let i = 0; i < maxRetries; i++) {
-    await sendOtp(phone, randomUUID()); // Different key each time!
+    await sendOtp(phone, otp, randomUUID()); // Different key each time!
   }
 }
 
 // CORRECT: Same key across retries
-async function sendWithRetry(phone, maxRetries = 3) {
+async function sendWithRetry(phone, otp, maxRetries = 3) {
   const idempotencyKey = randomUUID(); // Generated once
   for (let i = 0; i < maxRetries; i++) {
-    await sendOtp(phone, idempotencyKey); // Same key on retries
+    await sendOtp(phone, otp, idempotencyKey); // Same key and code on retries
   }
 }
 ```
@@ -359,9 +358,9 @@ async function sendWithRetry(phone, maxRetries = 3) {
 
 ### 3. Using sequential or predictable keys
 
-Keys like `otp-1`, `otp-2`, `otp-3` 
-        are predictable and could be exploited by an attacker to replay
-        requests. Always use cryptographically random values.
+Keys like `otp-1`, `otp-2`, `otp-3` are easy to repeat by accident,
+        for example after a restart resets a counter. The clash is refused
+        with `409` and the user gets no code. Use random values.
 
 
 ### 4. Not including a key at all
