@@ -91,8 +91,12 @@ export function cloudflareBuild(scheduled) {
               `/${f.slice(0, -'index.html'.length)} /${f.slice(0, -'/index.html'.length)} 308`,
           );
         const lines = [
-          ...redirects.map(
-            (r) => `${r.source} ${r.destination} ${r.permanent ? 308 : 307}`,
+          // With and without the slash: an old address has no page left for
+          // Cloudflare to match, so /old/ would otherwise be a 404.
+          ...redirects.flatMap((r) =>
+            [r.source, `${r.source}/`].map(
+              (from) => `${from} ${r.destination} ${r.permanent ? 308 : 307}`,
+            ),
           ),
           ...slashes,
         ];
