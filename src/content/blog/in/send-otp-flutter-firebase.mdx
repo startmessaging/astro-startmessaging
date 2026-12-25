@@ -73,7 +73,7 @@ Say no to ESLint because the template's style rules reject this file's formattin
 
 One permission saves an hour later. 2nd gen functions run as the default Compute Engine service account, and Firebase's page on [creating custom tokens](https://firebase.google.com/docs/auth/admin/create-custom-tokens) says it needs the Service Account Token Creator role to sign one. In the Google Cloud console open IAM and Admin, edit that account and add the role.
 
-How this code was checked: the TypeScript in step 1 was compiled with `tsc` in strict mode against the versions above, and both handlers were run locally against in-memory stand-ins for Firestore, Firebase Admin Auth and `fetch`, last on 25 December 2026 after the Firestore session was added. It was not deployed, has not run on the emulators and has not called the live API. The Dart in steps 2 to 4 was written against the published package sources and parsed for syntax only; the change from `requestId` to `sessionId` on 25 December was a text edit and was not parsed again. It has not been through `flutter analyze` or run on a device, so analyse it before you build on it.
+How this code was checked: the TypeScript in step 1 was compiled with `tsc` in strict mode against the versions above, and both handlers were run locally against in-memory stand-ins for Firestore, Firebase Admin Auth and `fetch`, last on 25 December 2026 after the Firestore session was added. It was not deployed, has not run on the emulators and has not called the live API. On the same day all the Dart on this page, the optional snippets included, passed `flutter analyze` on Flutter 3.50.4 with no issues. The two screens then ran in widget tests that typed and pasted phone numbers and SMS texts, with stand-ins for the two callables: `+91 98765 43210` went out as `+919876543210`, and `+65 8123 4567` was refused with the message. The app has not been run on a phone or an emulator.
 
 ## Step 1: Two callable functions send and verify the OTP
 
@@ -310,7 +310,7 @@ The function keeps `data.requestId` in Firestore and passes on a session id of i
 
 ## Step 2: The phone screen accepts only a valid +91 number
 
-The phone screen enables its button only for ten digits starting with 6 to 9, which is the rule the API applies after `+91`. First, a small client for the two callables in `lib/otp_api.dart`.
+The phone screen sends only an Indian mobile number: ten digits starting with 6 to 9, typed with `+91`, `91`, `0` or nothing in front. Anything else gets a message under the field and no SMS. First, a small client for the two callables in `lib/otp_api.dart`.
 
 ```dart
 // lib/otp_api.dart
@@ -416,7 +416,6 @@ The screen itself goes in `lib/phone_screen.dart`.
 
 ```dart
 // lib/phone_screen.dart
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'code_screen.dart';
@@ -430,14 +429,20 @@ class PhoneScreen extends StatefulWidget {
 }
 
 class _PhoneScreenState extends State<PhoneScreen> {
-  // Ten digits starting 6 to 9: the rule the API applies after +91.
-  static final _indianMobile = RegExp(r'^[6-9]\d{9}$');
+  // +91, 91, 0 or nothing, then ten digits starting 6 to 9.
+  static final _indianMobile = RegExp(r'^(?:\+91|91|0)?([6-9]\d{9})$');
 
   final _controller = TextEditingController();
   bool _sending = false;
   String? _error;
 
-  bool get _valid => _indianMobile.hasMatch(_controller.text);
+  /// The number to text, or null if what was typed is not an Indian mobile.
+  /// Only spaces, dashes, dots and brackets are removed. The + stays.
+  String? get _phoneNumber {
+    final typed = _controller.text.replaceAll(RegExp(r'[\s().-]'), '');
+    final match = _indianMobile.firstMatch(typed);
+    return match == null ? null : '+91${match[1]}';
+  }
 
   @override
   void dispose() {
@@ -446,7 +451,13 @@ class _PhoneScreenState extends State<PhoneScreen> {
   }
 
   Future<void> _send() async {
-    final phoneNumber = '+91${_controller.text}';
+    final phoneNumber = _phoneNumber;
+    if (phoneNumber == null) {
+      setState(
+        () => _error = 'Enter a 10-digit Indian mobile number starting 6 to 9.',
+      );
+      return;
+    }
     setState(() {
       _sending = true;
       _error = null;
@@ -484,10 +495,6 @@ class _PhoneScreenState extends State<PhoneScreen> {
               readOnly: _sending,
               keyboardType: TextInputType.phone,
               autofillHints: const [AutofillHints.telephoneNumberNational],
-              inputFormatters: [
-                FilteringTextInputFormatter.digitsOnly,
-                LengthLimitingTextInputFormatter(10),
-              ],
               decoration: InputDecoration(
                 labelText: 'Mobile number',
                 prefixText: '+91 ',
@@ -498,7 +505,7 @@ class _PhoneScreenState extends State<PhoneScreen> {
             ),
             const SizedBox(height: 16),
             FilledButton(
-              onPressed: _valid && !_sending ? _send : null,
+              onPressed: _sending ? null : _send,
               child: Text(_sending ? 'Sending...' : 'Send code'),
             ),
           ],
@@ -509,7 +516,7 @@ class _PhoneScreenState extends State<PhoneScreen> {
 }
 ```
 
-The `+91` is a fixed prefix because the API takes Indian mobile numbers only. The check in the app is for speed; the function repeats it, because a callable can be reached without your app.
+The `+91` is a fixed prefix because the API takes Indian mobile numbers only. The field keeps a typed or pasted `+`, because a Singapore number without it, `65 8123 4567`, has the shape of an Indian mobile and a stranger would get the SMS. The function checks the pattern again, because a callable can be reached without your app, but it cannot notice a number the app has already changed.
 
 ## Step 3: The code screen autofills, verifies and times the resend
 
@@ -547,6 +554,18 @@ class _CodeScreenState extends State<CodeScreen> {
     'OTP_ALREADY_VERIFIED',
     'NOT_FOUND',
   };
+
+  // Typed digits pass. From a pasted SMS, keep the one six-digit run; a paste
+  // with none or two changes nothing.
+  static final _codeOnly = TextInputFormatter.withFunction((before, after) {
+    if (RegExp(r'^\d{0,6}$').hasMatch(after.text)) return after;
+    final runs = RegExp(r'(?<!\d)\d{6}(?!\d)').allMatches(after.text).toList();
+    if (runs.length != 1) return before;
+    return TextEditingValue(
+      text: runs.single[0]!,
+      selection: const TextSelection.collapsed(offset: 6),
+    );
+  });
 
   final _controller = TextEditingController();
   late OtpTicket _ticket = widget.ticket;
@@ -657,10 +676,7 @@ class _CodeScreenState extends State<CodeScreen> {
                 textInputAction: TextInputAction.done,
                 // Android: AUTOFILL_HINT_SMS_OTP. iOS: the oneTimeCode type.
                 autofillHints: const [AutofillHints.oneTimeCode],
-                inputFormatters: [
-                  FilteringTextInputFormatter.digitsOnly,
-                  LengthLimitingTextInputFormatter(6),
-                ],
+                inputFormatters: [_codeOnly],
                 style: const TextStyle(fontSize: 24, letterSpacing: 8),
                 decoration: InputDecoration(
                   labelText: 'Code',
@@ -695,6 +711,8 @@ class _CodeScreenState extends State<CodeScreen> {
   }
 }
 ```
+
+`_codeOnly` is there for paste. Someone may paste the whole message, and the first six digits of that text could belong to a date or a phone number, which would send a wrong code and spend a try. The formatter takes the one run of exactly six digits and ignores a paste with none or two.
 
 Flutter's API page for [`AutofillHints.oneTimeCode`](https://api.flutter.dev/flutter/services/AutofillHints/oneTimeCode-constant.html) says the hint becomes `AUTOFILL_HINT_SMS_OTP` on Android and the `oneTimeCode` content type on iOS. The hint only declares what the field is for. Whether a suggestion appears above the keyboard is up to the autofill service and keyboard on that phone.
 
@@ -886,7 +904,7 @@ On cost, Google's [Identity Platform pricing page](https://cloud.google.com/iden
 | Firebase phone auth | 10,000 less 300 free = 9,700 x $0.07 = $679, x 92.8311 | ₹63,032 |
 | This build | 10,000 x ₹0.25, if every one is delivered | ₹2,500 |
 
-The gap is ₹60,532 a month. No GST is added to the ₹0.25. A wallet top-up carries Razorpay's gateway fee, 2% plus GST on that fee: about ₹24 per ₹1,000, so about ₹60 on ₹2,500. Firebase bills each SMS sent; this API bills each SMS delivered. Google's charge for running the functions is extra and not in the table. Other volumes and the feature trade-offs are in the [Firebase phone auth cost comparison](/blog/firebase-phone-auth-cost-india-vs-otp-api).
+The gap is ₹60,532 a month. The only thing added to our ₹0.25 is Razorpay's gateway fee when you top up: 2% plus GST on that fee, about ₹24 per ₹1,000, so about ₹60 on ₹2,500. Firebase bills each SMS sent; this API bills each SMS delivered. Google's charge for running the functions is extra and not in the table. Other volumes and the feature trade-offs are in the [Firebase phone auth cost comparison](/blog/firebase-phone-auth-cost-india-vs-otp-api).
 
 For delivery, the function logs every `messageId`. The SMS API has no delivery webhooks, so when a user says the code never came, call `GET /messages/:id` and read `delivered` or `failed` with its `failureReason`.
 
