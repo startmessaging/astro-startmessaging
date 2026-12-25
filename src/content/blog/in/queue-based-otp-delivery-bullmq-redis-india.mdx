@@ -1,228 +1,388 @@
 ---
-title: "Queue-Based OTP Delivery: Using BullMQ and Redis for High-Volume SMS in India"
-description: "Implement queue otp delivery india with BullMQ & Redis in Node.js. Avoid API timeouts, handle carrier TPS limits, and build scalable retry notifications."
+title: "Queue-Based OTP Delivery With BullMQ and Redis in Node.js"
+description: "Queue-based OTP delivery in Node.js with BullMQ and Redis: one job id per code, retries that cannot send twice, a 10 per second limiter and tested crash cases."
 publishedAt: "2026-06-16"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: "tutorials"
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "queue otp delivery india"
+  - "queue based otp delivery"
   - "bullmq sms otp"
   - "redis queue otp india"
   - "high volume otp delivery"
   - "otp job queue node.js"
+  - "bullmq rate limiter"
+  - "bullmq custom job id"
 relatedSlugs:
-  - "how-to-send-transactional-sms-india"
-  - "sms-api-abstraction-layer-multiple-providers"
-  - "best-bulk-sms-api-india-2026"
-  - "otp-delivery-rates-india"
+  - "idempotency-keys-otp"
+  - "otp-rate-limiting-guide"
+  - "duplicate-otp-issue-fix"
+  - "circuit-breaker-pattern-otp-services"
 featured: false
+summary: "Put one BullMQ job on Redis for each code a user asks for, with an id built from the login and the send number, and use that id as the API's idempotency key. A separate worker sends at 10 jobs a second, retries timeouts with the same key and drops any job not tried within 60 seconds."
 ---
 
-In high-volume applications like e-commerce, banking, or logistics platforms, sending authentication codes synchronously within the client's HTTP request-response loop is a bottleneck. When a user requests an OTP, your API server must generate the code, construct an HTTP request, send it to the [SMS gateway](/blog/what-is-sms-gateway), and wait for the gateway's response before replying to the user.
+Queue-based OTP delivery means your web server adds a job to Redis and answers `202`, and a separate worker calls the SMS API. With BullMQ that takes one queue, a job id built from the login and the send number, a limiter of 10 jobs a second and four attempts. The same id doubles as the idempotency key, so a retried job never texts the user twice.
 
-If the gateway takes three seconds to respond due to route congestion, your application server's process pool quickly fills up. During flash sales or login surges, this leads to connection timeouts and cascading backend failures. 
+This tutorial is for a Node.js backend that gets bursts of logins, such as a sale going live. You will have a producer, a worker and three routes on the StartMessaging [OTP API](/otp-api), all run against a local stand-in for it. Allow about an hour. You need Node.js 22 or newer, Redis or Valkey, and an API key (`sm_live_...`) on an account with KYC done.
 
-Implementing a system for queue otp delivery india resolves this. By offloading SMS delivery to an asynchronous task queue using BullMQ and Redis, you decouple your API server from operator latency, enforce [rate limits](/blog/otp-rate-limiting-guide), and ensure reliable OTP delivery under heavy load.
+## When should an OTP send go through a queue?
 
-## Why Synchronous OTP Delivery Fails at Scale
+Use a queue when your peaks go over the API's request limit, or when a send has to survive a restart of your server. Below that, a direct call with a timeout is simpler, and the user learns of a refusal at once.
 
-In a standard synchronous backend, code runs sequentially. When a signup route is hit, the thread is blocked until the SMS gateway returns an HTTP status code. If your service handles 100 registration requests per second and each request blocks a thread for 1 second, your application server will exhaust its socket pool and reject incoming user requests.
+A common reason given for queues does not apply here. In Node.js a request that waits on the SMS API does not block a thread; it holds a socket and a little memory while the server handles other requests. What does hurt is the limit. The [SMS OTP API](/docs/sms/send-sms) takes 200 send requests in 10 seconds and 1,200 requests a minute per IP across all endpoints, then answers `429`.
 
-Furthermore, direct API calls do not handle network failures elegantly. If the gateway endpoint is temporarily unavailable, your application throws an exception, the user sees an error, and the OTP is lost. Retrying the request synchronously from the client side often worsens network congestion.
+| Your situation | Call directly | Queue |
+|---|---|---|
+| Peak under 10 logins a second | Yes | Not needed |
+| Short bursts above that | Some users get an error | Sends wait their turn |
+| A deploy or crash in the middle of a send | The send may be lost | The job is picked up again |
+| Telling the user that the number was refused | In the same response | Through a status route |
+| Moving parts | One HTTP call | Redis, a worker and a status route |
 
-Finally, Indian telecom operators and SMS providers enforce strict Transactions Per Second (TPS) limits on sending accounts. If you send OTP calls directly to the gateway at a rate that exceeds your account's TPS cap, the provider responds with `429 Too Many Requests`. Without a queuing layer, your application must handle these rejections inside the user-facing request flow.
+A queue smooths a burst; it does not add capacity. A user on the code screen waits perhaps a minute, so at 10 sends a second a queue is useful up to about 10 × 60 = 600 waiting jobs. Beyond that, people have left, and the worker below drops their jobs. If your peak is longer than a minute, ask for a higher limit before the day; our [limits page](/limits) lists it as available on request. [What SMS TPS means](/blog/what-is-sms-tps) explains the per-second figures that providers quote.
 
-## The Queue Architecture: BullMQ + Redis + Node.js
+## How the queue design works
 
-A queue-based architecture splits the OTP workflow into two decoupled processes: the Producer and the Consumer.
+The web process is the producer and never calls the send endpoint. The worker process is the consumer and the only one that does. Redis holds the queue and a small record for each login.
 
-The API server acts as the Producer. When a user requests an OTP, the API server generates the code, inserts a job into the BullMQ queue hosted on [Redis](/blog/otp-redis-vs-sql-storage), and returns an immediate response (e.g., `202 Accepted`) to the user's browser. The user's screen updates immediately, showing the OTP verification input field.
+1. The browser posts a phone number. The route claims the 30-second resend wait, raises the login's send number and adds one job.
+2. The route answers `202`, and the browser shows the code field.
+3. The worker takes the job, sends the OTP and writes the API's `requestId` into the login's record.
+4. The code screen polls a status route until the state is `sent` or `failed`.
+5. The verify route takes the `requestId` of the last code that went out and calls `POST /otp/verify`.
 
-A separate pool of background worker processes acts as the Consumer. These workers listen to the Redis queue, pull jobs as they arrive, and make the outgoing HTTP requests to the StartMessaging API. If a worker encounters an operator rate limit or network timeout, the queue manages retries automatically using exponential backoff schedules.
+No code is stored anywhere. BullMQ keeps job data in Redis "in clear text", and its [production guide](https://docs.bullmq.io/guide/going-to-production) (read on 25 December 2026) says the best course is to keep sensitive data out of the job. So the job carries no OTP: with `variables` left out, the API generates the 6-digit code, never returns it, and checks it for you. The phone number does sit in the job, which is one reason to delete finished jobs on a timer.
 
-## Implementing the OTP Queue and Producer
+## Step 1: create the queue and the producer
 
-We will write a [Node.js](/blog/send-otp-nodejs) implementation using the `bullmq` and `ioredis` packages. First, install the required packages:
+Install the packages and write two small files: shared settings, and the function that adds a job.
 
 ```bash
-npm install bullmq ioredis
+mkdir otp-queue && cd otp-queue
+npm init -y && npm pkg set type=module
+npm install bullmq ioredis express
 ```
 
-Now, create a file named `otp-queue.config.ts` to manage the Redis connection and initialize the BullMQ queue instance.
+```javascript
+// config.js: shared by the web server and the worker
+export const REDIS_URL = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
+export const API = process.env.STARTMESSAGING_API_URL ?? 'https://api.startmessaging.com';
+export const QUEUE_NAME = 'otp-send';
+export const KEEP_SECONDS = 600; // longer than a code's 5 minutes
 
-```typescript
-// otp-queue.config.ts
-import { Queue, ConnectionOptions } from 'bullmq';
-import Redis from 'ioredis';
+export const loginKey = (loginId) => `otp:login:${loginId}`;
+export const sendKey = (loginId, sendNumber) => `otp:send:${loginId}:${sendNumber}`;
+```
 
-const REDIS_HOST = process.env.REDIS_HOST || '127.0.0.1';
-const REDIS_PORT = parseInt(process.env.REDIS_PORT || '6379', 10);
+```javascript
+// otp-queue.js: used by the web server
+import { Queue } from 'bullmq';
+import { Redis } from 'ioredis';
+import { KEEP_SECONDS, QUEUE_NAME, REDIS_URL, sendKey } from './config.js';
 
-export const connectionOptions: ConnectionOptions = {
-  host: REDIS_HOST,
-  port: REDIS_PORT,
-  maxRetriesPerRequest: null // Required by BullMQ to prevent connection drop errors
-};
+// In the web process a Redis outage must fail at once, so the route can answer 503.
+export const redis = new Redis(REDIS_URL, { maxRetriesPerRequest: 1, enableOfflineQueue: false });
+redis.on('error', (error) => console.error('Redis:', error.message));
 
-export const redisConnection = new Redis(connectionOptions);
-
-// Initialize the queue named 'otp-delivery'
-export const otpQueue = new Queue('otp-delivery', {
-  connection: redisConnection,
+export const otpQueue = new Queue(QUEUE_NAME, {
+  connection: redis,
   defaultJobOptions: {
-    attempts: 3, // Retry failed sends up to 3 times
-    backoff: {
-      type: 'exponential',
-      delay: 2000 // Start retries after 2 seconds, then 4s, then 8s
-    },
-    removeOnComplete: true, // Clean up successful jobs to save Redis memory
-    removeOnFail: { count: 1000 } // Keep the last 1000 failures for debugging
-  }
-});
-```
-
-With the queue configuration established, we can write the code for our API router's handler. This script generates the OTP code and pushes the payload into the queue.
-
-```typescript
-// otp-producer.service.ts
-import { randomInt } from 'node:crypto';
-import { otpQueue } from './otp-queue.config';
-
-interface OtpJobPayload {
-  phoneNumber: string;
-  otpCode: string;
-  appName: string;
-}
-
-export async function requestOtpDelivery(phoneNumber: string): Promise<string> {
-  // Generate a cryptographically secure 6-digit OTP code
-  const generatedCode = randomInt(100000, 1000000).toString();
-  const applicationName = 'ShopKart India';
-
-  const jobPayload: OtpJobPayload = {
-    phoneNumber: phoneNumber,
-    otpCode: generatedCode,
-    appName: applicationName
-  };
-
-  // Add the job to the queue. BullMQ assigns a unique Job ID.
-  const job = await otpQueue.add('send-otp', jobPayload, {
-    // Prevent spamming the same phone number within a 30-second window
-    jobId: `otp:${phoneNumber}`
-  });
-
-  // No need to store the code: the worker saves the otpRequestId,
-  // and verification goes through StartMessaging's /otp/verify endpoint
-  console.log(`Queued OTP job ${job.id} for phone number: ${phoneNumber}`);
-  return job.id as string;
-}
-```
-
-By specifying a custom `jobId` format like `otp:${phoneNumber}`, BullMQ prevents adding duplicate jobs for the same user if they click the "Resend OTP" button repeatedly. The second attempt will overwrite the existing queued job or fail to insert, preventing unnecessary SMS costs.
-
-## Implementing the Concurrent Worker Process
-
-The Worker process runs independently from your web server. It extracts jobs from Redis, formats the payload, and posts the data to StartMessaging's `/otp/send` endpoint.
-
-Create a file named `otp-worker.ts` to run the worker loop.
-
-```typescript
-// otp-worker.ts
-import { Worker, Job } from 'bullmq';
-import { connectionOptions, redisConnection } from './otp-queue.config';
-
-const STARTMESSAGING_API_URL = 'https://api.startmessaging.com/otp/send';
-const API_KEY = process.env.STARTMESSAGING_API_KEY || 'sm_live_your_api_key_here';
-
-interface OtpJobPayload {
-  phoneNumber: string;
-  otpCode: string;
-  appName: string;
-}
-
-const worker = new Worker<OtpJobPayload>(
-  'otp-delivery',
-  async (job: Job<OtpJobPayload>) => {
-    console.log(`Processing OTP delivery job ${job.id} for ${job.data.phoneNumber}`);
-
-    const response = await fetch(STARTMESSAGING_API_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': API_KEY
-      },
-      body: JSON.stringify({
-        phoneNumber: job.data.phoneNumber,
-        idempotencyKey: `job-${job.id}`, // Use the job ID so queue retries never double-send
-        variables: {
-          otp: job.data.otpCode,
-          appName: job.data.appName
-        }
-      })
-    });
-
-    const result = await response.json();
-
-    if (!response.ok) {
-      // If the gateway throws a 429 Rate Limit error, throw an error to trigger queue retry
-      if (response.status === 429) {
-        throw new Error('StartMessaging rate limit hit. Queue worker will retry.');
-      }
-      throw new Error(`Gateway returned error status: ${response.status} - ${result.error?.message}`);
-    }
-
-    // Save the otpRequestId so your verify endpoint can call /otp/verify
-    await redisConnection.set(
-      `otp:request:${job.data.phoneNumber}`,
-      result.data.otpRequestId,
-      'EX',
-      600 // only clears stale IDs; /otp/verify enforces the OTP's expiry and attempt limits
-    );
-
-    console.log(`Job ${job.id} completed. Message ID: ${result.data.messageId}`);
+    attempts: 4, // the first try and three retries
+    backoff: { type: 'exponential', delay: 2000 }, // after 2, 4 and 8 seconds
+    removeOnComplete: { age: 3600 }, // seconds: the id stays taken for an hour
+    removeOnFail: { age: 24 * 3600 }, // a day to look at failures
   },
-  {
-    connection: connectionOptions,
-    // Limit concurrency to stay within your account's TPS limits
-    concurrency: 5 
-  }
-);
-
-worker.on('failed', (job, err) => {
-  console.error(`Job ${job?.id} failed with error: ${err.message}`);
 });
 
-console.log('OTP Queue Worker started and listening for jobs...');
+/**
+ * loginId: your own id for this login attempt.
+ * sendNumber: 1 for the first code, 2 for the first Resend, and so on.
+ */
+export async function enqueueOtp({ loginId, sendNumber, phoneNumber }) {
+  const id = `otp-${loginId}-${sendNumber}`; // hyphens: BullMQ refuses ids like "otp:123"
+  const key = sendKey(loginId, sendNumber);
+  await redis.multi().hsetnx(key, 'state', 'queued').expire(key, KEEP_SECONDS).exec();
+  // The same id is the job id and the API's idempotency key.
+  await otpQueue.add('send', { loginId, sendNumber, phoneNumber, idempotencyKey: id }, { jobId: id });
+  return id;
+}
 ```
 
-Setting `concurrency: 5` inside the Worker configuration ensures that a single worker process only executes a maximum of 5 parallel outbound requests. If your SMS account is configured for a limit of 20 TPS, running 4 worker processes with concurrency 5 guarantees your application will never exceed your operator throughput caps.
+The job id is what stops a duplicate at the queue. If one send is enqueued twice, because a reply from Redis was lost or an outbox job ran again, BullMQ ignores the second. The [job id documentation](https://docs.bullmq.io/guide/jobs/job-ids) (read on 25 December 2026) says "if you add a job with an existing id then that job will just be ignored and not added to the queue at all". Three details decide whether that helps you or bites you:
 
-## Monitoring Queue Health and Failures
+- **No colon.** The same page says a custom id must not contain `:`. In BullMQ 6.9.1, adding a job with the id `otp:+919876543210` throws `Custom Id cannot contain :`, so no OTP is ever queued. An id of digits only throws `Custom Id cannot be integers`.
+- **Never the phone number alone.** An id is taken for as long as the job is kept, failed jobs included. With one id per number, a send that failed this morning silently swallows that user's next login.
+- **A new id for each Resend.** That is the job of `sendNumber`. A resend is a new OTP, and reusing the id would drop it without an error.
 
-A background job queue requires monitoring. If your Redis instance runs out of memory or your API keys expire, jobs will pile up in the queue without delivering OTPs to users.
+## Step 2: write the worker that sends the OTP
 
-To visualize queue health, integrate `bull-board` into your admin panel. Bull Board is a dashboard that plugs directly into BullMQ queues and displays active, waiting, completed, and failed jobs.
+The worker decides which failures are worth repeating. It runs as its own process, so a deploy of the web server does not touch it.
 
-Failed jobs are routed to the Dead Letter Queue (DLQ) after they exhaust their retry attempts (configured as `attempts: 3` in our setup). When a job fails permanently, you should configure an alert (via Slack, Discord, or email) to notify your on-call team. This alert indicates a systemic failure, such as an API credit depletion or changes in telecom provider routes.
+```javascript
+// otp-worker.js: a separate process. Start with: node --env-file=.env otp-worker.js
+import { UnrecoverableError, Worker } from 'bullmq';
+import { Redis } from 'ioredis';
+import { API, KEEP_SECONDS, QUEUE_NAME, REDIS_URL, loginKey, sendKey } from './config.js';
+
+const MAX_AGE_MS = 60_000; // after a minute the user has asked again or left
+const CODE_LIFE_MS = 5 * 60_000; // how long the API accepts a code
+
+// A worker waits for Redis to come back, so BullMQ requires null here.
+const redis = new Redis(REDIS_URL, { maxRetriesPerRequest: null });
+
+async function sendOtp(job) {
+  const { loginId, sendNumber, phoneNumber, idempotencyKey } = job.data;
+
+  // Once a call may have gone out, repeat it for as long as its code could still be valid:
+  // only the API's answer holds the requestId, and without that nobody can verify.
+  const mayHaveSent = job.attemptsMade > 0 || job.stalledCounter > 0;
+  const maxAge = mayHaveSent ? MAX_AGE_MS + CODE_LIFE_MS : MAX_AGE_MS;
+  if (Date.now() - job.timestamp > maxAge) throw new UnrecoverableError('TOO_OLD');
+  const latest = Number(await redis.hget(loginKey(loginId), 'sends'));
+  if (latest > sendNumber) throw new UnrecoverableError('REPLACED_BY_RESEND');
+
+  const response = await fetch(`${API}/otp/send`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-API-Key': process.env.STARTMESSAGING_API_KEY,
+      'X-Idempotency-Key': idempotencyKey, // the same on every attempt
+    },
+    body: JSON.stringify({ phoneNumber }), // no `variables`: the API generates the code
+    signal: AbortSignal.timeout(10_000), // a timeout throws, and BullMQ retries
+  });
+  const body = await response.json().catch(() => null);
+
+  if (response.ok) {
+    const key = sendKey(loginId, sendNumber);
+    const { requestId, messageId } = body.data;
+    await redis.multi().hset(key, { state: 'sent', requestId, messageId }).expire(key, KEEP_SECONDS).exec();
+    return { messageId };
+  }
+
+  const code = body?.error?.code ?? `HTTP_${response.status}`;
+  if (response.status === 429) {
+    // Pause the whole queue for as long as the API asks. No attempt is used up.
+    await worker.rateLimit((Number(response.headers.get('Retry-After')) || 10) * 1000);
+    throw Worker.RateLimitError();
+  }
+  // Temporary: throw, and BullMQ runs the job again with the same key.
+  if (response.status >= 500 || ['IDEMPOTENCY_IN_PROGRESS', 'OTP_SEND_FAILED'].includes(code)) throw new Error(code);
+  // A final answer (bad number, empty wallet, per-number cap): asking again changes nothing.
+  throw new UnrecoverableError(code);
+}
+
+const worker = new Worker(QUEUE_NAME, sendOtp, {
+  connection: redis,
+  concurrency: 20, // calls in flight per process
+  limiter: { max: 10, duration: 1000 }, // 10 jobs a second across every worker of this queue
+  lockDuration: 15_000, // a crashed worker's job is picked up in about 20 seconds, not 60
+  stalledInterval: 5_000,
+});
+
+worker.on('failed', async (job, error) => {
+  console.warn('%s attempt %d: %s', job?.id, job?.attemptsMade, error.message);
+  if (!job || (await job.getState()) !== 'failed') return; // a retry is still to come
+  const key = sendKey(job.data.loginId, job.data.sendNumber);
+  await redis.multi().hset(key, { state: 'failed', code: error.message }).expire(key, KEEP_SECONDS).exec();
+});
+worker.on('error', (error) => console.error('Worker:', error.message));
+
+// On a deploy, finish the calls in flight instead of leaving stalled jobs behind.
+process.once('SIGTERM', async () => {
+  await worker.close();
+  process.exit(0);
+});
+```
+
+Each choice in that file answers a way that queued OTPs go wrong:
+
+- **One key on every attempt.** BullMQ can run a job again after a timeout or a crash, when the SMS may already have gone. The `X-Idempotency-Key` header makes the API return the first response in that case, with no second SMS and no second charge. The full behaviour is in our guide to [idempotency keys](/blog/idempotency-keys-otp).
+- **Two kinds of error.** A plain `Error` is retried after 2, 4 and 8 seconds. That covers a timeout, a `5xx` and `OTP_SEND_FAILED`, which frees its key, so the repeat is a fresh attempt. An `UnrecoverableError` goes straight to the failed set. A fourth OTP to one number in 5 minutes answers `400 RATE_LIMIT_EXCEEDED`, and no retry inside the minute will change that.
+- **A `429` pauses the queue.** `RateLimitError` returns the job to the queue without using up an attempt, and `worker.rateLimit()` holds every worker back for the time in `Retry-After`.
+- **The limiter, not `concurrency`, sets the pace.** `concurrency: 20` caps calls in flight in one process. If each takes 200 ms, that alone allows 20 ÷ 0.2 = 100 sends a second. The `limiter` counts jobs across all workers of the queue.
+- **Old jobs are dropped, but only if nothing was sent.** A job that has not been tried within 60 seconds fails as `TOO_OLD`, so a recovered queue does not text people who gave up. Once a call may have gone out, the job is repeated for as long as its code could be valid. The user may be holding that code, and only the API's answer says which `requestId` checks it. A job overtaken by a Resend fails as `REPLACED_BY_RESEND`.
+
+Why 10 a second, when the API takes 200 sends in 10 seconds? Because each login also verifies. One send and one verify are 2 requests, and 1,200 a minute per IP ÷ 2 = 600 logins a minute, which is 10 a second. If you also poll `GET /messages/:id` from the same address, go lower.
+
+## Step 3: add the routes behind the code screen
+
+Three routes connect the browser to the queue: one adds the job, one reports the state and one checks the code.
+
+```javascript
+// server.js: the web process. Start with: node --env-file=.env server.js
+import { randomUUID } from 'node:crypto';
+import express from 'express';
+import { API, KEEP_SECONDS, loginKey, sendKey } from './config.js';
+import { enqueueOtp, redis } from './otp-queue.js';
+
+const RESEND_WAIT = 30; // seconds
+
+const cookieLogin = (req) => /(?:^|;\s*)login_id=([0-9a-f-]{36})/.exec(req.headers.cookie ?? '')?.[1];
+
+/** The login in the cookie, with its newest send. Null when there is none. */
+async function pendingLogin(req) {
+  const loginId = cookieLogin(req);
+  const login = loginId ? await redis.hgetall(loginKey(loginId)) : {};
+  if (!login.phone) return null;
+  const send = await redis.hgetall(sendKey(loginId, login.sends));
+  // The newest code that went out. A refused or waiting Resend must not lock out the code in hand.
+  let { requestId } = send;
+  for (let n = login.sends - 1; n > 0 && !requestId; n--) requestId = await redis.hget(sendKey(loginId, n), 'requestId');
+  return { loginId, phone: login.phone, send, requestId };
+}
+
+const app = express();
+app.use(express.json());
+
+app.post('/auth/otp/send', async (req, res) => {
+  const phone = String(req.body?.phone ?? '');
+  if (!/^\+91[6-9]\d{9}$/.test(phone)) return res.status(400).json({ code: 'PHONE_INVALID' });
+
+  // One send per number in 30 seconds. Put your per-IP and daily limits here too.
+  const cooldown = `otp:cooldown:${phone}`;
+  if ((await redis.set(cooldown, '1', 'EX', RESEND_WAIT, 'NX')) !== 'OK') {
+    const seconds = Math.max(await redis.ttl(cooldown), 1);
+    return res.status(429).set('Retry-After', String(seconds)).json({ code: 'RESEND_COOLDOWN' });
+  }
+
+  const pending = await pendingLogin(req);
+  const loginId = pending?.phone === phone ? pending.loginId : randomUUID();
+  const [, [, sendNumber]] = await redis
+    .multi()
+    .hset(loginKey(loginId), { phone })
+    .hincrby(loginKey(loginId), 'sends', 1)
+    .expire(loginKey(loginId), KEEP_SECONDS)
+    .exec();
+  await enqueueOtp({ loginId, sendNumber, phoneNumber: phone });
+
+  res.cookie('login_id', loginId, { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production' });
+  return res.status(202).json({ code: 'OTP_QUEUED' });
+});
+
+// The code screen asks once a second until the state is no longer "queued".
+app.get('/auth/otp/status', async (req, res) => {
+  const pending = await pendingLogin(req);
+  if (!pending) return res.status(404).json({ code: 'NO_PENDING_LOGIN' });
+  return res.json({ state: pending.send.state ?? 'queued', code: pending.send.code });
+});
+
+app.post('/auth/otp/verify', async (req, res) => {
+  const pending = await pendingLogin(req);
+  if (!pending) return res.status(404).json({ code: 'NO_PENDING_LOGIN' });
+  if (!pending.requestId) return res.status(409).json({ code: 'OTP_NOT_SENT_YET' });
+
+  const response = await fetch(`${API}/otp/verify`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-API-Key': process.env.STARTMESSAGING_API_KEY },
+    body: JSON.stringify({ requestId: pending.requestId, otpCode: String(req.body?.code ?? '') }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const body = await response.json();
+  if (!response.ok) {
+    const { code, details } = body.error;
+    if (!/^(OTP_|VALIDATION_ERROR$)/.test(code)) throw new Error(`Verify refused: ${code}`); // ours to fix
+    return res.status(response.status).json({ code, attemptsLeft: details?.attemptsLeft });
+  }
+  if (body.data.phoneNumber !== pending.phone) return res.status(400).json({ code: 'OTP_INVALID' });
+  // Verified. Delete the pending login and create your real session here.
+  await redis.del(loginKey(pending.loginId));
+  return res.json({ verified: true });
+});
+
+// Express 5 sends a rejected handler here: Redis away, or the API not answering.
+app.use((error, req, res, next) => {
+  console.error(error.message);
+  res.status(503).json({ code: 'OTP_UNAVAILABLE' });
+});
+
+app.listen(Number(process.env.PORT ?? 3004));
+```
+
+The status route matters more than it looks. A direct call tells the user at once that a number was refused, and a queue takes that away. When `state` is `failed`, show the reason in plain words or switch channel, as in our [email fallback design](/blog/sms-otp-email-fallback-architecture). If it was a Resend that failed, keep the code field open. The verify route falls back to the last code that went out, so the one in the user's hand still works.
+
+The limits belong in front of the queue. An attacker who can add jobs freely makes every real user wait behind them, so put the per-IP and daily counters from the [OTP rate limiting guide](/blog/otp-rate-limiting-guide) in the send route, before `enqueueOtp()`.
+
+## Run it and check the result
+
+Put `STARTMESSAGING_API_KEY` and `REDIS_URL` in `.env`, start both processes in two terminals, and send one OTP to your own number.
+
+```bash
+node --env-file=.env otp-worker.js
+node --env-file=.env server.js
+
+curl -s -c jar -X POST http://localhost:3004/auth/otp/send \
+  -H "Content-Type: application/json" -d '{"phone": "+919876543210"}'
+# {"code":"OTP_QUEUED"}
+
+curl -s -b jar http://localhost:3004/auth/otp/status
+# {"state":"sent"}
+```
+
+On 25 December 2026 we ran the files on Node.js 26.4.0 with BullMQ 6.9.1, ioredis 6.2.0, Express 5.3.0 and Valkey 9.1.2, against a local stub that answers in the shapes of the API reference. Nothing was sent to the live API.
+
+| What we did | What happened |
+|---|---|
+| Added one send 10 times in parallel, then again after it had finished | 1 API call, 1 SMS |
+| Lost the reply after the SMS went out | Second attempt after 12 seconds with the same key; 2 calls, 1 SMS |
+| Killed the worker with `SIGKILL` after the SMS went out | A new worker finished the job 15 seconds later; 1 SMS |
+| The same kill with BullMQ's default lock settings | Picked up after 60 seconds; the same key returned the first response; 1 SMS |
+| A job waited 50 seconds, then its answer was lost | Repeated at 62 seconds in spite of its age; `sent`, 1 SMS |
+| A job waited 61 seconds and had never been tried | `TOO_OLD`, no API call |
+| `OTP_SEND_FAILED` once | Sent on the second attempt, 2 seconds later |
+| `OTP_SEND_FAILED` every time | `failed` after 14 seconds |
+| Added 300 sends at once, two workers | 29 seconds to send all; at most about 110 in any 10 seconds |
+| Made the API answer `429` with `Retry-After` | All 25 test sends completed, with no attempt used up |
+| Resent while the first job was waiting to retry | Only the second code went out |
+| A fourth OTP to one number, refused with `RATE_LIMIT_EXCEEDED` | The third code still verified |
+| Stopped Redis | The send route answered `503` in under 0.1 seconds |
+
+The two rows about a killed worker are why `lockDuration` and `stalledInterval` are set. Their defaults are 30 seconds each, so a job from a crashed worker can sit for up to a minute, which is too long for a login.
+
+### Problems you will hit
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `Custom Id cannot contain :` | A colon in the job id | Join the parts with hyphens |
+| A user never gets another code | The job id is the phone number, and an old job still holds it | Login id plus send number |
+| Two SMS for one tap | A key made inside the worker, new on each attempt | Create it with the job and carry it in the data |
+| `429` in spite of `concurrency: 5` | Concurrency is not a rate | Set `limiter` |
+| BullMQ refuses to start the worker | The connection lacks `maxRetriesPerRequest: null` | Give the worker its own connection |
+| Jobs vanish when Redis fills up | An eviction policy | Set `maxmemory-policy` to `noeviction`, as the production guide says |
+
+## Monitoring queue health and failures
+
+Watch two numbers: the age of the oldest waiting job, and the count of failed jobs by reason. Length alone misleads, because 300 waiting jobs are 30 seconds of work at 10 a second.
+
+BullMQ has no separate dead letter queue. A job that has used up its attempts, or threw `UnrecoverableError`, stays in the queue's failed set for the time in `removeOnFail`. Bull Board, an open-source dashboard for BullMQ, lists the waiting, active and failed jobs.
+
+- **`INSUFFICIENT_BALANCE`:** page someone at once, because every login is failing. Better, read `GET /wallet/balance` on a timer and alert before it happens.
+- **`UNAUTHORIZED` or `FORBIDDEN`:** the key was revoked, or the account's KYC is not finished.
+- **`TOO_OLD`:** jobs waited a minute without being tried, so the queue is behind. Look for a stopped worker or a peak longer than you planned for.
+- **Many timeouts in a row:** stop calling for a while. A [circuit breaker](/blog/circuit-breaker-pattern-otp-services) does that automatically.
+
+A completed job means that the API accepted the send, not that the SMS arrived. For that, poll `GET /messages/:id` as in our [delivery status tutorial](/blog/webhooks-otp-delivery-status-guide). You pay ₹0.25 when the operator confirms delivery, so a job that fails costs nothing.
 
 ## Frequently Asked Questions
 
-**Q: Can this pattern work with serverless functions like AWS Lambda?**
+**Q: Can I use this pattern on AWS Lambda?**
 
-A: Yes, but with adjustments. Serverless functions are stateless and run on-demand, making it difficult to run persistent queue worker processes. If you deploy on Lambda, use a managed queue service like Amazon SQS instead of Redis, and configure SQS to trigger your worker Lambda function concurrently.
+A: The producer yes, the worker no. A BullMQ worker is a process that keeps a connection open to Redis, so it needs a server or a container. On Lambda, use Amazon SQS with a Lambda consumer instead, and keep the idempotency key in the message, because a standard SQS queue can deliver a message more than once.
 
-**Q: How many Redis instances do I need for 10,000 OTPs per minute?**
+**Q: Can a queue handle 10,000 OTPs a minute?**
 
-A: A single Redis instance is highly efficient and can easily process 10,000 operations per second. For high-volume OTP flows (10,000/minute is roughly 166 jobs/second), a standard Redis cluster node with 1GB of RAM is more than sufficient.
+A: The queue can, but the API limit comes first. 10,000 a minute is about 167 a second, against 200 send requests in 10 seconds and 1,200 requests a minute per IP on our published limits. Ask for a higher limit before you plan for that volume. In our local run, adding 300 jobs took under 0.1 seconds.
 
-**Q: Does using a queue delay the delivery of the OTP to the user?**
+**Q: Does a queue make the OTP arrive later?**
 
-A: The latency added by adding a job to Redis is less than 2 milliseconds. Because Redis runs in-memory, the transition from producer to worker is nearly instantaneous. The overall delivery speed remains faster than synchronous routing because the web thread is freed immediately.
+A: Very little when the queue is empty: in our local run the state was `sent` about 0.1 seconds after the request, at a polling step of 0.1 seconds. In a burst each user waits for the jobs ahead, so the hundredth waits about 10 seconds at 10 sends a second.
 
-**Q: What is exponential backoff?**
+**Q: Why not use the phone number as the BullMQ job id?**
 
-A: When an outbound API call fails, retrying immediately can overload the destination server. Exponential backoff schedules retries with progressively longer delays (e.g., waiting 2 seconds for the first retry, then 4 seconds, then 8 seconds). This gives the destination server time to recover.
+A: Because an id stays taken while its job is kept, completed and failed jobs included, so a user's next login would be ignored without an error. Use an id for the login attempt plus a send number, joined with hyphens. A colon, as in `otp:` followed by the number, makes BullMQ throw.
 
-Ready to secure your backend with high-volume queuing? Register for a developer account at [StartMessaging](https://app.startmessaging.com) and test your queue workers with our flat-rate API.
+---
+
+Run the worker against your own number, kill it halfway and watch the job come back. Then see where the queue sits in a complete [OTP verification flow](/blog/otp-verification-flow), or [create a StartMessaging account](https://app.startmessaging.com/register) to get a key.

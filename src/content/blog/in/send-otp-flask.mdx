@@ -1,166 +1,653 @@
 ---
-title: "How to Send OTP in Flask (Python) — 2026 Tutorial"
-description: "Send and verify SMS OTPs from a Flask application using the StartMessaging API: app factory, blueprint routes, sessions, rate limiting and error handling."
+title: "How to Send OTP in Flask: App Factory and Blueprint Login"
+description: "Send OTP in Flask 3.1 with an application factory, a login blueprint and signed sessions, plus rate limits, CSRF tokens and tests on Flask's own client."
 publishedAt: "2026-04-20"
 updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "send otp flask"
-  - "flask sms otp api"
-  - "flask phone verification"
-  - "python flask otp tutorial"
-  - "flask requests otp india"
-  - "startmessaging flask"
-  - "flask blueprint otp"
-  - "flask otp without dlt"
+  - "send otp in flask"
   - "flask otp login"
-  - "sms otp api india python"
+  - "flask phone verification"
+  - "flask application factory login"
+  - "flask blueprint login"
+  - "flask-limiter otp"
+  - "flask session security"
+  - "flask otp without dlt"
 relatedSlugs:
-  - "send-otp-django"
   - "send-otp-python"
-  - "idempotency-keys-otp"
+  - "send-otp-django"
+  - "send-otp-fastapi"
+  - "otp-session-management-best-practices"
 featured: false
+summary: "In Flask, phone login is one blueprint. Its send view posts the number to /otp/send and keeps the request id in the signed session; its verify view posts the code to /otp/verify and signs in the number the API returns. An application factory binds the API client, CSRF protection and rate limiter, so each test gets its own app."
 ---
 
+To send OTP in Flask, give one blueprint two POST views. The first sends the user's number to `POST /otp/send` and keeps the returned `requestId` in `session`. The second sends that id with the typed code to `POST /otp/verify` and stores the phone number the API answers with. The platform creates, texts and checks the code.
 
-Flask is the go-to micro-framework for small Python services. This
-        guide shows how to drop a phone-OTP login on top of Flask using the 
-        [StartMessaging OTP API](/otp-api) in fewer than 80
-        lines of code.
+If you want the smallest Python version, the [Python tutorial](/blog/send-otp-python) has a client and a two-route JSON login. This page is about Flask itself: a package with an application factory, the [StartMessaging OTP API](/otp-api) as an extension, HTML forms with CSRF tokens, rate limits, and tests on Flask's own client. Along the way it shows four things that fail without an error message: a session id that is not renewed, a cookie that survives logout, a rate limiter that a test turns off, and a second tap that signs the user out again.
 
+## Set up the project and its secrets
 
-## Prerequisites
+You need Python 3.10 or newer, which Flask-Limiter 4 requires.
 
-
-- Python 3.10+ and Flask 3.x.
-- A free  [StartMessaging account](https://app.startmessaging.com/register)  and an API key.
-
-
-      
 ```bash
-pip install Flask requests python-dotenv Flask-Limiter
+python3 -m venv .venv && source .venv/bin/activate
+pip install Flask Flask-Limiter Flask-WTF requests python-dotenv pytest
+mkdir -p phonelogin/templates tests
 ```
 
+Put the settings in `.env` and add that file to `.gitignore`. The `flask` command loads it because `python-dotenv` is installed:
 
-## App Factory Setup
-      
+```bash
+FLASK_SECRET_KEY=the_64_characters_from_secrets_token_hex
+FLASK_STARTMESSAGING_API_KEY=sm_live_your_api_key_here
+FLASK_SESSION_COOKIE_SECURE=false
+```
+
+`python -c 'import secrets; print(secrets.token_hex())'` prints a secret. The last line is for plain `http` on your own machine only. The API key is on the **API Keys** page of a [StartMessaging account](https://app.startmessaging.com/register); until mobile verification and KYC are finished, a send answers `403 FORBIDDEN`. A delivered OTP costs ₹0.25, and you need no [DLT registration of your own](/dlt-free-otp).
+
+## Step 1: Write the factory and bind the extensions
+
+The factory builds an app from three layers of settings: safe defaults, then the environment, then whatever a test passes in. Save it as `phonelogin/__init__.py`:
+
 ```python
-# app/__init__.py
-import os
+# phonelogin/__init__.py
+from datetime import timedelta
+
 from flask import Flask
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
+from flask_wtf import CSRFProtect
 
-limiter = Limiter(get_remote_address, default_limits=["60 per minute"])
+from .startmessaging import Otp
 
-def create_app():
+# Created once, bound to an app later. None of them knows an app yet.
+otp = Otp()
+csrf = CSRFProtect()
+limiter = Limiter(get_remote_address)
+
+
+def create_app(config=None):
     app = Flask(__name__)
-    app.secret_key = os.environ["FLASK_SECRET"]
+    app.config.update(
+        SESSION_COOKIE_SECURE=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        PERMANENT_SESSION_LIFETIME=timedelta(days=7),
+        RATELIMIT_ENABLED=True,  # see step 4 before you delete this line
+        RATELIMIT_STORAGE_URI="memory://",
+    )
+    app.config.from_prefixed_env()  # FLASK_SECRET_KEY becomes SECRET_KEY, and so on
+    app.config.update(config or {})  # tests win over everything
+
+    otp.init_app(app)
+    csrf.init_app(app)
     limiter.init_app(app)
 
-    from .auth import bp as auth_bp
-    app.register_blueprint(auth_bp, url_prefix="/auth")
+    from . import auth  # imported here because auth.py imports the objects above
+
+    app.register_blueprint(auth.bp)
+
     return app
 ```
 
+`from_prefixed_env()` takes every variable that starts with `FLASK_` and drops the prefix. It reads values as JSON, so `false` becomes a real `False`; a capitalised `False` would stay a non-empty string, which Python counts as true.
 
-## OTP Service
-      
+## Step 2: Make the API client an extension
+
+The client follows the same rule: it stores no app and no key, and asks `current_app` during a request. Save it as `phonelogin/startmessaging.py`:
+
 ```python
-# app/services/otp.py
-import os, secrets, uuid, requests
+# phonelogin/startmessaging.py
+import threading
+import time
+from concurrent.futures import Future
 
-BASE = "https://api.startmessaging.com"
-HEAD = {
-    "Content-Type": "application/json",
-    "X-API-Key": os.environ["STARTMESSAGING_API_KEY"],
-}
+import requests
+from flask import current_app
 
-def send_otp(phone):
-    res = requests.post(
-        f"{BASE}/otp/send",
-        json={
-            "phoneNumber": phone,
-            # Your backend generates the code with a CSPRNG
-            "variables": {"otp": f"{secrets.randbelow(1_000_000):06d}"},
-            "idempotencyKey": str(uuid.uuid4()),
-        },
-        headers=HEAD, timeout=10,
-    )
-    res.raise_for_status()
-    return res.json()["data"]  # {"otpRequestId", "messageId", "status"}
 
-def verify_otp(request_id, code):
-    res = requests.post(
-        f"{BASE}/otp/verify",
-        json={"requestId": request_id, "otpCode": code},
-        headers=HEAD, timeout=10,
-    )
-    # The number the code was sent to, or None. Sign in this one, never a number the client sends.
-    return res.json()["data"]["phoneNumber"] if res.ok else None
+class OtpError(Exception):
+    """A refused or lost call. Branch on .code, which is the API's error.code."""
+
+    def __init__(self, code, status=None, attempts_left=None):
+        super().__init__(f"{code} (HTTP {status})")
+        self.code = code
+        self.status = status  # None when no answer arrived
+        self.attempts_left = attempts_left
+
+
+class Otp:
+    """Keeps no app and no key: it reads the config of the app handling the request."""
+
+    def init_app(self, app):
+        app.config.setdefault("STARTMESSAGING_BASE_URL", "https://api.startmessaging.com")
+        if not app.config.get("STARTMESSAGING_API_KEY"):
+            raise RuntimeError("Set FLASK_STARTMESSAGING_API_KEY")
+        app.extensions["otp_checks"] = {}  # running and recent verify calls of this process
+
+    def send(self, phone, key):
+        """Text a platform-generated code. The same key never texts twice, so repeat a lost call."""
+        for attempt in (1, 2, 3):
+            try:
+                return self._post("/otp/send", {"phoneNumber": phone}, {"X-Idempotency-Key": key})
+            except OtpError as exc:
+                lost = exc.status is None or exc.status >= 500
+                if attempt == 3 or not (lost or exc.code == "IDEMPOTENCY_IN_PROGRESS"):
+                    raise
+                time.sleep(attempt)
+
+    def verify(self, request_id, code):
+        """Return the proven number. Never repeated: each call uses up one of 3 tries.
+
+        Two taps share one call, and a right answer is kept for 10 seconds, because
+        the second tap may still be on its way.
+        """
+        checks, key, mine = current_app.extensions["otp_checks"], (request_id, code), Future()
+        check = checks.setdefault(key, mine)
+        if check is mine:  # the first tap makes the call, any other waits for its result
+            try:
+                answer = self._post("/otp/verify", {"requestId": request_id, "otpCode": code})
+                check.set_result(answer["phoneNumber"])
+                forget = threading.Timer(10, checks.pop, [key])
+                forget.daemon = True
+                forget.start()
+            except Exception as exc:
+                del checks[key]
+                check.set_exception(exc)
+        return check.result()
+
+    def _post(self, path, body, headers=None):
+        try:
+            response = requests.post(
+                current_app.config["STARTMESSAGING_BASE_URL"] + path,
+                json=body,
+                headers={"X-API-Key": current_app.config["STARTMESSAGING_API_KEY"], **(headers or {})},
+                timeout=(3, 10),
+            )
+        except requests.RequestException as exc:
+            raise OtpError("NO_ANSWER") from exc
+        try:
+            answer = response.json()
+        except requests.JSONDecodeError:
+            answer = {}
+        if response.ok and "data" in answer:
+            return answer["data"]
+        error = answer.get("error") or {}
+        raise OtpError(
+            error.get("code", "UNEXPECTED_RESPONSE"),
+            response.status_code,
+            (error.get("details") or {}).get("attemptsLeft"),
+        )
 ```
 
+Two calls, treated differently. A send that got no answer is repeated with the same `X-Idempotency-Key`, and the API then returns the first response instead of texting again. A verify is never repeated, so if the answer to a right code gets lost, that code is spent and the user has to ask for a new one. Every error code is in the [SMS OTP API reference](/docs/sms/send-sms).
 
-## Auth Blueprint
-      
+## Step 3: Write the login blueprint and its templates
+
+The blueprint holds the views, the guard and the error handlers. Save it as `phonelogin/auth.py`:
+
 ```python
-# app/auth.py
-from flask import Blueprint, request, session, jsonify
-from .services.otp import send_otp, verify_otp
-from . import limiter
+# phonelogin/auth.py
+import re
+import time
+import uuid
+from datetime import datetime, timezone
+from functools import wraps
+
+from flask import Blueprint, current_app, g, redirect, render_template, request, session, url_for
+from flask_limiter.util import get_remote_address
+from flask_wtf.csrf import CSRFError
+
+from . import limiter, otp
+from .startmessaging import OtpError
 
 bp = Blueprint("auth", __name__)
+RESEND_AFTER = 30  # seconds
+FINISHED = {
+    "OTP_ATTEMPTS_EXCEEDED": "No tries left. Ask for a new code.",
+    "OTP_EXPIRED": "That code has expired. Ask for a new one.",
+    "OTP_ALREADY_VERIFIED": "That code was already used. Ask for a new one.",
+    "NOT_FOUND": "That code no longer works. Ask for a new one.",
+}
+MESSAGES = {
+    **FINISHED,
+    "OTP_INVALID": "That code is not right.",
+    "DIGITS": "Enter the 6 digits from the SMS.",
+    "NO_CODE": "Ask for a code first.",
+    "PHONE": "Enter a 10-digit Indian mobile number.",
+    "WAIT": "Wait 30 seconds before asking for another code.",
+    "TOO_MANY": "Too many codes to this number. Wait 5 minutes.",
+    "SLOW_DOWN": "Too many tries. Wait an hour, then ask again.",
+    "TROUBLE": "We could not do that just now. Try again in a minute.",
+}
 
-@bp.post("/send-otp")
-@limiter.limit("5 per hour", key_func=lambda: request.json.get("phone", ""))
+
+def posted_phone():
+    """'098765 43210' in the form -> '+919876543210', or '' when it is not an Indian mobile."""
+    typed = re.sub(r"[\s-]", "", request.form.get("phone", ""))
+    match = re.fullmatch(r"(?:\+91|91|0)?([6-9][0-9]{9})", typed)
+    return f"+91{match[1]}" if match else ""
+
+
+@bp.before_app_request
+def load_phone():
+    g.phone = session.get("phone")
+
+
+def login_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if g.phone is None:
+            return redirect(url_for("auth.login"))
+        return view(*args, **kwargs)
+
+    return wrapped
+
+
+@bp.get("/account")
+@login_required
+def account():
+    return render_template("account.html")
+
+
+@bp.get("/login")
+def login():
+    if g.phone:
+        return redirect(url_for(".account"))
+    problem = request.args.get("problem")
+    if problem in FINISHED:
+        forget_code()
+    session.setdefault("send_key", str(uuid.uuid4()))  # the idempotency key of the next OTP
+    return render_template(
+        "login.html",
+        sent_to=session.get("sent_to"),
+        message=MESSAGES.get(problem),
+        left=request.args.get("left", type=int),
+    )
+
+
+def refuse(problem, **more):
+    """Name the problem in the address and write nothing to the session."""
+    return redirect(url_for(".login", problem=problem, **more))
+
+
+def still_waiting():
+    return posted_phone() == session.get("sent_to") and time.time() - session["sent_at"] < RESEND_AFTER
+
+
+def phone_and_address():
+    """With the number alone as the key, six requests from a stranger would lock its owner out."""
+    phone = posted_phone()
+    return f"{phone}/{get_remote_address()}" if phone else ""
+
+
+@bp.post("/login/send")
+@limiter.limit("20 per hour")
+@limiter.limit("6 per hour", key_func=phone_and_address, exempt_when=still_waiting)  # early taps are free
 def send():
-    phone = request.json.get("phone", "")
-    try:
-        data = send_otp(phone)
-    except Exception as e:
-        return jsonify(error=str(e)), 502
-    session["otp_request_id"] = data["otpRequestId"]
-    return jsonify(status=data["status"])
-
-@bp.post("/verify-otp")
-def verify():
-    code = request.json.get("code", "")
-    rid = session.get("otp_request_id")
-    if not rid:
-        return jsonify(error="session expired"), 400
-    phone = verify_otp(rid, code)
+    phone = posted_phone()
     if not phone:
-        return jsonify(verified=False), 401
-    session.pop("otp_request_id")
-    session["user_phone"] = phone
-    return jsonify(verified=True)
+        return refuse("PHONE")
+    if still_waiting():
+        return refuse("WAIT")
+    # Two taps carry the same cookie, so the same key, so one SMS.
+    key = f"{session.get('send_key') or uuid.uuid4()}:{phone}"
+    sent = otp.send(phone, key)
+    if sent.get("expiresAt", "9") < datetime.now(timezone.utc).isoformat():
+        # A key kept from a lost answer can replay a code that has expired since.
+        sent = otp.send(phone, str(uuid.uuid4()))
+    session.update(request_id=sent["requestId"], sent_to=phone, sent_at=int(time.time()))
+    session.pop("send_key", None)
+    return redirect(url_for(".login"))
+
+
+@bp.post("/login/verify")
+@limiter.limit("60 per hour")
+def verify():
+    code = request.form.get("code", "").strip()
+    if g.phone:
+        return redirect(url_for(".account"))  # a late second tap
+    if "request_id" not in session:
+        return refuse("NO_CODE")
+    if not re.fullmatch(r"[0-9]{6}", code):
+        return refuse("DIGITS")
+    phone = otp.verify(session["request_id"], code)  # raises unless the code is right
+    session.clear()
+    session["phone"] = phone  # the number the API proved, not one the browser sent
+    session.permanent = True
+    return redirect(url_for(".account"))
+
+
+@bp.post("/login/restart")
+def restart():
+    forget_code()
+    return redirect(url_for(".login"))
+
+
+@bp.post("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for(".login"))
+
+
+def forget_code():
+    for name in ("request_id", "sent_to", "sent_at"):
+        session.pop(name, None)
+
+
+@bp.errorhandler(OtpError)
+def otp_refused(exc):
+    if exc.code == "OTP_INVALID" and exc.attempts_left:
+        return refuse("OTP_INVALID", left=exc.attempts_left)
+    if exc.code == "OTP_INVALID":
+        return refuse("OTP_ATTEMPTS_EXCEEDED")
+    if exc.code in FINISHED:
+        return refuse(exc.code)
+    if exc.code == "RATE_LIMIT_EXCEEDED" and exc.status == 400:
+        return refuse("TOO_MANY")
+    current_app.logger.error("OTP call failed: %s", exc)  # key, KYC, balance, network: ours to fix
+    return refuse("TROUBLE")
+
+
+@bp.errorhandler(429)
+def slow_down(exc):
+    return refuse("SLOW_DOWN")
+
+
+@bp.app_errorhandler(CSRFError)
+def old_form(exc):
+    """The login renewed the session, so a second tap on Verify can bring a token from before it."""
+    return redirect(url_for("auth.account")) if "phone" in session else exc
 ```
 
+What each Flask feature does here:
 
-## Sessions and Cookies
+- **`session` carries the attempt.** It is a signed cookie: the visitor can read the `request_id` but cannot change it. `verify` never looks at a phone number from the form, so nobody can prove one number and sign in as another.
+- **`before_app_request`, not `before_request`.** On a blueprint, the second runs only for the blueprint's own views, and `g.phone` would be missing everywhere else.
+- **`bp.errorhandler(OtpError)`** catches a refusal from either view, so neither has a `try`. `RATE_LIMIT_EXCEEDED` with status 400 is 3 codes to one number in 5 minutes. With 429 it is your whole service passing 200 requests in 10 seconds, which is yours to fix, so it goes to the log.
+- **`send_key`** is made when the form is shown and stays until a send works. Two taps on Send, or a reload and a second try, carry the same key and cost one SMS. The API remembers a key for 24 hours, longer than a code lives, so `send` looks at `expiresAt`.
+- **A refusal writes nothing to the session.** The whole session is one cookie, so any answer that changes it replaces that cookie. `flash()` does that: with JavaScript off, the refusal of a second tap on Verify overwrote the login of the first. So the address carries the name of the problem, and `login` looks up the text.
 
-Flask's built-in cookie session is signed but not encrypted, so
-        only store opaque values like the `otpRequestId` — never the OTP
-        itself. For higher-security apps, use server-side sessions via
-        Flask-Session backed by Redis.
+`posted_phone` removes spaces and dashes but keeps the `+`. Strip that too, and Singapore's `+65 8123 4567` turns into the ten digits of a valid Indian mobile that belongs to someone else.
+
+The login page is `phonelogin/templates/login.html`:
+
+```html
+{# phonelogin/templates/login.html #}
+<!doctype html>
+<title>Log in</title>
+{% if message %}<p role="alert">{{ message }}{% if left %} Tries left: {{ left }}.{% endif %}</p>{% endif %}
+
+{% if sent_to %}
+<form method="post" action="{{ url_for('auth.verify') }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <label>Code sent to {{ sent_to }}
+    <input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required></label>
+  <button>Verify</button>
+</form>
+<form method="post" action="{{ url_for('auth.send') }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <input type="hidden" name="phone" value="{{ sent_to }}">
+  <button>Send again</button>
+  <button formaction="{{ url_for('auth.restart') }}">Change number</button>
+</form>
+{% else %}
+<form method="post" action="{{ url_for('auth.send') }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <label>Mobile number
+    <input name="phone" type="tel" autocomplete="tel-national" placeholder="98765 43210" required></label>
+  <button>Send code</button>
+</form>
+{% endif %}
+<script>
+  // Only the first tap counts: a second one, even a late one, would post a used code.
+  for (const form of document.forms) {
+    let sent = false;
+    form.addEventListener("submit", (event) => {
+      if (sent) event.preventDefault();
+      sent = true;
+    });
+    addEventListener("pageshow", () => { sent = false; }); // the Back button brings the page back as it was
+  }
+</script>
+```
+
+And `phonelogin/templates/account.html`:
+
+```html
+{# phonelogin/templates/account.html #}
+<!doctype html>
+<title>Account</title>
+<p>Signed in as {{ g.phone }}</p>
+<form method="post" action="{{ url_for('auth.logout') }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <button>Log out</button>
+</form>
+```
+
+The script stops a second tap on Verify before it leaves. With JavaScript off, the browser sends both and shows only the second answer, so `Otp.verify` lets two taps share one call, and `old_form` forgives the outdated CSRF token. In Chromium, 24 such double taps all ended signed in; without the shared call, 14 of 24 did not. The answers live in one process: behind gunicorn with 4 workers, most second taps missed them and read "That code was already used", and that visitor needs a new code.
+
+The hidden `csrf_token` is there because Flask leaves CSRF to a form library, as its [security page](https://flask.palletsprojects.com/en/stable/web-security/) explains (read on 25 December 2026). `CSRFProtect` answers 400 to any POST without it.
+
+Start the app with `flask --app phonelogin run --debug` and open `/login`. Flask finds `create_app` by its name.
+
+## Step 4: Test it with one app per test
+
+A factory pays for itself here, because each test builds an app with the settings it needs. Save this as `tests/test_login.py`:
+
+```python
+# tests/test_login.py
+import pytest
+import requests
+
+from phonelogin import create_app
+
+PHONE = "+919876543210"
+REQUEST_ID = "98ed10e6-4314-4802-b64a-c63d06db6bef"
 
 
-## Best Practices
+class FakeApi:
+    """Replaces requests.post: hands out queued answers and records every call."""
+
+    def __init__(self):
+        self.answers, self.calls = [], []
+
+    def __call__(self, url, json, headers, timeout):
+        self.calls.append((url, json, headers.get("X-Idempotency-Key")))
+        status, body = self.answers.pop(0)
+        if status == 0:
+            raise requests.ConnectionError
+        response = requests.Response()
+        response.status_code = status
+        response.json = lambda: body
+        return response
 
 
-- Use Flask-Limiter on the send endpoint, keyed by phone.
-- Always set an HTTP timeout on the requests call.
-- Never log `request.json` on the verify endpoint.
-- For background sends, queue them via Celery or RQ so the request returns instantly.
+SENT = (201, {"data": {"requestId": REQUEST_ID}})
+VERIFIED = (200, {"data": {"verified": True, "phoneNumber": PHONE}})
+LOST = (0, None)
 
 
+def refused(status, code, **details):
+    return status, {"error": {"code": code, "details": details}}
 
-## FAQ
 
-See the equivalent 
-        [Django guide](/blog/send-otp-django) if you prefer
-        DRF, or check our 
-        [OTP flow design article](/blog/otp-verification-flow).
+@pytest.fixture
+def api(monkeypatch):
+    fake = FakeApi()
+    monkeypatch.setattr("phonelogin.startmessaging.requests.post", fake)
+    monkeypatch.setattr("phonelogin.startmessaging.time.sleep", lambda seconds: None)
+    return fake
 
+
+def make_client(**config):
+    app = create_app({
+        "TESTING": True,
+        "SECRET_KEY": "test",
+        "STARTMESSAGING_API_KEY": "sm_live_test",
+        "SESSION_COOKIE_SECURE": False,
+        "WTF_CSRF_ENABLED": False,
+        "RATELIMIT_ENABLED": False,
+        **config,
+    })
+    return app.test_client()
+
+
+@pytest.fixture
+def client(api):
+    return make_client()
+
+
+def press(client, path, **form):
+    """Submit a form, follow the redirect, return the page the user ends on."""
+    return client.post(path, data=form, follow_redirects=True).text
+
+
+def test_a_right_code_signs_in_the_number_the_api_proved(client, api):
+    api.answers = [SENT, VERIFIED]
+    assert "Code sent to" in press(client, "/login/send", phone="098765 43210")
+    page = press(client, "/login/verify", code="482913", phone="+919999999999")
+    assert f"Signed in as {PHONE}" in page
+    assert [call[1] for call in api.calls] == [
+        {"phoneNumber": PHONE},
+        {"requestId": REQUEST_ID, "otpCode": "482913"},
+    ]
+
+
+def test_a_wrong_code_keeps_the_login_and_the_last_one_ends_it(client, api):
+    api.answers = [SENT, refused(400, "OTP_INVALID", attemptsLeft=1), refused(400, "OTP_INVALID", attemptsLeft=0)]
+    press(client, "/login/send", phone=PHONE)
+    assert "Tries left: 1" in press(client, "/login/verify", code="000000")
+    assert "No tries left" in press(client, "/login/verify", code="000000")
+    with client.session_transaction() as session:
+        assert "request_id" not in session
+
+
+@pytest.mark.parametrize("status, code, message", [
+    (410, "OTP_EXPIRED", "has expired"),
+    (409, "OTP_ALREADY_VERIFIED", "already used"),
+])
+def test_a_finished_code_signs_nobody_in_and_writes_no_cookie(client, api, status, code, message):
+    api.answers = [SENT, refused(status, code)]
+    press(client, "/login/send", phone=PHONE)
+    answer = client.post("/login/verify", data={"code": "482913"})
+    assert "Set-Cookie" not in answer.headers
+    assert message in client.get(answer.location).text
+    assert client.get("/account").location == "/login"
+
+
+def test_a_second_tap_on_verify_gets_the_answer_of_the_first(client, api):
+    api.answers = [SENT, VERIFIED]
+    press(client, "/login/send", phone=PHONE)
+    before = client.get_cookie("session").value
+    press(client, "/login/verify", code="482913")
+    client.set_cookie("session", before)  # the second tap left with the old cookie
+    assert "Signed in" in press(client, "/login/verify", code="482913")
+    assert len(api.calls) == 2
+
+
+def test_a_foreign_number_is_refused_not_rewritten(client, api):
+    assert "10-digit Indian" in press(client, "/login/send", phone="+65 8123 4567")
+    assert api.calls == []
+
+
+def test_two_taps_and_a_lost_call_share_one_key(client, api):
+    api.answers = [LOST, SENT, SENT]
+    client.get("/login")
+    before = client.get_cookie("session").value
+    press(client, "/login/send", phone=PHONE)  # lost, then answered
+    client.set_cookie("session", before)  # the second tap left with the first one's cookie
+    press(client, "/login/send", phone=PHONE)
+    assert len(api.calls) == 3
+    assert len({key for _, _, key in api.calls}) == 1
+
+
+def test_a_session_signed_with_another_secret_is_ignored(client, api):
+    api.answers = [SENT, VERIFIED]
+    stranger = make_client(SECRET_KEY="guess")
+    press(stranger, "/login/send", phone=PHONE)
+    press(stranger, "/login/verify", code="482913")
+    client.set_cookie("session", stranger.get_cookie("session").value)
+    assert client.get("/account").location == "/login"
+
+
+def test_the_seventh_send_in_an_hour_never_reaches_the_api(api):
+    client = make_client(RATELIMIT_ENABLED=True)
+    api.answers = [refused(400, "RATE_LIMIT_EXCEEDED")] * 7
+    pages = [press(client, "/login/send", phone=PHONE) for _ in range(7)]
+    assert "Wait 5 minutes" in pages[5]
+    assert "Wait an hour" in pages[6]
+    assert len(api.calls) == 6
+```
+
+Run `python -m pytest -q`:
+
+```text
+........                                                                 [100%]
+9 passed in 0.84s
+```
+
+`session_transaction()` opens the signed cookie from the test side, and `set_cookie` puts an old one back, which is how the double tap is replayed.
+
+### The rate limiter that stays off
+
+Keep the line `RATELIMIT_ENABLED=True` in the factory's defaults. Flask-Limiter 4.1.1 copies that setting onto the limiter object itself, and the object is shared by every app the factory makes. We built one app with limits off, then a second that did not mention the setting: three requests against a limit of one an hour all answered 200. With the setting stated, the second and third got 429.
+
+**What was run.** On 25 December 2026: the tests on Python 3.15.2 and 3.14.7 with Flask 3.1.3, Flask-Limiter 4.1.1 and Flask-WTF 1.3.0. Then the running app against a local stand-in for the API that answers in the documented shapes. We tried a right, a wrong and an expired code, a used code with the old cookie put back (accepted for 10 seconds, then refused), another phone number added to the verify form, a hand-made cookie, a fourth send to one number, an empty wallet, a `429`, a `500` and dropped connections. In headless Chromium, with JavaScript on and off, we tapped Verify twice with and without 240 ms of network delay, reloaded during a send, and pressed Send again after three lost answers. The live API was not called, so no SMS was sent.
+
+## Logging out for real: move the session to Redis
+
+A signed cookie cannot be taken back. We copied the cookie of a signed-in browser, logged out, and sent the copy: Flask still showed the account page. `session.clear()` only asks that one browser to forget. The copy works until its signature is older than `PERMANENT_SESSION_LIFETIME`, which is 31 days unless you set it, and 7 in this factory.
+
+If that matters to you, keep sessions on the server. Run `pip install "Flask-Session[redis]"`, add `from flask_session import Session` and `from redis import Redis` to the factory, and put this before `otp.init_app(app)`:
+
+```python
+app.config.update(SESSION_TYPE="redis", SESSION_REDIS=Redis.from_url(app.config["REDIS_URL"]))
+Session(app)
+```
+
+The views stay the same except for one line in `verify`, right after `session["phone"] = phone`:
+
+```python
+current_app.session_interface.regenerate(session)  # a new id, once the session has a value in it
+```
+
+The position matters. In Flask-Session 0.8.0, `regenerate` does nothing to an empty session. We first called it straight after `session.clear()`, and the visitor kept the same session id through the login, so an id planted in their browser beforehand would have become a signed-in one. In the right place, the id changed, and both the copied cookie and the one from before the login were refused. The price: with JavaScript off, a second tap on Verify can arrive with the old id and get a 400, and that visitor needs a new code. There is more on lifetimes and sign-out in [OTP session management](/blog/otp-session-management-best-practices).
+
+## Problems you will hit, and what production needs
+
+The first three rows appear when the app leaves your laptop.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `400 The CSRF session token is missing.` on every form | The session cookie is `Secure` and the page is on plain `http` | Use HTTPS, or `FLASK_SESSION_COOKIE_SECURE=false` locally |
+| `400 The referrer does not match the host.` | `ProxyFix` passes on the scheme but not the host name | `ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)` |
+| All visitors share one limit of 20 an hour | `request.remote_addr` is the proxy's address | The same `ProxyFix`, with the number of proxies you really have |
+| `OTP call failed: UNAUTHORIZED` in the log | Wrong key, or your server's IP is outside the key's allow list | Check the variable, then the allow list |
+| "Too many codes to this number" while testing | The API allows 3 OTPs to one number in 5 minutes | Wait, or use a second number |
+
+Set `app.wsgi_app = ProxyFix(...)` inside the factory, and only when there is a proxy, because without one a visitor can write those headers. Give `RATELIMIT_STORAGE_URI` a `redis://` address as well. Counts kept in memory belong to one process, so 4 workers turn 20 sends an hour into as many as 80.
+
+The limit per number counts each address separately, so a stranger cannot lock the owner out; the API itself allows 3 OTPs to one number in 5 minutes, however many addresses ask. The limit per address protects your wallet from a script that walks through many numbers, at ₹0.25 for each delivered SMS. The [OTP rate limiting guide](/blog/otp-rate-limiting-guide) helps you choose the values.
+
+To change `SECRET_KEY` without signing everyone out, put the old one in `SECRET_KEY_FALLBACKS`, which Flask added in 3.1.
+
+## Frequently Asked Questions
+
+**Q: Should I use Flask-Login for this?**
+
+A: You can. Keep both OTP calls, and where the verify view sets `session["phone"]`, load or create the user for the returned number and call `login_user(user)`. Flask-Login then replaces `load_phone` and `login_required`. It does not send or check codes.
+
+**Q: Where does Flask store the OTP?**
+
+A: Nowhere. The platform generates the code, never returns it, and enforces 5 minutes, 3 tries and single use. Flask holds a request id, which is useless without the code from the SMS.
+
+**Q: How do I use this with a mobile app instead of HTML forms?**
+
+A: Return JSON and turn off CSRF for that blueprint with `csrf.exempt(bp)`. An app without cookies cannot hold the session, so keep the request id on your server under a random attempt id and give the app that id. Then sign in the number from the API's answer.
+
+---
+
+Next, replace `session["phone"]` with a row in your users table and move the limiter to Redis. The same login on another Python stack is written up for [Django](/blog/send-otp-django) and [FastAPI](/blog/send-otp-fastapi).

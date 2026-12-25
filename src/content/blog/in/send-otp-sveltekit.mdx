@@ -1,6 +1,6 @@
 ---
-title: "How to Send OTP with SvelteKit (2026)"
-description: "SvelteKit OTP tutorial using StartMessaging: form actions, server-only modules, hooks for the session, Zod validation, and a production-ready end-to-end flow."
+title: "How to Send OTP with SvelteKit 3: Form Actions Login"
+description: "Send OTP with SvelteKit 3 using form actions: a server-only API client, a signed cookie session, one key per rendered form and Vitest tests with no SMS."
 publishedAt: "2026-04-27"
 updatedAt: "2026-12-25"
 category: tutorials
@@ -8,228 +8,570 @@ country: "in"
 author: "StartMessaging Team"
 keywords:
   - "send otp sveltekit"
-  - "sveltekit otp api"
+  - "sveltekit otp login"
+  - "sveltekit otp verification"
   - "svelte otp verification"
-  - "sveltekit form actions"
-  - "startmessaging sveltekit"
+  - "sveltekit form actions login"
+  - "sveltekit phone authentication"
+  - "sveltekit signed cookie session"
 relatedSlugs:
+  - "send-otp-remix"
+  - "send-otp-nuxt"
+  - "send-otp-astro"
   - "send-otp-nextjs-app-router"
-  - "send-otp-nodejs"
-  - "send-otp-express"
-  - "otp-verification-flow"
 featured: false
+summary: "A SvelteKit OTP login is one page with two form actions. The send action posts the number to /otp/send and keeps the request id in a signed cookie; the verify action posts it with the code to /otp/verify and signs a session cookie. The login works without JavaScript, and a key in the form stops double sends."
 ---
 
+To send OTP with SvelteKit, give the login page two form actions. `send` posts the +91 number to `POST /otp/send` and keeps the returned `requestId` in a signed cookie. `verify` posts that id with the typed code to `POST /otp/verify`, then signs a session cookie for the number the API returns. The platform makes and checks the code.
 
-SvelteKit's server-only modules + form actions are an excellent
-        pattern for OTP flows: every secret stays server-side, every state
-        change goes through a typed action, and progressive enhancement is
-        free. This guide builds an end-to-end OTP login on top of 
-        [StartMessaging](/otp-api).
+This tutorial builds that login on SvelteKit 3 and the [StartMessaging OTP API](/otp-api), with no auth library and no validation library. SvelteKit has no built-in session, so you will write a 25-line one. The form also works with JavaScript turned off, and a double tap on Send texts one code, not two. SvelteKit 3 renamed several things that older tutorials use, so there is a table for that near the end.
 
+## Set up a SvelteKit 3 project and its secrets
 
-## Project Setup
-      
+SvelteKit 3 needs Node.js 22.17 or newer. Create a TypeScript project and add Vitest:
+
 ```bash
-pnpm create svelte@latest otp-sveltekit
-cd otp-sveltekit
-pnpm install
-pnpm add zod
-pnpm add -D @types/node
+npx sv create otp-login --template minimal --types ts --no-add-ons --install npm
+cd otp-login
+npm install --save-dev vitest @types/node
 ```
 
+On 25 December 2026 that gave SvelteKit 3.7.0, Svelte 5.63.0, Vite 8.4.6 and Vitest 5.1.2. Put the secrets in `.env`, which the template already ignores in git:
 
-## Environment Variables
-      
 ```bash
-# .env
-SM_API_KEY=sm_live_xxxxxxxxxxxxxxxx
-SM_BASE_URL=https://api.startmessaging.com
-SESSION_SECRET=replace-with-a-real-secret
+STARTMESSAGING_API_KEY=sm_live_your_api_key_here
+SESSION_SECRET=the_64_characters_from_openssl_rand_hex_32
 ```
 
+The key is on the **API Keys** page of a [StartMessaging account](https://app.startmessaging.com/register), and a send answers `403 FORBIDDEN` until mobile verification and KYC are finished. An OTP costs ₹0.25 when delivered. Then declare the variables, which SvelteKit 3 requires, in `src/env.ts`:
 
-SvelteKit exposes these via `$env/static/private` — perfectly
-        unreachable from client code.
-
-
-## A Server-Only StartMessaging Module
-      
 ```typescript
-// src/lib/server/sm.ts
-import { SM_API_KEY, SM_BASE_URL } from '$env/static/private';
-import { randomUUID, randomInt } from 'node:crypto';
+// src/env.ts
+import { defineEnvVars } from '@sveltejs/kit/env';
 
-async function smPost<T>(path: string, body: object): Promise<T> {
-  const res = await fetch(`${SM_BASE_URL}${path}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-API-Key': SM_API_KEY },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(10_000),
-  });
-  const json = await res.json().catch(() => ({} as any));
-  if (!res.ok) throw Object.assign(new Error(json.error?.message ?? 'OTP API'), { status: res.status });
-  return json.data as T;
+const atLeast = (length: number) => (value: string | undefined) => {
+	if (!value || value.length < length) throw new Error(`needs at least ${length} characters`);
+	return value;
+};
+
+export const variables = defineEnvVars({
+	STARTMESSAGING_API_KEY: { schema: atLeast(10) },
+	SESSION_SECRET: { schema: atLeast(32) },
+	STARTMESSAGING_BASE_URL: { schema: (value) => value || 'https://api.startmessaging.com' }
+});
+```
+
+A variable is private unless you mark it `public: true`, and a missing one stops the app before it serves a request. Ours refused to build without `.env`: `SESSION_SECRET - needs at least 32 characters`.
+
+## Step 1: Put the API client where the browser cannot import it
+
+Anything in a `server` folder is off limits to browser code, so the client lives in `src/lib/server/otp.ts`:
+
+```typescript
+// src/lib/server/otp.ts
+import { setTimeout as sleep } from 'node:timers/promises';
+import { STARTMESSAGING_API_KEY, STARTMESSAGING_BASE_URL } from '$app/env/private';
+
+export class OtpError extends Error {
+	constructor(
+		readonly code: string, // error.code from the API: branch on this
+		readonly status = 0, // 0 when no answer arrived
+		readonly attemptsLeft?: number
+	) {
+		super(`${code} (HTTP ${status})`);
+	}
 }
 
-export interface SendData { otpRequestId: string; messageId: string; status: string; }
+async function post(path: string, body: object, headers: Record<string, string> = {}) {
+	let res: Response;
+	try {
+		res = await fetch(STARTMESSAGING_BASE_URL + path, {
+			method: 'POST',
+			headers: {
+				'Content-Type': 'application/json',
+				'X-API-Key': STARTMESSAGING_API_KEY,
+				...headers
+			},
+			body: JSON.stringify(body),
+			signal: AbortSignal.timeout(10_000)
+		});
+	} catch {
+		throw new OtpError('NO_ANSWER');
+	}
+	const json = await res.json().catch(() => null);
+	if (res.ok && json?.data) return json.data;
+	const error = json?.error;
+	throw new OtpError(error?.code ?? 'UNEXPECTED_RESPONSE', res.status, error?.details?.attemptsLeft);
+}
 
-export const sm = {
-  send: (phoneNumber: string) =>
-    smPost<SendData>('/otp/send', {
-      phoneNumber,
-      // Generated on the server; StartMessaging delivers it
-      variables: { otp: String(randomInt(100000, 1000000)) },
-      idempotencyKey: randomUUID(),
-    }),
-  verify: (requestId: string, otpCode: string) =>
-    smPost<{ verified: true; phoneNumber: string }>('/otp/verify', { requestId, otpCode }),
+type Sent = { requestId: string; expiresAt: string };
+
+/** Texts a platform-generated code. The same key never texts twice, so a lost call is repeated. */
+export async function sendOtp(phoneNumber: string, key: string): Promise<Sent> {
+	const headers = { 'X-Idempotency-Key': key };
+	for (let attempt = 1; ; attempt++) {
+		try {
+			return await post('/otp/send', { phoneNumber }, headers);
+		} catch (err) {
+			const { code, status } = err as OtpError;
+			const repeat = status >= 500 || code === 'NO_ANSWER' || code === 'IDEMPOTENCY_IN_PROGRESS';
+			if (!repeat || attempt === 3) throw err;
+			await sleep(attempt * 1000);
+		}
+	}
+}
+
+const checking = new Map<string, Promise<{ phoneNumber: string }>>();
+
+/** Returns the proven number. Never repeated: each call uses up a try. Two taps share one call,
+ * and a right answer is kept for 10 seconds, because the second tap may still be on its way. */
+export async function verifyOtp(requestId: string, otpCode: string): Promise<string> {
+	const id = `${requestId} ${otpCode}`;
+	if (!checking.has(id)) {
+		const call = post('/otp/verify', { requestId, otpCode });
+		const forget = () => checking.delete(id);
+		checking.set(id, call);
+		call.then(() => setTimeout(forget, 10_000).unref(), forget);
+	}
+	return (await checking.get(id)!).phoneNumber;
+}
+```
+
+To see the guard work, we imported this file from the login page. The build stopped with `Cannot import #lib/server/otp.ts into code that runs in the browser, as this could leak sensitive information`. The two calls and all their error codes are in the [SMS OTP API reference](/docs/sms/send-sms).
+
+## Step 2: Write a signed cookie and read it in a hook
+
+Three values have to survive between requests: the key for the next send, the pending `requestId`, and later the signed-in number. All go in cookies that carry an HMAC signature, so the browser can hold them but not change them. Create `src/lib/server/signed-cookie.ts`:
+
+```typescript
+// src/lib/server/signed-cookie.ts
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import type { Cookies } from '@sveltejs/kit';
+import { SESSION_SECRET } from '$app/env/private';
+
+// The cookie's name is part of what is signed, so an 'otp' cookie
+// can never be renamed to 'session' and believed.
+const sign = (name: string, payload: string) =>
+	createHmac('sha256', SESSION_SECRET).update(`${name}.${payload}`).digest();
+
+export function setSigned(cookies: Cookies, name: string, value: object, maxAge: number) {
+	const expires = Date.now() + maxAge * 1000;
+	const payload = Buffer.from(JSON.stringify({ ...value, expires })).toString('base64url');
+	const signature = sign(name, payload).toString('base64url');
+	cookies.set(name, `${payload}.${signature}`, { sameSite: 'lax', maxAge });
+}
+
+/** The value that was signed, or null if it is missing, edited or out of date. */
+export function getSigned<T>(cookies: Cookies, name: string): T | null {
+	const [payload, signature] = (cookies.get(name) ?? '').split('.');
+	if (!payload || !signature) return null;
+	const given = Buffer.from(signature, 'base64url');
+	const expected = sign(name, payload);
+	if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null;
+	const value = JSON.parse(Buffer.from(payload, 'base64url').toString());
+	return value.expires > Date.now() ? value : null;
+}
+```
+
+SvelteKit sets `httpOnly` by default, and `secure` outside development, so the options stay short. The `handle` hook then reads the session once per request, in `src/hooks.server.ts`:
+
+```typescript
+// src/hooks.server.ts
+import { redirect } from '@sveltejs/kit';
+import type { Handle } from '@sveltejs/kit/hooks';
+import { getSigned } from '#lib/server/signed-cookie.ts';
+
+export const handle: Handle = ({ event, resolve }) => {
+	event.locals.phone = getSigned<{ phone: string }>(event.cookies, 'session')?.phone ?? null;
+
+	// Before any load function runs, so no page has to remember the check.
+	if (event.route.id?.startsWith('/account') && !event.locals.phone) redirect(303, '/login');
+
+	return resolve(event);
 };
 ```
 
+The guard belongs here and not in a layout. Layout `load` functions do not run on every request, as the [SvelteKit docs on loading data](https://svelte.dev/docs/kit/load) explain (read on 25 December 2026), so a check there can be skipped by client-side navigation. Tell TypeScript about `locals.phone` in `src/app.d.ts`:
 
-## Send OTP — Form Action
-      
 ```typescript
-// src/lib/server/session.ts
-import { createHmac, timingSafeEqual } from 'node:crypto';
-
-const sign = (body: string, secret: string) => createHmac('sha256', secret).update(body).digest('base64url');
-
-/** The cookie value: the proven number, an expiry, and a signature nobody can make without the secret. */
-export function createSession(phone: string, secret: string, maxAge = 1800): string {
-  if (!secret || secret.length < 32) throw new Error('SESSION_SECRET must be at least 32 characters');
-  const body = `${phone}.${Math.floor(Date.now() / 1000) + maxAge}`;
-  return `${body}.${sign(body, secret)}`;
+// src/app.d.ts
+declare global {
+	namespace App {
+		interface Locals {
+			phone: string | null;
+		}
+	}
 }
 
-/** The signed-in number, or null when the cookie is missing, altered or expired. */
-export function readSession(value: string | undefined, secret: string): string | null {
-  const [phone, expires, mac] = (value ?? '').split('.');
-  if (!phone || !expires || !mac || !secret) return null;
-  const given = Buffer.from(mac);
-  const right = Buffer.from(sign(`${phone}.${expires}`, secret));
-  if (given.length !== right.length || !timingSafeEqual(given, right)) return null;
-  return Number(expires) > Date.now() / 1000 ? phone : null;
-}
+export {};
 ```
 
-The session cookie is signed, and it holds the number the API confirmed. A fixed value such as `verified` would let anyone type the cookie in by hand and be signed in. Check it with `readSession` on every request that needs a login, and create the secret once with `openssl rand -base64 32`.
+## Step 3: Build the login page from two form actions
+
+The actions hold the whole flow. Create `src/routes/login/+page.server.ts`:
 
 ```typescript
 // src/routes/login/+page.server.ts
+import { randomUUID } from 'node:crypto';
 import { fail, redirect } from '@sveltejs/kit';
-import { z } from 'zod';
-import type { Actions } from './$types';
-import { SESSION_SECRET } from '$env/static/private';
-import { createSession } from '$lib/server/session';
-import { sm } from '$lib/server/sm';
+import { OtpError, sendOtp, verifyOtp } from '#lib/server/otp.ts';
+import { getSigned, setSigned } from '#lib/server/signed-cookie.ts';
+import type { Actions, PageServerLoad } from './$types';
 
-const PhoneSchema = z.object({ phoneNumber: z.string().regex(/^\\+91\\d{10}$/) });
-const CodeSchema  = z.object({ otpCode: z.string().regex(/^\\d{4,8}$/) });
+type Pending = { requestId: string; phone: string; sentAt: number };
+const RESEND_AFTER = 30_000;
+
+function toIndianMobile(typed: string): string | null {
+	// The + stays: without it, +65 8123 4567 would pass as an Indian number.
+	const match = /^(?:\+91|91|0)?([6-9]\d{9})$/.exec(typed.replace(/[\s().-]/g, ''));
+	return match && `+91${match[1]}`;
+}
+
+const MESSAGES: Record<string, string> = {
+	OTP_INVALID: 'That code is not right.',
+	OTP_ATTEMPTS_EXCEEDED: 'No tries left. Ask for a new code.',
+	OTP_EXPIRED: 'That code has expired. Ask for a new one.',
+	OTP_ALREADY_VERIFIED: 'That code was already used. Ask for a new one.',
+	NOT_FOUND: 'That code no longer works. Ask for a new one.',
+	VALIDATION_ERROR: 'Check the number and try again.'
+};
+
+/** What the user may read. Anything that is ours to fix is logged and kept vague. */
+function explain(err: unknown) {
+	if (!(err instanceof OtpError)) throw err;
+	if (err.code === 'RATE_LIMIT_EXCEEDED' && err.status === 400) {
+		return fail(429, { message: 'Too many codes to this number. Wait 5 minutes.' });
+	}
+	if (err.code === 'OTP_INVALID' && err.attemptsLeft === 0) {
+		return fail(400, { message: MESSAGES.OTP_ATTEMPTS_EXCEEDED });
+	}
+	if (err.code in MESSAGES) {
+		const left = err.attemptsLeft ? ` Tries left: ${err.attemptsLeft}.` : '';
+		return fail(400, { message: MESSAGES[err.code] + left });
+	}
+	console.error('OTP call failed:', err.message);
+	return fail(503, { message: 'We could not do that just now. Try again in a minute.' });
+}
+
+// The step comes from the cookie, not from `form`, so a reload does not lose it.
+export const load: PageServerLoad = ({ cookies, locals }) => {
+	if (locals.phone) redirect(303, '/account');
+	// The idempotency key for the next OTP. A reload keeps it; only a good send replaces it.
+	if (!getSigned(cookies, 'key')) setSigned(cookies, 'key', { value: randomUUID() }, 86_400);
+	return { sentTo: getSigned<Pending>(cookies, 'otp')?.phone ?? null };
+};
 
 export const actions: Actions = {
-  send: async ({ request, cookies }) => {
-    const data = Object.fromEntries(await request.formData());
-    const parsed = PhoneSchema.safeParse(data);
-    if (!parsed.success) return fail(400, { error: 'Invalid phone number' });
+	send: async ({ request, cookies }) => {
+		const data = await request.formData();
+		const phone = toIndianMobile(String(data.get('phone') ?? ''));
+		if (!phone) return fail(400, { message: 'Enter a 10-digit Indian mobile number.' });
+		const key = getSigned<{ value: string }>(cookies, 'key')?.value ?? randomUUID();
 
-    try {
-      const { otpRequestId } = await sm.send(parsed.data.phoneNumber);
-      cookies.set('otp_req', otpRequestId, {
-        httpOnly: true,
-        secure: true,
-        sameSite: 'lax',
-        path: '/',
-        maxAge: 15 * 60,
-      });
-      return { stage: 'verify' };
-    } catch (e: any) {
-      return fail(e.status ?? 500, { error: e.message ?? 'Failed' });
-    }
-  },
+		const pending = getSigned<Pending>(cookies, 'otp');
+		if (pending?.phone === phone && Date.now() - pending.sentAt < RESEND_AFTER) {
+			return fail(429, { message: 'Wait 30 seconds before asking for another code.' });
+		}
+		try {
+			let sent = await sendOtp(phone, `${key}:${phone}`);
+			// A key kept from a lost answer can replay a code that has expired since.
+			if (Date.parse(sent.expiresAt) < Date.now()) sent = await sendOtp(phone, randomUUID());
+			const { requestId } = sent;
+			setSigned(cookies, 'otp', { requestId, phone, sentAt: Date.now() }, 5 * 60);
+			setSigned(cookies, 'key', { value: randomUUID() }, 86_400);
+		} catch (err) {
+			return explain(err); // the key stays, so the next press repeats this send
+		}
+	},
 
-  verify: async ({ request, cookies }) => {
-    const data = Object.fromEntries(await request.formData());
-    const parsed = CodeSchema.safeParse(data);
-    if (!parsed.success) return fail(400, { error: 'Invalid OTP' });
+	verify: async ({ request, cookies }) => {
+		const code = String((await request.formData()).get('code') ?? '').trim();
+		if (!/^\d{6}$/.test(code)) return fail(400, { message: 'Enter the 6 digits from the SMS.' });
+		const pending = getSigned<Pending>(cookies, 'otp');
+		if (!pending) return fail(400, { message: 'That code has expired. Ask for a new one.' });
 
-    const requestId = cookies.get('otp_req');
-    if (!requestId) return fail(400, { error: 'No active OTP request' });
+		let phone: string;
+		try {
+			phone = await verifyOtp(pending.requestId, code);
+		} catch (err) {
+			return explain(err);
+		}
+		cookies.delete('otp');
+		setSigned(cookies, 'session', { phone }, 7 * 86_400);
+		redirect(303, '/account'); // works by throwing, so it must stay outside the try
+	},
 
-    try {
-      const { phoneNumber } = await sm.verify(requestId, parsed.data.otpCode);
-      cookies.delete('otp_req', { path: '/' });
-      cookies.set('session', createSession(phoneNumber, SESSION_SECRET), {
-        httpOnly: true,
-        secure: true,
-        sameSite: 'lax',
-        path: '/',
-        maxAge: 30 * 60,
-      });
-      throw redirect(303, '/dashboard');
-    } catch (e: any) {
-      return fail(e.status ?? 500, { error: e.message ?? 'Failed' });
-    }
-  },
+	restart: ({ cookies }) => cookies.delete('otp')
 };
 ```
 
+Four decisions in this file are specific to SvelteKit:
 
-## Verify OTP — Form Action
+1. **The step lives in a cookie, not in `form`.** The `form` prop exists only in the response to a submission. If the page used it to choose between the two forms, a reload would throw the user back to the phone field while a valid code sat in their SMS inbox.
+2. **The idempotency key waits in a cookie until a send works.** Two taps, a press after a failure and a press after a reload all carry the same `X-Idempotency-Key`, so the API texts one code. When `load` made a new key for every render, a reload during a slow send texted two. This works without JavaScript too. The number is part of the key, because the API refuses one key for two different numbers. It also remembers a key for 24 hours, longer than a code lives, so the action checks `expiresAt` before it says "Code sent".
+3. **`redirect` sits outside the `try`.** It works by throwing. Inside the block, your `catch` would receive the redirect as if it were an error.
+4. **The session holds the number `verifyOtp` returned.** The number in the pending cookie is only for display and for the resend timer.
 
-Already wired into the same actions object above (the 
-        `verify` action). The two actions read from cookies, never
-        from the browser, so a stolen `otpRequestId` from the network does not let
-        an attacker complete the flow without the matching session.
+The page itself is `src/routes/login/+page.svelte`:
 
-
-## Session via hooks.server.ts
-      
-```typescript
-// src/hooks.server.ts
-import type { Handle } from '@sveltejs/kit';
-
-export const handle: Handle = async ({ event, resolve }) => {
-  event.locals.user = event.cookies.get('session') ? { phone: 'verified' } : null;
-  if (event.url.pathname.startsWith('/dashboard') && !event.locals.user) {
-    return new Response(null, { status: 303, headers: { location: '/login' } });
-  }
-  return resolve(event);
-};
-```
-
-
-## The Login Forms
-      
-```typescript
+```svelte
 <!-- src/routes/login/+page.svelte -->
 <script lang="ts">
-  import type { ActionData } from './$types';
-  export let form: ActionData;
+	import { enhance } from '$app/forms';
+	import type { PageProps } from './$types';
+
+	let { data, form }: PageProps = $props();
+	let busy = $state(false);
+
+	const submit = () => {
+		busy = true;
+		return async ({ update }: { update: () => Promise<void> }) => {
+			await update();
+			busy = false;
+		};
+	};
 </script>
 
-<form method="POST" action="?/send">
-  <label>Phone <input name="phoneNumber" placeholder="+919876543210" /></label>
-  <button type="submit">Send OTP</button>
-</form>
+<h1>Log in</h1>
+{#if form?.message}<p role="alert">{form.message}</p>{/if}
 
-{#if form?.stage === 'verify'}
-  <form method="POST" action="?/verify">
-    <label>OTP <input name="otpCode" placeholder="482910" /></label>
-    <button type="submit">Verify</button>
-  </form>
-{/if}
-
-{#if form?.error}
-  <p style="color: red">{form.error}</p>
+{#if data.sentTo}
+	<form method="POST" action="?/verify" {@attach enhance(submit)}>
+		<label>
+			Code sent to {data.sentTo}
+			<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required />
+		</label>
+		<button disabled={busy}>Verify</button>
+	</form>
+	<form method="POST" action="?/send" {@attach enhance(submit)}>
+		<input type="hidden" name="phone" value={data.sentTo} />
+		<button disabled={busy}>Send again</button>
+		<button formaction="?/restart">Change number</button>
+	</form>
+{:else}
+	<form method="POST" action="?/send" {@attach enhance(submit)}>
+		<label>
+			Mobile number
+			<input name="phone" type="tel" autocomplete="tel-national" placeholder="98765 43210" required />
+		</label>
+		<button disabled={busy}>Send code</button>
+	</form>
 {/if}
 ```
 
+`{@attach enhance(submit)}` submits in the background when JavaScript is available. Without it, the same forms post and reload the page. Nothing disables the buttons there, and the browser shows only the answer to the second tap. That is why `verifyOtp` lets two taps share one call. Before it did, the second one ended on "That code was already used" and nobody was signed in. The right answer is kept for 10 seconds, for a second tap still on its way. It is no use to anyone else, since the request id comes from this browser's signed cookie. It lives in one Node process, so behind several, a second tap can still miss it. Last, an account page: `src/routes/account/+page.server.ts` and its component.
 
-## FAQ
+```typescript
+// src/routes/account/+page.server.ts
+import { redirect } from '@sveltejs/kit';
+import type { Actions, PageServerLoad } from './$types';
 
-Looking for the same flow on Next.js, Nuxt or Remix? See 
-        [Next.js App Router](/blog/send-otp-nextjs-app-router) 
-        and the full [tutorials index](/blog).
+export const load: PageServerLoad = ({ locals }) => ({ phone: locals.phone });
 
+export const actions: Actions = {
+	logout: ({ cookies }) => {
+		cookies.delete('session');
+		redirect(303, '/login');
+	}
+};
+```
+
+```svelte
+<!-- src/routes/account/+page.svelte -->
+<script lang="ts">
+	import type { PageProps } from './$types';
+	let { data }: PageProps = $props();
+</script>
+
+<p>Signed in as {data.phone}</p>
+<form method="POST" action="?/logout"><button>Log out</button></form>
+```
+
+SvelteKit also offers remote functions, which its docs mean to make the recommended way to call the server. They are still marked experimental, and the docs say form actions "will continue to work" (read on 25 December 2026), so a login is a good place for the stable option.
+
+## Step 4: Test the actions, then the built app
+
+An action is a plain function that takes an event, so Vitest can call it with a small fake event and a stubbed `fetch`. Save this as `src/routes/login/login.test.ts`:
+
+```typescript
+// src/routes/login/login.test.ts
+import { randomUUID } from 'node:crypto';
+import { beforeEach, expect, test, vi } from 'vitest';
+import { getSigned } from '#lib/server/signed-cookie.ts';
+import { actions, load } from './+page.server.ts';
+
+const PHONE = '+919876543210';
+const api = vi.fn<typeof fetch>();
+const jar = new Map<string, string>();
+let requestId: string; // a new one per test, as in life
+
+// The four parts of a RequestEvent these actions use.
+function event(fields: Record<string, string> = {}) {
+	const body = new FormData();
+	for (const [name, value] of Object.entries(fields)) body.set(name, value);
+	return {
+		request: new Request('http://localhost/login', { method: 'POST', body }),
+		locals: { phone: null },
+		cookies: {
+			get: (name: string) => jar.get(name),
+			set: (name: string, value: string) => void jar.set(name, value),
+			delete: (name: string) => void jar.delete(name)
+		}
+	} as any;
+}
+const answer = (status: number, body: object) => api.mockResolvedValueOnce(Response.json(body, { status }));
+const sent = () => answer(201, { data: { requestId } });
+const refused = (status: number, code: string, details = {}) => answer(status, { error: { code, details } });
+
+const send = (phone = '98765 43210') => actions.send(event({ phone }));
+const verify = (code = '482913') => actions.verify(event({ code }));
+
+beforeEach(() => {
+	jar.clear();
+	requestId = randomUUID();
+	api.mockReset();
+	vi.stubGlobal('fetch', api);
+});
+
+test('send keeps the request id in a signed cookie and moves to the code step', async () => {
+	sent();
+	await send();
+	expect(JSON.parse(api.mock.calls[0][1]!.body as string)).toEqual({ phoneNumber: PHONE });
+	expect(getSigned(event().cookies, 'otp')).toMatchObject({ requestId, phone: PHONE });
+	expect(await load(event())).toMatchObject({ sentTo: PHONE });
+});
+
+test('a right code signs in the number the API proved', async () => {
+	sent();
+	await send();
+	answer(200, { data: { verified: true, phoneNumber: PHONE } });
+	await expect(verify()).rejects.toMatchObject({ status: 303, location: '/account' });
+	expect(getSigned(event().cookies, 'session')).toMatchObject({ phone: PHONE });
+	expect(jar.has('otp')).toBe(false);
+});
+
+test.each([
+	[400, 'OTP_INVALID', { attemptsLeft: 2 }, 'That code is not right. Tries left: 2.'],
+	[410, 'OTP_EXPIRED', {}, 'That code has expired. Ask for a new one.'],
+	[409, 'OTP_ALREADY_VERIFIED', {}, 'That code was already used. Ask for a new one.']
+])('%i %s signs nobody in', async (status, code, details, message) => {
+	sent();
+	await send();
+	refused(status, code, details);
+	expect(await verify()).toMatchObject({ status: 400, data: { message } });
+	expect(jar.has('session')).toBe(false);
+});
+
+test('a fourth code to one number is explained', async () => {
+	refused(400, 'RATE_LIMIT_EXCEEDED');
+	expect(await send()).toMatchObject({ status: 429 });
+});
+
+test('a lost send, a reload and a second press all carry one key', async () => {
+	await load(event());
+	const key = jar.get('key')!;
+	api.mockRejectedValueOnce(new TypeError('fetch failed'));
+	sent();
+	sent();
+	await send(); // two calls: lost, then answered
+	jar.clear(); // but the page was reloaded, so the answer and its cookies never arrived
+	jar.set('key', key);
+	await load(event());
+	await send();
+	const keys = api.mock.calls.map(([, init]) => new Headers(init!.headers).get('x-idempotency-key'));
+	expect(keys).toEqual(Array(3).fill(expect.stringMatching(/^[0-9a-f-]{36}:\+919876543210$/)));
+	expect(new Set(keys).size).toBe(1);
+});
+
+test('a failed send keeps its key, a good one gets a new key', async () => {
+	await load(event());
+	const key = jar.get('key');
+	refused(429, 'RATE_LIMIT_EXCEEDED');
+	expect(await send()).toMatchObject({ status: 503 });
+	expect(jar.get('key')).toBe(key);
+	sent();
+	await send();
+	expect(jar.get('key')).not.toBe(key);
+});
+
+test('a key that replays an expired code is replaced', async () => {
+	answer(201, { data: { requestId: 'old', expiresAt: '2026-12-22T11:01:59.894Z' } });
+	sent();
+	await send();
+	expect(getSigned(event().cookies, 'otp')).toMatchObject({ requestId });
+});
+
+test('a double click on Verify makes one call, and every answer signs in', async () => {
+	sent();
+	await send();
+	const pending = jar.get('otp')!;
+	answer(200, { data: { verified: true, phoneNumber: PHONE } });
+	const to = { status: 303, location: '/account' };
+	await Promise.all([1, 2].map(() => expect(verify()).rejects.toMatchObject(to)));
+	jar.set('otp', pending); // a tap that left before the first answer arrived
+	await expect(verify()).rejects.toMatchObject(to);
+	expect(api).toHaveBeenCalledTimes(2); // one send, one verify
+});
+
+test('a foreign number is refused, not turned into an Indian one', async () => {
+	expect(await send('+65 8123 4567')).toMatchObject({ status: 400 });
+});
+
+test('an otp cookie renamed to session is not believed', async () => {
+	sent();
+	await send();
+	jar.set('session', jar.get('otp')!);
+	expect(getSigned(event().cookies, 'session')).toBeNull();
+});
+```
+
+Run `npx vitest run`. Ours printed `Tests  12 passed (12)`. The tests read the same `.env`, so give CI two dummy values.
+
+**What was run.** On 25 December 2026, on Node.js 26.4.0, we ran `svelte-check` with no errors, the twelve tests, and the production build under `vite preview` against a local stand-in for the API. By plain HTML form posts we tried a right, a wrong and an expired code, a second use once the 10 seconds were over, all 3 tries spent and a fourth send to one number, then a bad key, a `429`, a `500`, dropped connections, and a second press after every answer to the first was lost, which still texted one code. So did a reload during a slow send, in Chrome with JavaScript on and off. Two clicks on Send in the same instant made two API calls with one key and so one OTP, and the page never reloaded. Two clicks on Verify signed in with JavaScript on and off, also with 240 ms of network delay added. Nothing was sent to the live API.
+
+## Problems you will hit, and what production needs
+
+The first two rows account for most of the time lost when a working login moves to a server.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `Cross-site POST form submissions are forbidden`, only in production | The CSRF check compares the page's origin with the app's, and a proxy hid the real one | With `adapter-node`, set `ORIGIN=https://your.site` or `paths.origin` |
+| The built app stops at start with `Invalid environment variables` | `.env` is read by `dev` and `preview`, not by the built Node app | Start it with `node --env-file=.env build` |
+| "Too many codes to this number" in testing | The API allows 3 OTPs to one number in 5 minutes | Wait, or use a second number |
+| `OTP call failed: RATE_LIMIT_EXCEEDED (HTTP 429)` in the log | Your whole app passed 200 requests in 10 seconds | Slow down; the per-number limit is a `400` |
+
+Add a limit per IP before launch, in the `send` action, with `event.getClientAddress()` and a shared store such as Redis. The API refuses a fourth OTP to one number in 5 minutes, however many addresses ask, but a script can walk through many numbers at ₹0.25 for each delivered SMS. The [OTP rate limiting guide](/blog/otp-rate-limiting-guide) has starting values. A signed cookie also cannot be revoked from the server before it expires, so keep sessions in a database if you need "sign out everywhere".
+
+### If your project is still on SvelteKit 2
+
+| SvelteKit 3, used here | SvelteKit 2 |
+|---|---|
+| `$app/env/private`, declared in `src/env.ts` | `$env/static/private` or `$env/dynamic/private` |
+| `#lib/server/otp.ts` | `$lib/server/otp` |
+| `{@attach enhance(submit)}`, from 3.7 | `use:enhance={submit}` |
+| Options passed to `sveltekit()` in `vite.config.ts` | `svelte.config.js` |
+
+`npx sv migrate sveltekit-3` makes many of these changes for you.
+
+## Frequently Asked Questions
+
+**Q: Do I need Zod to validate the forms?**
+
+A: No. There are two fields, and one regular expression each is enough. The API validates again and answers `VALIDATION_ERROR` for anything that is not an Indian mobile number.
+
+**Q: Can I use Better Auth or Auth.js instead of my own cookie?**
+
+A: Yes. Keep the two actions, and where this post signs the session cookie, create a session through your library for the returned number. The OTP calls do not change.
+
+**Q: Will the browser fill in the code from the SMS?**
+
+A: It may. `autocomplete="one-time-code"` is the standard hint. The text of the SMS is fixed, so you cannot add the special last line the WebOTP API needs. Test on the phones your users have.
+
+**Q: Does this run on Vercel, Netlify or Cloudflare?**
+
+A: The code uses `node:crypto`, `Buffer` and `node:timers/promises`, so it needs a Node runtime or a platform that supports those modules. We ran it on Node only.
+
+---
+
+Next, add the IP limit and store users by phone number in your database. The same two calls are written up for [Nuxt](/blog/send-otp-nuxt), [Astro](/blog/send-otp-astro) and [React Router, formerly Remix](/blog/send-otp-remix), and the [Node.js tutorial](/blog/send-otp-nodejs) covers the API in more depth.

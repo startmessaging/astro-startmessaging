@@ -1,77 +1,602 @@
 ---
-title: "Implementing OTP Resend Cooldown"
-description: "How to implement a polished OTP resend flow with cooldown timer, exponential back-off, server-side enforcement and clear UX. Patterns for web and mobile."
+title: "OTP Resend Timer: Server-Side Cooldown in Node.js and React"
+description: "Build an OTP resend timer the server enforces: a Redis SET NX EX cooldown, 30, 60 and 120 second waits, 3 codes per number and an accessible React countdown."
 publishedAt: "2026-05-19"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "otp resend cooldown"
   - "otp resend timer"
-  - "resend otp ux"
-  - "otp button disable"
-  - "resend cooldown ui"
+  - "resend otp cooldown"
+  - "resend otp after 30 seconds"
+  - "otp resend cooldown"
+  - "resend otp countdown react"
+  - "redis set nx ex cooldown"
+  - "resend otp button"
+  - "otp resend rate limit"
 relatedSlugs:
   - "otp-rate-limiting-guide"
-  - "otp-bot-attacks-traffic-pumping"
+  - "otp-expiry-attempt-limits"
+  - "idempotency-keys-otp"
   - "otp-verification-flow"
 featured: false
+summary: "Enforce the resend wait on the server, not in the button. One Redis key written with SET NX EX starts a 30, 60 or 120 second cooldown, a counter caps each number at 3 codes in 5 minutes, and every response carries the time Resend unlocks, which a React countdown simply displays."
 ---
 
+An OTP resend timer has to live on the server. One Redis command, `SET otp:cooldown:<number> 1 EX 30 NX`, decides whether a new code may be sent, and every response tells the browser the exact time Resend unlocks. The button only displays that time, so a refresh, a second tab or a script cannot shorten the wait.
 
-Resend cooldowns prevent users from accidentally (or maliciously)
-        firing repeated OTPs. Combined with server-side enforcement, they
-        cap your wallet exposure.
+By the end of this tutorial you will have a Node.js route that enforces waits of 30, 60 and 120 seconds and at most 3 codes per number in 5 minutes, plus a React countdown that survives a refresh. It is built on the StartMessaging [OTP API](/otp-api), where each delivered resend costs ₹0.25, and takes about an hour. Most snippets for this query stop at the button, so the detail here goes into everything behind it.
 
+You need:
 
-## Why Cooldown Matters
+- Node.js 18 or later, Express 5 and `ioredis`
+- Redis 2.6.12 or later, or a compatible server such as Valkey
+- React 18 or later for the countdown
+- A StartMessaging API key (`sm_live_...`) on an account with KYC done
 
+## Step 1: Enforce the wait on the server with SET NX EX
 
-- Wallet protection — every resend costs.
-- Carrier rate-limit avoidance.
-- User confusion reduction (which OTP is current?).
+The whole wait is one Redis command: `SET key 1 EX 30 NX` writes the key only if it does not exist and gives it a 30-second life in the same step. The first request gets `OK` and may send. Every other request in those 30 seconds gets nil and is refused, whichever tab, device or script it comes from.
 
+The [Redis documentation for SET](https://redis.io/docs/latest/commands/set/) (read on 24 December 2026) defines `NX` as "Only set the key if it does not already exist" and `EX` as the expiry in seconds. Because both travel in one command, two parallel requests cannot both win, and the key cannot be left behind without an expiry. This is the conversation in `redis-cli`, with the last two commands sent three seconds after the first two:
 
+```text
+> SET otp:cooldown:+919000000001 1 EX 30 NX
+OK
+> SET otp:cooldown:+919000000001 1 EX 30 NX
+(nil)
+> TTL otp:cooldown:+919000000001
+(integer) 27
+> PTTL otp:cooldown:+919000000001
+(integer) 26941
+```
 
-## Progressive Cooldown
+`TTL` answers in whole seconds and `PTTL` in milliseconds. A missing key answers -2 and a key with no expiry answers -1. A countdown needs the millisecond figure, so the code below reads `PTTL`.
 
+Create the project first:
 
-- Resend 1: 30s.
-- Resend 2: 60s.
-- Resend 3: 120s.
-- Past resend 3: lock out, restart flow.
+```bash
+mkdir otp-resend && cd otp-resend
+npm init -y && npm pkg set type=module
+npm install express ioredis
+```
 
+Then put everything that touches Redis in one file, starting with the connection, three settings and the cooldown itself:
 
+```js
+// cooldown.js (part 1 of 3)
+import { Redis } from 'ioredis';
 
-## Server-Side Enforcement
-      
-```typescript
-async function canResend(phone: string) {
-  const k = `resend:${phone}`;
-  const count = parseInt(await redis.get(k) ?? '0');
-  const since = await redis.ttl(k);
-  const required = [30, 60, 120][count] ?? 999;
-  return since < (required - 1) ? false : true;
+export const redis = new Redis(process.env.REDIS_URL ?? 'redis://127.0.0.1:6379');
+
+export const WAITS = [30, 60, 120]; // seconds to wait after send 1, 2 and 3
+export const MAX_SENDS = 3; // OTPs to one number per window
+export const WINDOW_SECONDS = 300; // 5 minutes
+
+const cooldownKey = (phone) => `otp:cooldown:${phone}`;
+const sendsKey = (phone) => `otp:sends:${phone}`;
+
+/** Milliseconds until a key expires. PTTL answers -2 when the key is gone. */
+async function msLeft(key) {
+  const ms = await redis.pttl(key);
+  return ms > 0 ? ms : 0;
+}
+
+/**
+ * True when this call started the cooldown, false when one was already running.
+ * NX and EX travel in one command: two requests cannot both win, and the key
+ * can never be left behind without an expiry.
+ */
+async function startCooldown(phone, seconds) {
+  const reply = await redis.set(cooldownKey(phone), '1', 'EX', seconds, 'NX');
+  return reply === 'OK';
 }
 ```
 
+`startCooldown` answers true to exactly one caller per wait, and `msLeft` tells everyone else how long is left. Step 3 turns that figure into the timestamp the browser sees.
 
-## UX Patterns
+## Step 2: Lengthen each wait and cap sends per number
 
+Each send picks its wait from a short list, 30 seconds after the first code, 60 after the second and 120 after the third, and a counter that expires after 5 minutes refuses a fourth send to the same number. Together they produce this schedule:
 
-- Disabled button with countdown text.
-- Auto-focus OTP input after send.
-- Allow one-tap voice fallback after the second resend fails.
+| Send | Earliest it can happen | Wait it starts | Countdown the user sees |
+|---|---|---|---|
+| 1, the first code | 0:00 | 30 seconds | 0:30 |
+| 2, the first resend | 0:30 | 60 seconds | 1:00 |
+| 3, the second resend | 1:30 | 120 seconds, and the cap | 3:30, until the window ends at 5:00 |
+| 4 | 5:00 | 30 seconds again, the counter has expired | 0:30 |
 
+The numbers are not arbitrary. The [API reference](/docs/sms/send-sms) advises a resend timer of 30 to 60 seconds on your side, and it allows at most 3 OTPs to one mobile number in 5 minutes, after which a send answers `400 RATE_LIMIT_EXCEEDED`. Setting your own cap to the same 3 in 5 minutes means the user meets a countdown where they would otherwise meet an error. The doubling borrows from [NIST SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html), section 3.2.2 (read on 24 December 2026), which lists, as an optional throttling technique, a wait after each failed attempt that grows as the account nears its limit, with "30 seconds up to an hour" as the example range. A resend is not a failed attempt, but the same shape fits: a person whose SMS has not arrived can wait a minute, and a script cannot afford to.
 
+Add the counter and the claim to the same file:
 
-## FAQ
+```js
+// cooldown.js (part 2 of 3)
 
-Combine with [idempotency keys](/blog/idempotency-keys-otp) to handle network retries cleanly.
+// INCR and EXPIRE in one script, so the counter can never lose its expiry.
+const COUNT_SEND = `
+  local sends = redis.call('INCR', KEYS[1])
+  if sends == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+  return sends`;
 
-## Related reading
+/** Claims the right to send one OTP to this number. */
+export async function claimSend(phone) {
+  const sends = Number(await redis.get(sendsKey(phone))) || 0;
+  if (sends >= MAX_SENDS) return { allowed: false, code: 'RESEND_LIMIT_REACHED' };
 
-- [How to Rate Limit OTP Requests Properly](/blog/otp-rate-limiting-guide)
-- [OTP Bot Attacks & SMS Traffic Pumping: Detection and Defense](/blog/otp-bot-attacks-traffic-pumping)
-- [Build a Complete OTP Verification Flow](/blog/otp-verification-flow)
+  const wait = WAITS[Math.min(sends, WAITS.length - 1)];
+  if (!(await startCooldown(phone, wait))) {
+    return { allowed: false, code: 'RESEND_COOLDOWN' };
+  }
+
+  await redis.eval(COUNT_SEND, 1, sendsKey(phone), WINDOW_SECONDS);
+  return { allowed: true };
+}
+
+/** The send was refused: let the user try again at once. The attempt still counts. */
+export function releaseCooldown(phone) {
+  return redis.del(cooldownKey(phone));
+}
+
+/** The provider refused: hold this number for a fixed time. */
+export function holdCooldown(phone, seconds) {
+  return redis.set(cooldownKey(phone), '1', 'EX', seconds);
+}
+```
+
+The order matters. The count is read first to choose the wait, `SET NX` then picks one winner, and only the winner increments the count, so ten parallel requests still produce one send. The counter uses a small script because `INCR` followed by `EXPIRE` as two commands can leave a key that never expires if the process dies between them. The Redis documentation for `INCR` describes that race in its rate limiter pattern and fixes it the same way.
+
+### What an unthrottled Resend button costs
+
+Each resend is a new OTP, charged ₹0.25 once the operator confirms delivery, so Resend is the one control on your login screen that spends money on every tap.
+
+Start with honest users. Say an app completes 50,000 OTP logins a month and its Resend button has no timer. If 1 user in 5 taps it once while the first SMS is still on its way, that is 10,000 extra OTPs: 10,000 × ₹0.25 = ₹2,500 a month, on top of the ₹12,500 the logins themselves cost. Both inputs are illustrative, so put your own volume and tap rate in. A 30-second wait removes those taps, because they never reach the API.
+
+Then the ceiling when someone means harm. These rows use only the documented limits and the price:
+
+| Who is calling Resend | OTPs | Cost if every one is delivered |
+|---|---|---|
+| One number, held only by the API's cap of 3 in 5 minutes, for an hour | 12 × 3 = 36 | ₹9 |
+| The same number for 24 hours | 288 × 3 = 864 | ₹216 |
+| A script rotating 1,000 numbers for an hour | 1,000 × 36 = 36,000 | ₹9,000 |
+| A script with enough numbers to fill the send limit of 200 requests in 10 seconds, for an hour | 360 × 200 = 72,000 | ₹18,000 |
+
+The per-number wait built here does nothing for the last two rows, because a script that rotates numbers never waits on any one of them. Those need limits per IP and per device, which the [OTP rate limiting guide](/blog/otp-rate-limiting-guide) covers. The wallet is prepaid, so the loss stops at your balance, but so do your real users' logins: an empty wallet answers `400 INSUFFICIENT_BALANCE`. The [OWASP API Security Top 10](https://api-security.owasp.org/editions/2023/en/0xa4-unrestricted-resource-consumption) (API4:2023, read on 24 December 2026) uses this attack as its first example: an SMS verification call billed at $0.05, repeated by a script tens of thousands of times, costing "thousands of dollars in a matter of minutes".
+
+## Step 3: Tell the client when Resend unlocks
+
+Every answer from your send route, a success or a refusal, carries the same four fields, and the browser needs nothing else to draw the timer.
+
+| Field | Meaning |
+|---|---|
+| `serverTime` | The server's clock at the moment it answered |
+| `resendAvailableAt` | When the next send to this number will be accepted |
+| `retryAfter` | The same wait in whole seconds, also sent as the `Retry-After` header on a refusal |
+| `sendsLeft` | Sends left to this number in the current 5-minute window |
+
+Two timestamps are sent, not one, because the phone's clock may be wrong. The wait is the gap between them, and the client adds that gap to its own clock. One function computes the four fields for every route:
+
+```js
+// cooldown.js (part 3 of 3)
+
+/** When may this number be sent another OTP? Read-only, safe to call any time. */
+export async function resendState(phone) {
+  const [cooldownMs, windowMs, sent] = await Promise.all([
+    msLeft(cooldownKey(phone)),
+    msLeft(sendsKey(phone)),
+    redis.get(sendsKey(phone)),
+  ]);
+  const sends = Number(sent) || 0;
+  // After the last allowed send, the window has to end as well.
+  const waitMs = sends >= MAX_SENDS ? Math.max(cooldownMs, windowMs) : cooldownMs;
+  const now = Date.now();
+
+  return {
+    serverTime: new Date(now).toISOString(),
+    resendAvailableAt: new Date(now + waitMs).toISOString(),
+    retryAfter: Math.ceil(waitMs / 1000),
+    sendsLeft: Math.max(MAX_SENDS - sends, 0),
+  };
+}
+```
+
+The send route claims the slot before it spends anything, and a status route lets a freshly loaded page ask where the timer stands:
+
+```js
+// server.js (part 1 of 2)
+import express from 'express';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
+import {
+  redis,
+  claimSend,
+  releaseCooldown,
+  holdCooldown,
+  resendState,
+  WINDOW_SECONDS,
+} from './cooldown.js';
+
+const API = process.env.STARTMESSAGING_API_URL ?? 'https://api.startmessaging.com';
+const pendingKey = (id) => `otp:pending:${id}`;
+
+const app = express();
+app.use(express.json());
+
+/** The pending login this browser started, found by its cookie and nothing else. */
+async function pendingLogin(req) {
+  const id = req.headers.cookie?.match(/(?:^|;\s*)otp_login=([\w-]{43})(?:;|$)/)?.[1];
+  const saved = id && (await redis.get(pendingKey(id)));
+  return saved ? { id, ...JSON.parse(saved) } : null;
+}
+
+/** A resend overwrites the same record, so only the newest request can be verified. */
+async function savePendingLogin(req, res, phone, requestId) {
+  const current = await pendingLogin(req);
+  const id = current?.phone === phone ? current.id : randomBytes(32).toString('base64url');
+  await redis.set(pendingKey(id), JSON.stringify({ phone, requestId }), 'EX', WINDOW_SECONDS);
+  res.cookie('otp_login', id, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: process.env.NODE_ENV === 'production',
+    maxAge: WINDOW_SECONDS * 1000,
+  });
+}
+
+app.post('/auth/otp/send', async (req, res) => {
+  const phone = String(req.body?.phone ?? '');
+  if (!/^\+91\d{10}$/.test(phone)) {
+    return res.status(400).json({ code: 'PHONE_INVALID' });
+  }
+
+  const claim = await claimSend(phone);
+  if (!claim.allowed) {
+    const state = await resendState(phone);
+    res.set('Retry-After', String(state.retryAfter));
+    return res.status(429).json({ code: claim.code, ...state });
+  }
+
+  try {
+    const otp = await sendNewOtp(phone);
+    await savePendingLogin(req, res, phone, otp.requestId);
+    const state = await resendState(phone);
+    return res.status(201).json({ code: 'OTP_SENT', expiresAt: otp.expiresAt, ...state });
+  } catch (error) {
+    if (error.status === 400 && error.code === 'RATE_LIMIT_EXCEEDED') {
+      // The provider's own cap for this number was reached first.
+      await holdCooldown(phone, WINDOW_SECONDS);
+      const state = await resendState(phone);
+      res.set('Retry-After', String(state.retryAfter));
+      return res.status(429).json({ code: 'RESEND_LIMIT_REACHED', ...state });
+    }
+    console.error('OTP send failed:', error.status ? error.code : error.message);
+    // No answer, a 5xx, or a retry that was refused: the first SMS may have gone.
+    const unknown = error.unconfirmed || !error.status || error.status >= 500;
+    if (!unknown) await releaseCooldown(phone); // a definite refusal: nothing was sent
+    const code = unknown ? 'OTP_SEND_UNCONFIRMED' : 'OTP_SEND_FAILED';
+    return res.status(unknown ? 504 : 502).json({ code, ...(await resendState(phone)) });
+  }
+});
+
+// POST, so the phone number stays out of URLs and access logs.
+app.post('/auth/otp/status', async (req, res) => {
+  res.json(await resendState(String(req.body?.phone ?? '')));
+});
+```
+
+Five decisions in that route are worth copying. The `requestId` is stored under a random id that only this browser holds, in an HttpOnly cookie, and not under the phone number. A phone number is public, so a verify route that looked the request up by number would let a stranger post three wrong codes for someone else's number and use up the tries on their code. A refusal is a `429` with `Retry-After`, so a mobile client or a proxy understands it without reading the body. If StartMessaging itself answers `400 RATE_LIMIT_EXCEEDED`, the number is held for the full 5 minutes, because the documented error carries a code and a message but no retry time. A definite refusal, such as `OTP_SEND_FAILED` or `INSUFFICIENT_BALANCE`, releases the cooldown so the user can try again at once; that attempt still counts toward the 3, which stops a send that keeps failing from being hammered. An unknown outcome keeps the cooldown. When the API answers with a `5xx`, when the request and its one retry both time out, or the retry is refused with anything but a `400`, the SMS may have gone out, and opening Resend at once would risk a second code and a second charge. A `429` on the retry, for example, says only that the retry was refused. The 12-second timeout in Step 5 belongs to the same rule: the request, the pause and the retry end within 26 seconds, before the shortest wait of 30, so a late refusal cannot release the cooldown of the next send. The `requestId` of that attempt never reached your server, so a code from it cannot be verified here: the route answers `OTP_SEND_UNCONFIRMED` and the user asks again when the timer ends.
+
+## Step 4: Build an accessible countdown from the server's timestamp
+
+The component below is React. For Angular, the same timer is in the [Angular reactive forms tutorial](/blog/angular-sms-otp-reactive-forms).
+
+The component keeps one number, the moment Resend unlocks on this device's clock, and recomputes the seconds left from it four times a second. It never counts down from 30 by itself, which is why a refresh, a background tab or a sleeping phone cannot put it out of step with the server.
+
+```jsx
+// ResendOtp.jsx
+import { useCallback, useEffect, useId, useState } from 'react';
+
+const MESSAGES = {
+  OTP_SENT: 'A new code has been sent. Any earlier code no longer works.',
+  RESEND_COOLDOWN: 'Please wait before asking for another code.',
+  RESEND_LIMIT_REACHED: 'No more codes can be sent to this number for now.',
+  OTP_SEND_FAILED: 'We could not send the code. Please try again.',
+  OTP_SEND_UNCONFIRMED: 'We could not confirm the code was sent. You can ask again when the timer ends.',
+};
+
+function post(path, body) {
+  return fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+function clock(totalSeconds) {
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = String(totalSeconds % 60).padStart(2, '0');
+  return `${minutes}:${seconds}`;
+}
+
+export function ResendOtp({ phone }) {
+  const waitId = useId();
+  const [deadline, setDeadline] = useState(null); // ms, on this device's clock
+  const [secondsLeft, setSecondsLeft] = useState(0);
+  const [status, setStatus] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  // The wait is the gap between two server timestamps, so a wrong clock on
+  // the device cannot shorten or lengthen it.
+  const applyServerState = useCallback((state) => {
+    const waitMs = Date.parse(state.resendAvailableAt) - Date.parse(state.serverTime);
+    setDeadline(Date.now() + Math.max(waitMs, 0));
+  }, []);
+
+  // On mount, and so after every refresh, ask the server where the timer stands.
+  useEffect(() => {
+    let cancelled = false;
+    post('/auth/otp/status', { phone })
+      .then((response) => response.json())
+      .then((state) => {
+        if (!cancelled) applyServerState(state);
+      })
+      .catch(() => {
+        if (!cancelled) setDeadline(Date.now()); // let the click ask the server
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [phone, applyServerState]);
+
+  // Recompute from the deadline on every tick. Never decrement a counter:
+  // a background tab or a sleeping phone skips ticks.
+  useEffect(() => {
+    if (deadline === null) return undefined;
+    let counted = false;
+    const tick = () => {
+      const left = Math.max(Math.ceil((deadline - Date.now()) / 1000), 0);
+      setSecondsLeft(left);
+      if (left > 0) {
+        counted = true;
+      } else {
+        clearInterval(timer);
+        if (counted) setStatus('You can ask for a new code now.');
+      }
+    };
+    const timer = setInterval(tick, 250);
+    tick();
+    return () => clearInterval(timer);
+  }, [deadline]);
+
+  const blocked = busy || deadline === null || secondsLeft > 0;
+
+  async function resend() {
+    if (blocked) return; // aria-disabled does not stop the click by itself
+    setBusy(true);
+    try {
+      const response = await post('/auth/otp/send', { phone });
+      const state = await response.json();
+      if (state.resendAvailableAt) applyServerState(state);
+      setStatus(MESSAGES[state.code] ?? MESSAGES.OTP_SEND_FAILED);
+    } catch {
+      setStatus('We could not reach the server. Check your connection and try again.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div>
+      <button type="button" onClick={resend} aria-disabled={blocked} aria-describedby={waitId}>
+        Resend OTP
+      </button>
+      <span id={waitId} role="timer">
+        {secondsLeft > 0 ? ` available in ${clock(secondsLeft)}` : ''}
+      </span>
+      <p role="status">{status}</p>
+    </div>
+  );
+}
+```
+
+The markup makes four accessibility choices, each checked against MDN's ARIA reference and W3C's WCAG 2.2 Understanding documents on 24 December 2026:
+
+1. **`aria-disabled`, not `disabled`.** A natively disabled button drops out of the tab order, so a keyboard user tabbing through the form goes straight past Resend. `aria-disabled` keeps it focusable and announced as disabled, but it does not block the click, hence the early return in `resend`. Style it with the selector `button[aria-disabled="true"]`.
+2. **`role="timer"` on the countdown.** That role has an implicit `aria-live` value of `off`, so a screen reader does not read out every tick. `aria-describedby` ties it to the button, so the time left is read whenever the button gets focus.
+3. **`role="status"` for two announcements only.** "A new code has been sent" and "You can ask for a new code now" go into a polite live region and are spoken without moving focus, which is what WCAG success criterion 4.1.3 Status Messages asks for.
+4. **Expiry is never a dead end.** WCAG 2.2.1 Timing Adjustable is about deadlines the content sets. The wait before Resend is not one, but the code's 5-minute life is, and W3C's Understanding document names time-limited two-factor tokens as a security limit that can be considered essential. Your part is to keep Resend reachable from the keyboard and to state the expiry in text.
+
+The `phone` prop should come from your pending-login session, or from `sessionStorage` in a small app, so that it is still there after the refresh. The browser sends the `otp_login` cookie by itself when the page and the API share an origin. If they do not, add `credentials: 'include'` to the `fetch` call and allow credentials in your CORS settings.
+
+## Step 5: Send a new OTP on Resend and retire the old code
+
+Resend sends a brand-new OTP under a new `X-Idempotency-Key`, stores the new `requestId` over the old one in the pending login, and from that moment your server verifies only the newest request. This route is the resend branch of a [complete OTP verification flow](/blog/otp-verification-flow), and it is where two different things called "sending again" must be kept apart.
+
+A retry repeats the same OTP after a timeout, with the same [idempotency key](/blog/idempotency-keys-otp), and cannot send twice. A resend is the user asking for another code. The API reference is explicit: "When your user presses "Resend", that is a new OTP: use a new key." Reuse the key and the API returns the first response again with `Idempotent-Replayed: true` and sends nothing, so the button appears to work and no SMS arrives. Each new send answers `201 Created` in this shape, copied from the API reference:
+
+```json
+{
+  "success": true,
+  "statusCode": 201,
+  "requestId": "req_fe3d7ab51f4a40be",
+  "timestamp": "2026-12-22T10:56:59.898Z",
+  "data": {
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "expiresAt": "2026-12-22T11:01:59.894Z",
+    "attemptsLeft": 3,
+    "messageId": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+    "status": "sent",
+    "phoneNumber": "+919876543210",
+    "createdAt": "2026-12-22T10:56:59.894Z"
+  }
+}
+```
+
+`data.requestId`, next to the phone number it belongs to, is all your server has to remember. The API reference describes each request on its own terms, valid for 5 minutes, 3 tries, single use, and does not say that a new send cancels an earlier one, so do not count on that. Retire the old code yourself: Step 3 writes the newest `requestId` over the previous one, and the verify route below reads nothing else. It finds that record by the `otp_login` cookie and ignores any phone number in the request, so only the browser that asked for a code can spend its 3 tries. This matches the OWASP Multifactor Authentication Cheat Sheet (read on 24 December 2026): "On "resend", generate a new OTP and overwrite the old record."
+
+```js
+// server.js (part 2 of 2)
+
+async function callApi(path, body, idempotencyKey) {
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-API-Key': process.env.STARTMESSAGING_API_KEY,
+  };
+  if (idempotencyKey) headers['X-Idempotency-Key'] = idempotencyKey;
+
+  const response = await fetch(`${API}${path}`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(12_000), // 12 + 2 + 12 seconds ends before the shortest wait
+  });
+  const result = await response.json();
+  if (!response.ok) {
+    const error = new Error(result.error.code);
+    error.status = response.status;
+    error.code = result.error.code;
+    error.details = result.error.details;
+    throw error;
+  }
+  return result.data;
+}
+
+/** One OTP, one key. A retry reuses the key; a resend never does. */
+async function sendNewOtp(phone) {
+  const idempotencyKey = randomUUID();
+  try {
+    return await callApi('/otp/send', { phoneNumber: phone }, idempotencyKey);
+  } catch (error) {
+    if (error.status) throw error; // the API answered; repeating will not help
+    await sleep(2_000); // timeout or network error: we cannot know if the SMS went
+    try {
+      return await callApi('/otp/send', { phoneNumber: phone }, idempotencyKey);
+    } catch (retryError) {
+      // A 401, 403, 409 or 429 refuses the retry. It says nothing about the first request.
+      if (retryError.status !== 400) retryError.unconfirmed = true;
+      throw retryError;
+    }
+  }
+}
+
+app.post('/auth/otp/verify', async (req, res) => {
+  // From the cookie. A phone number in the body is ignored.
+  const login = await pendingLogin(req);
+  if (!login) return res.status(410).json({ code: 'OTP_EXPIRED' });
+
+  try {
+    const otpCode = String(req.body?.code ?? '');
+    await callApi('/otp/verify', { requestId: login.requestId, otpCode });
+  } catch (error) {
+    if (!error.status) throw error;
+    return res
+      .status(error.status)
+      .json({ code: error.code, attemptsLeft: error.details?.attemptsLeft });
+  }
+
+  await redis.del(pendingKey(login.id)); // used: this code is finished
+  res.clearCookie('otp_login');
+  // Create the session for login.phone here, with a new session id.
+  return res.json({ verified: true });
+});
+
+app.listen(Number(process.env.PORT ?? 3001));
+```
+
+A user who types the code from the first SMS after tapping Resend is now checked against the newest request, gets `OTP_INVALID`, and has used one of that request's 3 tries. That is why the status message in Step 4 says the earlier code no longer works. Once `verified` is true, what you do with the result belongs to [session management after OTP verification](/blog/otp-session-management-best-practices).
+
+## Run it and check the result
+
+Start Redis and the server, then send to the same number twice: the first call answers 201 and the second answers 429 with `Retry-After: 30`. The two cookie options make `curl` keep the pending-login cookie as a browser would.
+
+```bash
+export STARTMESSAGING_API_KEY=sm_live_your_api_key_here
+node server.js
+
+curl -i -c cookies.txt -b cookies.txt -X POST http://localhost:3001/auth/otp/send \
+  -H "Content-Type: application/json" \
+  -d '{"phone":"+919876543210"}'
+
+# with the code from the SMS in place of 123456
+curl -c cookies.txt -b cookies.txt -X POST http://localhost:3001/auth/otp/verify \
+  -H "Content-Type: application/json" \
+  -d '{"code":"123456"}'
+```
+
+The answers below are your own route's, not StartMessaging's. They come from a run on 25 December 2026 with Node.js 26.4, Express 5.3, ioredis 6.2 and Valkey 9.1, with `STARTMESSAGING_API_URL` pointed at a local stub that returns the documented response. The code was not run against the live API, where a delivered send to your own number costs ₹0.25. Both server files pass `node --check`, and the component was exercised under jsdom with React 19.3.
+
+```text
+HTTP/1.1 201 Created
+Set-Cookie: otp_login=YIFxGekFJlJKGDtQSPkUytBfsIyQx7wwAAJbvlXSBxA; Max-Age=300; Path=/; Expires=Fri, 25 Dec 2026 11:37:41 GMT; HttpOnly; SameSite=Lax
+{"code":"OTP_SENT","expiresAt":"2026-12-25T11:37:41.863Z","serverTime":"2026-12-25T11:32:41.869Z","resendAvailableAt":"2026-12-25T11:33:11.847Z","retryAfter":30,"sendsLeft":2}
+
+HTTP/1.1 429 Too Many Requests
+Retry-After: 30
+{"code":"RESEND_COOLDOWN","serverTime":"2026-12-25T11:32:41.888Z","resendAvailableAt":"2026-12-25T11:33:11.847Z","retryAfter":30,"sendsLeft":2}
+```
+
+Then walk the rest of the schedule:
+
+1. Wait out the 30 seconds and send again. `retryAfter` is now 60 and `sendsLeft` is 1.
+2. Send a third time a minute later. In the test run that was 92 seconds after the first send, and the answer carried `"retryAfter":209,"sendsLeft":0`: the wait runs to the end of the 5-minute window, not for 120 seconds.
+3. Send once more straight away. The answer is 429 with `RESEND_LIMIT_REACHED`.
+4. Fire ten sends at a fresh number in parallel. The test run returned one 201 and nine 429s.
+5. Post wrong codes for the same number without the cookie. Each one answered 410 in the test run, and the browser that held the cookie still had all 3 tries.
+6. Make the first request hang after the SMS has gone, and refuse the retry with a `429`. In the test run the route answered `OTP_SEND_UNCONFIRMED` after 14 seconds, an immediate Resend got a 429, and one SMS had gone out. The result was the same with a retry refused by a `401`, `403`, `409` or `500`.
+7. Load the page with the component, refresh in the middle of a countdown, and confirm it resumes from the server's figure. Set the device clock an hour wrong and confirm nothing changes.
+
+### Problems you will hit
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| The countdown restarts at 0:30 after a refresh | The timer is a counter in component state | Ask the status route on mount and count from its answer (Step 4) |
+| The button enables, and the click still gets a 429 | The wait was rounded to whole seconds, or computed from the device clock | Build `resendAvailableAt` from `PTTL`, and apply the body of a 429 the same way as a 201 |
+| A number is blocked forever | A key lost its expiry (`TTL` answers -1) because `SETNX` then `EXPIRE`, or `INCR` then `EXPIRE`, ran as two commands | Use `SET ... EX ... NX` and the counter script, then delete the stuck key |
+| One tap sends two SMS | The route checks with `EXISTS` and writes afterwards, so parallel requests both pass | Let `SET NX` pick the single winner (Step 1) |
+| Resend answers 201 but no SMS arrives | The old idempotency key was reused, so the API replayed the first response | Create a new key for every OTP (Step 5) |
+| Users see `RESEND_LIMIT_REACHED` earlier than your schedule allows | Other sends to that number also count toward the API's limit of 3 OTPs to one mobile number in 5 minutes | Nothing to add: the `400` branch in Step 3 already holds the number for 5 minutes and returns the countdown |
+| An SMS arrives after the screen said the send was not confirmed, and its code is rejected | The request timed out and its retry timed out or was refused, so the SMS went out but its `requestId` never reached your server | Keep the cooldown when the outcome is unknown and release it only on a definite refusal (Step 3); the user asks again when the timer ends |
+| Every verify answers 410 `OTP_EXPIRED`, even with the right code | The `otp_login` cookie did not come back: the page is on another origin, or `NODE_ENV=production` marks it `Secure` and the page is on plain HTTP | Send credentials with `fetch`, and use HTTPS outside development |
+| A screen reader reads the timer every second | The countdown sits inside a polite live region | Keep ticks in `role="timer"` and announcements in `role="status"` |
+
+## Going to production
+
+Before real traffic, add the limits this tutorial leaves out, per IP, per day and per wrong code, and decide what happens when Redis is unavailable.
+
+**Cap sends per day.** Three sends every 5 minutes is still 864 a day to one number, or ₹216 if all are delivered. A second counter with a 24-hour expiry and a cap of 10 brings that to 10 × ₹0.25 = ₹2.50.
+
+**Count wrong codes across resends.** Every OTP allows 3 tries, so a window of 3 sends hands out 9 guesses, and a full day of windows hands out 288 × 9 = 2,592 guesses. Against a 6-digit code that is 2,592 in 1,000,000, about a 0.26% chance of a hit on one number. NIST SP 800-63B, section 3.1.3.2, is blunt about it: "Generating a new authentication secret SHALL NOT reset the failed authentication count." Keep your own counter of wrong codes per number that a resend does not clear. The guide to [OTP expiry and attempt limits](/blog/otp-expiry-attempt-limits) has the [lockout](/blog/otp-failed-attempt-lockout-strategies) schedules.
+
+**Fail closed.** If Redis is down, `claimSend` throws and the route answers 500 without sending. That is the right default, because failing open turns Resend back into the unthrottled button from Step 2.
+
+**Read the number from the pending login where you can.** The verify route already does. The status route still takes a raw phone number, so the countdown also works for a browser that lost its cookie, and that lets a visitor ask whether a code was sent to someone else's number in the last few minutes. If that matters to you, answer it from the pending login instead.
+
+**Anyone can use up a number's three sends.** The cap is per number, so a stranger who types it makes its owner wait for the window to end. Per-IP limits and a bot check make that rare; a second way to log in covers the person it happens to.
+
+**Give the user somewhere to go at zero.** When `sendsLeft` reaches 0 the countdown can show more than three minutes. Store `data.messageId` from each send and check it with `GET /messages/:id` first, since there are no delivery webhooks on the SMS API, and offer a second channel if the messages failed; the [SMS OTP and email fallback architecture](/blog/sms-otp-email-fallback-architecture) shows one way. Poll `GET /wallet/balance` as well and alert on `otpsRemaining`: OWASP's advice for any integration billed per request is a spending limit or, failing that, a billing alert.
+
+## Frequently Asked Questions
+
+**Q: How long should an OTP resend timer be?**
+
+A: Start at 30 seconds and lengthen it on each resend: 30, 60, then 120 seconds works well. The StartMessaging API reference advises 30 to 60 seconds, and NIST's example range for increasing waits is 30 seconds up to an hour. Cap the total as well, at 3 codes per number in 5 minutes.
+
+**Q: Is disabling the Resend button for 30 seconds in JavaScript enough?**
+
+A: No. A timer that lives only in the browser resets on refresh and does nothing against a second tab or a direct call to your endpoint. Enforce the wait on the server with a Redis key written by `SET ... EX 30 NX`, and let the button display what the server decided.
+
+**Q: How do I keep the resend countdown running after a page refresh?**
+
+A: Do not store the countdown in component state. Have the server return the time Resend unlocks along with its own current time, and ask a status route for both when the page loads. The remaining wait is the gap between the two timestamps, so it is right after a refresh and on a device whose clock is wrong.
+
+**Q: Should the old OTP still work after the user taps Resend?**
+
+A: No. Keep one request id per pending login on your server, overwrite it on every send and verify only against it, so the earlier code stops working the moment a new one goes out. Tell the user so in the resend message, because typing the old code uses one of the new code's 3 tries.
+
+**Q: Does every resend cost money?**
+
+A: Yes, when it is delivered. On StartMessaging each resend is a new OTP at ₹0.25, charged when the operator confirms delivery, and a failed message is not charged. A retry of the same OTP with the same idempotency key is different: it returns the first response, sends no SMS and costs nothing.
+
+---
+
+Next, put a per-IP limit in front of the send route and the daily cap behind it, then try the flow on your own number: [create an account and send your first OTP](https://app.startmessaging.com/register).

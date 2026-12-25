@@ -1,90 +1,467 @@
 ---
-title: "How to Test OTP Locally Without SMS Costs"
-description: "Free patterns to test your OTP integration end to end without burning SMS credits: sandbox modes, mock providers, local catch-all servers, and CI strategies."
+title: "How to Test OTP Locally Without SMS Costs: Use a Local Stub"
+description: "Test OTP locally without sending an SMS: a small Node.js stub of the send and verify API, phone numbers that trigger each error, and six automated tests."
 publishedAt: "2026-05-18"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "test otp locally"
+  - "test otp without sms"
   - "mock otp api"
+  - "otp stub server"
   - "sandbox otp"
   - "test sms without cost"
   - "free otp testing"
+  - "otp integration test"
 relatedSlugs:
   - "testing-otp-flows-staging-sandboxes"
   - "send-otp-nodejs"
   - "idempotency-keys-otp"
+  - "load-testing-otp-endpoints-k6-locust"
 featured: false
+summary: "To test an OTP flow for free, run a stub: a small local server that answers like the OTP API but sends nothing. Your app needs one change, a base URL read from the environment. The stub prints each code in the terminal, fails on request for chosen phone numbers and moves its own clock, so expiry takes a millisecond to test."
 ---
 
+To test OTP locally without SMS costs, run a small server on your own machine that answers like the OTP API, and point your app at it with one environment variable. No SMS leaves your laptop, nothing is charged, and the code appears in your terminal where you can read it.
 
-Testing OTP integrations end-to-end without burning the wallet is
-        easy with the right pattern. This guide covers the three main
-        approaches.
+You need the stub because the StartMessaging [OTP API](/otp-api) has no sandbox: our docs describe no test mode, test key or magic number. A send with a real key texts a real phone and costs ₹0.25 when it is delivered. This guide is for a developer building or changing a login screen. It gives you the stub (one file, no packages), the numbers that make it fail on purpose, and six automated tests. Allow about 20 minutes. You need Node.js 18 or newer for the stub, and your app can be in any language.
 
+## Why not test with real messages?
 
-## Options Overview
+Money is the smaller reason. The bigger ones are that real messages are slow, limited and hard to make fail.
 
+- **The per-number limit stops you first.** The API sends at most 3 OTPs to one number in 5 minutes, then answers `400 RATE_LIMIT_EXCEEDED`. If your tests all use your own phone, the fourth one fails.
+- **You cannot order a failure.** A lost answer, an empty wallet or an SMS that never arrives are the cases your code gets wrong, and none of them happens when you ask.
+- **Expiry takes 5 minutes.** Nobody waits that long in a test, so it goes untested.
+- **A made-up number may be somebody's phone.** Type `+91` and ten digits, and a stranger may get your test code.
+- **It adds up.** Say a test run sends 40 OTPs and runs 30 times a day: 40 × 30 × ₹0.25 = ₹300 a day if every one is delivered.
 
-- Sandbox key — provider simulates delivery.
-- Mock provider — local HTTP service that mimics the API.
-- Fixed test phone — real OTPs sent to one staging number.
+A stub fixes all five. It cannot tell you whether an SMS reaches a phone, and the last section covers that part.
 
+## Step 1: put the API address in one setting
 
+Your app must read the address of the OTP API from the environment, and it should refuse to start when that setting is missing. If a missing setting falls back to the live address, one forgotten variable on a new laptop is enough to text a stranger.
 
-## Provider Sandbox Mode
+This client does both. If you already have one, copy the two checks at the top.
 
-Most providers ship a sandbox key. With 
-        [StartMessaging](/dlt-free-otp), sandbox mode
-        accepts any phone number and verifies any OTP code marked as the
-        test code.
+```javascript
+// otp-client.mjs: the only file that knows where the OTP API is. Node.js 18 or newer, no packages.
+import { randomUUID } from 'node:crypto';
 
+const LIVE_HOST = 'api.startmessaging.com';
+const address = process.env.STARTMESSAGING_BASE_URL;
 
-## Mock Provider
-      
-```typescript
-// tests/mock-sm.ts
-import { rest } from 'msw';
-export const handlers = [
-  rest.post('https://api.startmessaging.com/otp/send', (req, res, ctx) =>
-    res(ctx.status(201), ctx.json({
-      success: true,
-      statusCode: 201,
-      requestId: 'req_mock',
-      data: { otpRequestId: 'mock_otp_123', messageId: 'mock_msg_123', status: 'queued' },
-    }))
-  ),
-  rest.post('https://api.startmessaging.com/otp/verify', (req, res, ctx) =>
-    res(ctx.json({ success: true, statusCode: 200, data: { verified: true }}))
-  ),
-];
+// No default, on purpose. A missing setting must stop the app, not text a stranger.
+if (!address) throw new Error('STARTMESSAGING_BASE_URL is not set');
+// URL lower-cases the host and drops spaces and a trailing slash, so no spelling gets past the check.
+const { origin: BASE_URL, hostname } = new URL(address);
+const isLive = hostname.replace(/\.$/, '') === LIVE_HOST;
+if (isLive && process.env.NODE_ENV !== 'production' && process.env.ALLOW_REAL_SMS !== 'yes') {
+  throw new Error('Refusing to use the live OTP API outside production. Set ALLOW_REAL_SMS=yes to do it anyway.');
+}
+
+async function call(method, path, body, headers = {}) {
+  const res = await fetch(`${BASE_URL}${path}`, {
+    method,
+    headers: { 'Content-Type': 'application/json', 'X-API-Key': process.env.STARTMESSAGING_API_KEY, ...headers },
+    body: body && JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const json = await res.json();
+  if (res.ok) return json.data;
+  throw Object.assign(new Error(json.error.code), {
+    status: res.status,
+    apiCode: json.error.code,
+    attemptsLeft: json.error.details?.attemptsLeft,
+  });
+}
+
+/** Sends one OTP. The key is made once, so the retry after a lost answer cannot text twice. */
+export async function sendOtp(phoneNumber) {
+  const headers = { 'X-Idempotency-Key': randomUUID() };
+  try {
+    return await call('POST', '/otp/send', { phoneNumber }, headers);
+  } catch (error) {
+    if (error.status) throw error; // the API answered, so there is nothing to retry
+    return call('POST', '/otp/send', { phoneNumber }, headers);
+  }
+}
+
+export const verifyOtp = (requestId, otpCode) => call('POST', '/otp/verify', { requestId, otpCode });
+export const getMessage = (messageId) => call('GET', `/messages/${messageId}`);
 ```
 
+The second check is a safety catch. With the live address and no `NODE_ENV=production`, the module stops unless you also set `ALLOW_REAL_SMS=yes`. It compares the host name after `new URL()` has parsed the address, so capital letters, a stray space, `http://` or a trailing slash make no difference. We loaded the module with 11 spellings of the live address: outside production every one printed `Refusing to use the live OTP API outside production`, and with `NODE_ENV=production` the module loaded.
 
-## Fixed Test Phones
+The retry in `sendOtp` matters for the tests below. When the answer to a send is lost, the function repeats the request with the same [idempotency key](/blog/idempotency-keys-otp), so the user cannot get two codes.
 
-Designate one phone you control as the staging recipient. Real OTPs
-        delivered, manual entry. Fine for human tests, painful in CI.
+## Step 2: run the stub
 
+Save this file next to your client. It follows the rules in the [API reference](/docs/sms/send-sms): the same paths, response fields, error codes and HTTP statuses, 3 tries, 5 minutes, single use, 3 sends per number and idempotent replay. It takes codes as strings only, as the reference lists them, and answers `VALIDATION_ERROR` to a number, because a code such as 012345 loses its first digit when it is sent as a number.
 
-## CI Strategy
+```javascript
+// otp-stub.mjs: a local stand-in for api.startmessaging.com. It sends nothing.
+// Node.js 18 or newer, no packages. Run it with: node otp-stub.mjs
+import { createServer } from 'node:http';
+import { randomInt, randomUUID } from 'node:crypto';
 
+const MINUTE = 60_000;
+const DELIVERY_MS = 3_000; // "sent" turns into the final status after this long
+const otps = new Map(); // data.requestId -> one OTP
+const keys = new Map(); // idempotency key -> { fingerprint, body }
+const sendTimes = new Map(); // phone number -> times of recent sends
+let clockOffset = 0; // moved forward by POST /_stub/advance
+const now = () => Date.now() + clockOffset;
 
-- Use mock provider in unit / integration tests.
-- Use sandbox key in nightly e2e.
-- Real provider only in pre-prod staging environment.
+// Our own convention: the last four digits of the number choose what happens.
+// The live API has nothing like this. There, every one of these is an ordinary number.
+const SCENARIOS = {
+  '0001': 'send-failed',
+  '0002': 'no-balance',
+  '0003': 'too-fast',
+  '0004': 'lost-answer',
+  '0005': 'not-delivered',
+};
 
+// The reference lists these fields as strings. A code sent as a number would lose a leading zero.
+const isText = (value, pattern) => typeof value === 'string' && pattern.test(value);
 
+class ApiError extends Error {
+  constructor(status, code, details, headers) {
+    super(code);
+    Object.assign(this, { status, code, details, headers });
+  }
+}
 
-## FAQ
+function sendOtp(req, body) {
+  const phone = body.phoneNumber;
+  const ownCode = body.variables?.otp;
+  if (!isText(phone, /^\+91[6-9]\d{9}$/)) throw new ApiError(400, 'VALIDATION_ERROR');
+  if (body.variables !== undefined && !isText(ownCode, /^\d{4,6}$/)) throw new ApiError(400, 'VALIDATION_ERROR');
 
-For the broader staging story see 
-        [OTP testing in staging guide](/blog/testing-otp-flows-staging-sandboxes)
-        .
+  // Same key, same request: the first answer again. Same key, other request: a conflict.
+  const key = req.headers['x-idempotency-key'] ?? body.idempotencyKey;
+  const fingerprint = JSON.stringify([phone, ownCode]);
+  const seen = key && keys.get(key);
+  if (seen && seen.fingerprint !== fingerprint) throw new ApiError(409, 'IDEMPOTENCY_CONFLICT');
+  if (seen) return { status: 201, body: seen.body, headers: { 'Idempotent-Replayed': 'true' } };
 
-## Related reading
+  const scenario = SCENARIOS[phone.slice(-4)];
+  if (scenario === 'send-failed') throw new ApiError(400, 'OTP_SEND_FAILED');
+  if (scenario === 'no-balance') throw new ApiError(400, 'INSUFFICIENT_BALANCE');
+  if (scenario === 'too-fast') throw new ApiError(429, 'RATE_LIMIT_EXCEEDED', undefined, { 'Retry-After': '2' });
 
-- [How to Send and Verify OTP in Node.js: India Guide (2026)](/blog/send-otp-nodejs)
-- [Idempotency Keys in OTP APIs Explained](/blog/idempotency-keys-otp)
+  const recent = (sendTimes.get(phone) ?? []).filter((time) => time > now() - 5 * MINUTE);
+  if (recent.length >= 3) throw new ApiError(400, 'RATE_LIMIT_EXCEEDED');
+  sendTimes.set(phone, [...recent, now()]);
+
+  const otp = {
+    phone,
+    scenario,
+    requestId: randomUUID(),
+    messageId: randomUUID(),
+    code: ownCode ?? String(randomInt(0, 1_000_000)).padStart(6, '0'),
+    createdAt: now(),
+    attemptsLeft: 3,
+    verified: false,
+  };
+  otps.set(otp.requestId, otp);
+  console.log(`[stub] ${phone} would receive: Your OTP is ${otp.code}.`);
+
+  const answer = envelope(201, {
+    requestId: otp.requestId,
+    expiresAt: new Date(otp.createdAt + 5 * MINUTE).toISOString(),
+    attemptsLeft: 3,
+    messageId: otp.messageId,
+    status: 'sent',
+    phoneNumber: phone,
+    createdAt: new Date(otp.createdAt).toISOString(),
+  });
+  if (key) keys.set(key, { fingerprint, body: answer });
+  return { status: 201, body: answer, drop: scenario === 'lost-answer' };
+}
+
+function verifyOtp(body) {
+  if (!isText(body.requestId, /^[0-9a-f-]{36}$/i) || !isText(body.otpCode, /^\d{4,6}$/)) {
+    throw new ApiError(400, 'VALIDATION_ERROR');
+  }
+  const otp = otps.get(body.requestId);
+  if (!otp) throw new ApiError(404, 'NOT_FOUND');
+  if (otp.verified) throw new ApiError(409, 'OTP_ALREADY_VERIFIED');
+  if (otp.attemptsLeft === 0) throw new ApiError(400, 'OTP_ATTEMPTS_EXCEEDED');
+  if (now() > otp.createdAt + 5 * MINUTE) throw new ApiError(410, 'OTP_EXPIRED');
+  otp.attemptsLeft -= 1; // the try is spent before the compare
+  if (body.otpCode !== otp.code) {
+    throw new ApiError(400, 'OTP_INVALID', { attemptsLeft: otp.attemptsLeft });
+  }
+  otp.verified = true;
+  const verifiedAt = new Date(now()).toISOString();
+  return envelope(200, { verified: true, requestId: otp.requestId, phoneNumber: otp.phone, verifiedAt });
+}
+
+function readMessage(id) {
+  const otp = [...otps.values()].find((entry) => entry.messageId === id);
+  if (!otp) throw new ApiError(404, 'NOT_FOUND');
+  const settled = now() >= otp.createdAt + DELIVERY_MS;
+  const failed = otp.scenario === 'not-delivered';
+  const delivered = settled && !failed;
+  return envelope(200, {
+    id,
+    phoneNumber: otp.phone,
+    status: !settled ? 'sent' : failed ? 'failed' : 'delivered',
+    failureReason: settled && failed ? 'made up by the stub' : null,
+    createdAt: new Date(otp.createdAt).toISOString(),
+    deliveredAt: delivered ? new Date(otp.createdAt + DELIVERY_MS).toISOString() : null,
+  });
+}
+
+const envelope = (statusCode, data, error) => ({
+  success: !error,
+  statusCode,
+  requestId: randomUUID(),
+  timestamp: new Date(now()).toISOString(),
+  data,
+  error,
+});
+
+async function readJson(req) {
+  let text = '';
+  for await (const chunk of req) text += chunk;
+  return text ? JSON.parse(text) : {};
+}
+
+async function route(req) {
+  const { pathname, searchParams } = new URL(req.url, 'http://stub');
+
+  // Two helpers for tests. They exist here only, not on the live API.
+  if (pathname === '/_stub/code') {
+    const last = [...otps.values()].filter((otp) => otp.phone === searchParams.get('phone')).at(-1);
+    return { status: last ? 200 : 404, body: { code: last?.code } };
+  }
+  if (pathname === '/_stub/advance') {
+    clockOffset += Number(searchParams.get('seconds')) * 1000;
+    return { status: 200, body: { now: new Date(now()).toISOString() } };
+  }
+
+  if (!req.headers['x-api-key']) throw new ApiError(401, 'UNAUTHORIZED');
+  if (req.method === 'POST' && pathname === '/otp/send') return sendOtp(req, await readJson(req));
+  if (req.method === 'POST' && pathname === '/otp/verify') {
+    return { status: 200, body: verifyOtp(await readJson(req)) };
+  }
+  if (req.method === 'GET' && pathname.startsWith('/messages/')) {
+    return { status: 200, body: readMessage(pathname.slice('/messages/'.length)) };
+  }
+  throw new ApiError(404, 'NOT_FOUND');
+}
+
+export const stub = createServer(async (req, res) => {
+  let answer;
+  try {
+    answer = await route(req);
+  } catch (error) {
+    const { status = 400, code = 'VALIDATION_ERROR', details, headers } = error;
+    const body = envelope(status, undefined, { code, message: `Stub: ${code}`, details });
+    answer = { status, body, headers };
+  }
+  if (answer.drop) return req.socket.destroy(); // the OTP exists, but the caller never hears so
+  res.writeHead(answer.status, { 'Content-Type': 'application/json', ...answer.headers });
+  res.end(JSON.stringify(answer.body));
+});
+
+// 127.0.0.1 only: nobody else on the network can reach it.
+const port = Number(process.env.STUB_PORT ?? 4010);
+stub.listen(port, '127.0.0.1', () => console.log(`[stub] http://127.0.0.1:${port}`));
+```
+
+Start it in one terminal, and start your app in another with the address changed:
+
+```bash
+node otp-stub.mjs
+
+# in a second terminal
+export STARTMESSAGING_BASE_URL=http://127.0.0.1:4010
+export STARTMESSAGING_API_KEY=sm_live_stub
+npm start   # or however you start your app
+```
+
+Ask for a code in your app's own login screen. The stub prints what the user would have received, and you type that code in:
+
+```text
+[stub] http://127.0.0.1:4010
+[stub] +919876543210 would receive: Your OTP is 115932.
+```
+
+The stub accepts any API key, so a real key never has to be on the machine. It listens on `127.0.0.1` only, which keeps it off your office network.
+
+An app in Python, PHP, Java or Go works the same way, because the stub is plain HTTP and JSON. Read `STARTMESSAGING_BASE_URL` where the live address is written today and put it in front of `/otp/send` and `/otp/verify`.
+
+## Step 3: make it fail on purpose
+
+The last four digits of the phone number choose what the stub does. This is our own convention, written in the `SCENARIOS` table of the file. The live API has nothing like it and treats all of these as ordinary numbers.
+
+| Number | What the stub does | What your app should do |
+|---|---|---|
+| `+919000000001` | `400 OTP_SEND_FAILED` | Say the code could not be sent and let the user try again |
+| `+919000000002` | `400 INSUFFICIENT_BALANCE` | Show a general error, and alert whoever tops up the wallet |
+| `+919000000003` | `429 RATE_LIMIT_EXCEEDED` with `Retry-After: 2` | Wait for the time given. This limit is about your server, not the user |
+| `+919000000004` | Creates the OTP, then drops the connection | Repeat with the same idempotency key and carry on |
+| `+919000000005` | Accepts the send, and the message becomes `failed` 3 seconds later | Offer a resend or another way in |
+| Any other number | Sends normally, 3 times in 5 minutes | On the fourth, `400 RATE_LIMIT_EXCEEDED`: tell the user to wait |
+
+Type each one into your login screen once and read what the user would see. Two mistakes turn up often. The first is one message, "Something went wrong", for every case, so a user who only had to wait keeps tapping. The second is treating the two `RATE_LIMIT_EXCEEDED` answers as the same thing, when `400` means this number must wait and `429` means your whole server is calling too fast.
+
+You can also try a number from the terminal, without your app:
+
+```bash
+curl -i -X POST http://127.0.0.1:4010/otp/send \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_stub" \
+  -d '{"phoneNumber": "+919000000003"}'
+```
+
+That one printed `HTTP/1.1 429 Too Many Requests` and `Retry-After: 2`, followed by an error body in the shape the reference shows.
+
+## Step 4: turn the checks into automated tests
+
+Six short tests cover the rules that login code most often breaks: single use, the 3 tries, expiry, the per-number limit, a lost answer and a failed message. They use the test runner built into Node.js, so there is nothing to install.
+
+The stub has two helpers for this. `/_stub/code` returns the last code for a number, and `/_stub/advance` moves the stub's clock forward, so five minutes pass at once.
+
+```javascript
+// otp.test.mjs: node:test starts the stub in the same process and closes it at the end.
+import assert from 'node:assert/strict';
+import { after, test } from 'node:test';
+import { stub } from './otp-stub.mjs';
+import { getMessage, sendOtp, verifyOtp } from './otp-client.mjs';
+
+const STUB = new URL(process.env.STARTMESSAGING_BASE_URL).origin;
+const helper = (path) => fetch(`${STUB}/_stub/${path}`, { method: 'POST' }).then((res) => res.json());
+const codeFor = async (phone) => (await helper(`code?phone=${encodeURIComponent(phone)}`)).code;
+const advance = (seconds) => helper(`advance?seconds=${seconds}`);
+const wrong = (code) => (code === '000000' ? '111111' : '000000');
+
+after(() => stub.close());
+
+test('the right code works once', async () => {
+  const phone = '+919000000101';
+  const { requestId } = await sendOtp(phone);
+  const code = await codeFor(phone);
+  assert.equal((await verifyOtp(requestId, code)).phoneNumber, phone);
+  await assert.rejects(verifyOtp(requestId, code), { apiCode: 'OTP_ALREADY_VERIFIED' });
+});
+
+test('three wrong codes close the request, even for the right one', async () => {
+  const phone = '+919000000102';
+  const { requestId } = await sendOtp(phone);
+  const code = await codeFor(phone);
+  for (const attemptsLeft of [2, 1, 0]) {
+    await assert.rejects(verifyOtp(requestId, wrong(code)), { apiCode: 'OTP_INVALID', attemptsLeft });
+  }
+  await assert.rejects(verifyOtp(requestId, code), { apiCode: 'OTP_ATTEMPTS_EXCEEDED' });
+});
+
+test('a code dies after five minutes', async () => {
+  const phone = '+919000000103';
+  const { requestId } = await sendOtp(phone);
+  const code = await codeFor(phone);
+  await advance(301);
+  await assert.rejects(verifyOtp(requestId, code), { status: 410, apiCode: 'OTP_EXPIRED' });
+});
+
+test('a fourth OTP to one number in five minutes is refused with 400', async () => {
+  const phone = '+919000000104';
+  for (let i = 0; i < 3; i += 1) await sendOtp(phone);
+  await assert.rejects(sendOtp(phone), { status: 400, apiCode: 'RATE_LIMIT_EXCEEDED' });
+});
+
+test('a lost answer is retried without a second OTP', async () => {
+  const phone = '+919000000004'; // the stub drops the connection on the first try
+  const { requestId } = await sendOtp(phone);
+  // On a new key the retry would be a second OTP, dropped again, and sendOtp would have thrown.
+  assert.equal((await verifyOtp(requestId, await codeFor(phone))).verified, true);
+});
+
+test('an SMS that never arrives ends as failed', async () => {
+  const { messageId } = await sendOtp('+919000000005');
+  assert.equal((await getMessage(messageId)).status, 'sent');
+  await advance(4);
+  assert.equal((await getMessage(messageId)).status, 'failed');
+});
+```
+
+Run it with the address pointing at the stub, which the test file starts by itself:
+
+```bash
+export STARTMESSAGING_BASE_URL=http://127.0.0.1:4010
+export STARTMESSAGING_API_KEY=sm_live_stub
+node --test
+```
+
+All six pass, in under 0.2 seconds here:
+
+```text
+✔ the right code works once (27.343792ms)
+✔ three wrong codes close the request, even for the right one (12.625083ms)
+✔ a code dies after five minutes (7.367875ms)
+✔ a fourth OTP to one number in five minutes is refused with 400 (7.993875ms)
+✔ a lost answer is retried without a second OTP (8.188ms)
+✔ an SMS that never arrives ends as failed (6.77475ms)
+```
+
+A test that cannot fail proves nothing, so break the code once and watch. We changed the retry in `sendOtp` to use a new idempotency key, and the fifth test failed while the other five still passed. Put the key back and all six pass again.
+
+These tests call the client directly. Add a second set that calls your own login routes, because the mistakes with real consequences sit there. Three are worth writing first:
+
+1. **A phone number posted with the code is ignored.** The route must sign in the number the code was sent to.
+2. **A second user cannot use up the first user's tries.** Send wrong codes from a browser that did not ask for the code, then check that the first user still has 3.
+3. **A resend retires the old code.** The first code must fail after a second one is sent.
+
+The reasons behind each one are in our guide to the [OTP verification flow](/blog/otp-verification-flow).
+
+**What was run.** On 25 December 2026 the six tests passed on Node.js 26.4.0, 24.22.0 and 18.20.8, with and without a slash at the end of the address, and every scenario number was called with `curl`. All of it ran against the stub. Nothing was sent to the live API.
+
+## What does a stub not tell you?
+
+A stub proves that your code follows the rules. It says nothing about delivery, your account or the operator's network.
+
+| Question | Does the stub answer it? | What does |
+|---|---|---|
+| Does my code handle each error? | Yes | Steps 3 and 4 |
+| Is my API key valid, and is KYC approved? | No. The stub accepts any key | One real send. `401` or `403` tells you |
+| Does the SMS reach a phone, and how fast? | No | A real send to a phone you hold, then `GET /messages/:id` |
+| Does autofill offer the code? | No | A real SMS on a real Android phone and an iPhone |
+| How many logins a second can my server take? | Partly | A [load test](/blog/load-testing-otp-endpoints-k6-locust) against a stub |
+
+Some parts of the API are left out to keep the file short. The stub does not copy the limit of 200 requests in 10 seconds, the `403` for unfinished KYC, `409 IDEMPOTENCY_IN_PROGRESS`, the 24-hour life of an idempotency key, or `GET /wallet/balance`. Its delivery status leaves out some fields too, such as `costAmount`. If your code reads one of these, add it to the stub first and then test it.
+
+A stub can also fall behind the API it copies. Compare it with the reference when you upgrade your integration, and trust the reference if they differ.
+
+So finish with one real message. Set the live address and your real key, set `ALLOW_REAL_SMS=yes`, send to your own phone and type in the code from the SMS. That costs ₹0.25. Then remove the setting. When you need this for a team, with shared servers, testers and a build pipeline, read [testing OTP flows in staging and CI](/blog/testing-otp-flows-staging-sandboxes).
+
+## Frequently Asked Questions
+
+**Q: Does StartMessaging have a sandbox or a test API key?**
+
+A: Our docs describe neither, and no phone number or code in them is treated as a test. A send with your key goes to a real phone. Use a local stub for development, and one real send to your own phone at the end.
+
+**Q: How can I test OTP without a phone number?**
+
+A: Run a stub in place of the OTP API. It takes any Indian mobile number in `+91` format, sends nothing, and prints the code in the terminal. Your app needs no change except the address it calls.
+
+**Q: Should I add a fixed code such as 123456 for testing?**
+
+A: No. A fixed code in your own login code works for every account if it ever reaches production, and it skips the part you wanted to test. Keep the special behaviour in the stub, which is never deployed.
+
+**Q: Can I mock the HTTP call inside my tests instead?**
+
+A: Yes, and it is fine for a single unit test. A mock returns whatever you wrote, so it does not remember tries, expiry or used codes between calls. A stub keeps that state, which is what an OTP flow is made of.
+
+**Q: How do I test OTP expiry without waiting 5 minutes?**
+
+A: Move the clock on the side that decides, which is the API and not your app. The stub has a helper for it: `POST /_stub/advance?seconds=301`. The next verify answers `410 OTP_EXPIRED`.
+
+---
+
+Save the two files, set the address and break one thing on purpose to see a test fail. When you are ready for the one real message, [create a StartMessaging account](https://app.startmessaging.com/register); the tutorial on [sending OTP in Node.js](/blog/send-otp-nodejs) shows the routes to put around this client.

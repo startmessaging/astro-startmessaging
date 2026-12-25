@@ -1,254 +1,1004 @@
 ---
-title: "How to Send OTP in Go (Golang) — 2026 Developer Guide"
-description: "Go tutorial to send and verify SMS OTPs with the StartMessaging API: net/http examples, typed structs, error handling, retries, and a complete Gin server."
+title: "Send OTP in Go (Golang): SMS Verification with net/http"
+description: "Send OTP in Golang with net/http: a send and verify service for Go 1.26 and 1.27 with idempotent retries, an error-code map, rate limits and an httptest test."
 publishedAt: "2026-04-15"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "send otp golang"
-  - "go sms otp api"
-  - "golang otp verification"
-  - "go phone verification"
-  - "otp api india golang"
-  - "startmessaging go sdk"
-  - "go gin otp tutorial"
-  - "send sms golang india"
+  - "send otp in golang"
+  - "golang send otp"
+  - "go otp verification"
+  - "send sms otp golang"
+  - "otp login go"
+  - "golang sms otp api"
+  - "go net/http otp example"
   - "golang otp without dlt"
-  - "go backend otp verification"
 relatedSlugs:
   - "send-otp-nodejs"
-  - "send-otp-python"
+  - "send-otp-any-framework"
+  - "send-otp-dotnet-csharp"
   - "send-otp-java-spring-boot"
 featured: false
+summary: "An SMS OTP login in Go needs no OTP table. POST the +91 number to /otp/send with an X-Idempotency-Key and the platform generates and texts the code, then POST the requestId and the typed code to /otp/verify. Keep the requestId on your server, map four error codes, add two rate limits and test against httptest."
 ---
 
+To send OTP in Golang you make two HTTPS calls with `net/http`: `POST /otp/send` with a +91 number, which makes the platform generate and text a 6-digit code, then `POST /otp/verify` with the returned `requestId` and the code the user typed. Each code lasts 5 minutes, allows 3 tries and works once.
 
-Go is a popular choice for high-throughput OTP backends thanks to its
-        simple concurrency model and tiny memory footprint. In this guide
-        you'll wire up the 
-        [StartMessaging OTP API](/otp-api) from a Go service
-        using only the standard library — no third-party SDK required.
+This tutorial turns those two calls into a small login service on the [StartMessaging OTP API](/otp-api): send and verify endpoints, a retry that cannot send twice, limits per IP and per phone number, and a test that sends no SMS. It uses the standard library plus `golang.org/x/time/rate`, targets Go 1.26 and 1.27, and takes about an hour.
 
+You need:
 
-## Why Use Go for OTP Backends
+- Go 1.26 or newer. Check with `go version`.
+- A StartMessaging account with mobile verification and the one-time KYC finished, a wallet balance, and an API key that starts with `sm_live_`.
+- An Indian mobile number that can receive an SMS.
 
-OTP traffic is bursty: thousands of users may try to log in at the same
-        instant during a marketing push or app launch. Go's goroutines let
-        a single small VM handle that fan-out comfortably, and the static
-        binary makes deployment trivial. Pair that with a 
-        [DLT-free OTP API](/dlt-free-otp) and you can ship a
-        production OTP flow in an afternoon.
+## Set up the project and the API key
 
+Setup is one module, one dependency and one environment variable.
 
-## Prerequisites
-
-
-- Go 1.21 or newer.
-- A free  [StartMessaging account](https://app.startmessaging.com/register)  with wallet credit.
-- An API key generated from the  [API Keys page](https://app.startmessaging.com/api-keys) .
-
-
-      
 ```bash
-# .env
-STARTMESSAGING_API_KEY=sm_live_xxxxxxxxxxxxxxxxxxxx
+mkdir otp-service && cd otp-service
+go mod init example.com/otp-service
+go get golang.org/x/time/rate
+export STARTMESSAGING_API_KEY="sm_live_your_api_key_here"
 ```
 
+`go get` adds `golang.org/x/time` to `go.mod`. Its newest version on 24 December 2026, v0.16.0, declares Go 1.26 in its own `go.mod`, which is why this tutorial starts there; the standard-library pieces are older (`ServeMux` method patterns arrived in Go 1.22, `rand.Text` in Go 1.24). Go 1.26 and 1.27 are the two releases the Go team supports today, per the [Go release history](https://go.dev/doc/devel/release) (read on 24 December 2026).
 
-## Send an OTP from Go
+The key stays in the environment, never in the source. The base URL is `https://api.startmessaging.com`, every request carries the key in the `X-API-Key` header, and there is no SDK to install. The [SMS OTP API reference](/docs/sms/send-sms) lists four endpoints; this service uses two.
 
-Define small request and response structs, generate the code with 
-        `crypto/rand`, then POST JSON to `/otp/send`:
+Everything below is `package main` in one folder: `client.go`, `server.go`, `send.go`, `verify.go`, `limit.go`, `main.go` and `service_test.go`. The files lean on each other (the server in step 2 holds the limiters from step 4), so the package builds once `main.go` at the end of step 4 is in place.
 
-      
+## Step 1: One client, one timeout, one typed error
+
+The client is one struct that owns a shared `http.Client`, gives every API call an 8-second budget, and turns any 4xx or 5xx answer into an `*APIError` carrying the API's `error.code`. Start from the JSON it has to read. A successful send answers `201 Created`:
+
+```json
+{
+  "success": true,
+  "statusCode": 201,
+  "requestId": "req_fe3d7ab51f4a40be",
+  "timestamp": "2026-12-22T10:56:59.898Z",
+  "data": {
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "expiresAt": "2026-12-22T11:01:59.894Z",
+    "attemptsLeft": 3,
+    "messageId": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+    "status": "sent",
+    "phoneNumber": "+919876543210",
+    "createdAt": "2026-12-22T10:56:59.894Z"
+  }
+}
+```
+
+There are two ids in it. `data.requestId` is the OTP request, the one to verify with; the top-level `requestId` identifies the HTTP call, for support. The code itself is never returned. Every error has one shape:
+
+```json
+{
+  "success": false,
+  "statusCode": 400,
+  "requestId": "62d583b1-20dc-4ed7-a313-c618abb4ebea",
+  "timestamp": "2026-12-22T10:56:59.943Z",
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Phone number must be a valid Indian mobile in +91 format"
+  }
+}
+```
+
+Branch on `error.code`, because the reference says the wording of `message` can change. Save this as `client.go`:
+
 ```go
-package otp
+package main
 
 import (
 	"bytes"
-	"crypto/rand"
+	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"math/big"
+	"io"
+	"net/http"
+	"time"
+)
+
+// Client talks to the StartMessaging OTP API. Make one and share it:
+// an http.Client is safe for concurrent use and keeps connections open.
+type Client struct {
+	baseURL    string
+	apiKey     string
+	timeout    time.Duration // budget for one API call
+	httpClient *http.Client
+}
+
+func NewClient(baseURL, apiKey string) *Client {
+	return &Client{
+		baseURL:    baseURL,
+		apiKey:     apiKey,
+		timeout:    8 * time.Second,
+		httpClient: &http.Client{Timeout: 15 * time.Second},
+	}
+}
+
+// APIError is any 4xx or 5xx answer from the API. Branch on Code.
+type APIError struct {
+	Status       int    // HTTP status
+	Code         string // error.code, for example "OTP_EXPIRED"
+	Message      string // error.message: for logs, the wording can change
+	AttemptsLeft *int   // error.details.attemptsLeft, sent with OTP_INVALID
+	RetryAfter   string // Retry-After header, sent with a 429
+	RequestID    string // top-level requestId: the one support asks for
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("otp api: %d %s: %s (request %s)", e.Status, e.Code, e.Message, e.RequestID)
+}
+
+// SendResult is the data object of a 201 from POST /otp/send.
+type SendResult struct {
+	RequestID    string    `json:"requestId"`
+	MessageID    string    `json:"messageId"`
+	Status       string    `json:"status"`
+	ExpiresAt    time.Time `json:"expiresAt"`
+	AttemptsLeft int       `json:"attemptsLeft"`
+}
+
+// VerifyResult is the data object of a 200 from POST /otp/verify.
+type VerifyResult struct {
+	Verified    bool      `json:"verified"`
+	RequestID   string    `json:"requestId"`
+	PhoneNumber string    `json:"phoneNumber"`
+	VerifiedAt  time.Time `json:"verifiedAt"`
+}
+
+// Send asks the platform to generate a 6-digit code and text it. The body
+// has no variables field, so the code never passes through this service.
+func (c *Client) Send(ctx context.Context, phone, idempotencyKey string) (*SendResult, error) {
+	var out struct {
+		Data SendResult `json:"data"`
+	}
+	in := map[string]string{"phoneNumber": phone}
+	if err := c.post(ctx, "/otp/send", idempotencyKey, in, &out); err != nil {
+		return nil, err
+	}
+	return &out.Data, nil
+}
+
+// Verify checks the code the user typed against the request Send created.
+func (c *Client) Verify(ctx context.Context, requestID, code string) (*VerifyResult, error) {
+	var out struct {
+		Data VerifyResult `json:"data"`
+	}
+	in := map[string]string{"requestId": requestID, "otpCode": code}
+	if err := c.post(ctx, "/otp/verify", "", in, &out); err != nil {
+		return nil, err
+	}
+	return &out.Data, nil
+}
+
+func (c *Client) post(ctx context.Context, path, idempotencyKey string, in, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
+	body, err := json.Marshal(in)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-API-Key", c.apiKey)
+	if idempotencyKey != "" {
+		req.Header.Set("X-Idempotency-Key", idempotencyKey)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err // a *url.Error; on a timeout it wraps context.DeadlineExceeded
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 400 {
+		return newAPIError(resp, raw)
+	}
+	return json.Unmarshal(raw, out)
+}
+
+func newAPIError(resp *http.Response, raw []byte) *APIError {
+	e := &APIError{Status: resp.StatusCode, RetryAfter: resp.Header.Get("Retry-After")}
+	var env struct {
+		ReqID string `json:"requestId"`
+		Error struct {
+			Code    string          `json:"code"`
+			Message string          `json:"message"`
+			Details json.RawMessage `json:"details"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &env) != nil {
+		return e // not our JSON, for example a proxy's HTML error page
+	}
+	e.Code, e.Message, e.RequestID = env.Error.Code, env.Error.Message, env.ReqID
+
+	// details is decoded on its own, so a details of another shape on some
+	// other error cannot fail the decode above.
+	var details struct {
+		AttemptsLeft *int `json:"attemptsLeft"`
+	}
+	if json.Unmarshal(env.Error.Details, &details) == nil {
+		e.AttemptsLeft = details.AttemptsLeft
+	}
+	return e
+}
+```
+
+Three choices in that file matter later.
+
+- **One shared client.** The `net/http` documentation says a `Client` is safe for concurrent use and should be reused, so `NewClient` creates one and every request goes through it.
+- **Two timeouts.** `context.WithTimeout` gives each call 8 seconds. A verify is also cancelled when the user's app disconnects, because its handler passes the request's context; a send is not, for a reason step 2 gives. `Client.Timeout` of 15 seconds is a backstop behind both.
+- **No `variables` in the send body.** Leaving it out makes the platform generate the code. This service never sees the code, so there is nothing to hash, store, expire or count tries against. That is why there is no OTP table here.
+
+## Step 2: Send the code and keep the requestId on the server
+
+The send handler validates the number, picks an idempotency key, calls the API and stores the returned `requestId` in memory under the phone number and a `loginId`: a random UUID that the app makes when its login screen opens and sends with both calls. The app learns only that a code was sent and when it expires. The state and three small JSON helpers go in `server.go`:
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"log"
+	"net/http"
+	"sync"
+	"time"
+)
+
+// login is all this service remembers about one login. There is no code and
+// no hash to keep.
+type login struct {
+	key       string    // idempotency key of a send that has not worked yet
+	id        string    // the API request its code belongs to
+	expiresAt time.Time // when that key or code is no longer of use
+}
+
+type server struct {
+	api    *Client
+	ips    *keyedLimiter // per client IP, step 4
+	phones *keyedLimiter // per phone number and IP, step 4
+
+	mu     sync.Mutex
+	logins map[string]login // phone number and loginId -> that login
+}
+
+func newServer(api *Client) *server {
+	return &server{
+		api:    api,
+		ips:    newKeyedLimiter(6*time.Second, 10),
+		phones: newKeyedLimiter(30*time.Second, 1),
+		logins: make(map[string]login),
+	}
+}
+
+// forget drops a login, unless a resend has replaced its request.
+func (s *server) forget(name, id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.logins[name].id == id {
+		delete(s.logins, name)
+	}
+}
+
+// sweep drops logins that expired more than a minute ago.
+func (s *server) sweep(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for name, l := range s.logins {
+		if now.Sub(l.expiresAt) > time.Minute {
+			delete(s.logins, name)
+		}
+	}
+}
+
+// readJSON decodes a small JSON body and answers 400 itself when it cannot.
+func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<10) // these bodies are under 100 bytes
+	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json")
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		log.Printf("write response: %v", err)
+	}
+}
+
+func writeError(w http.ResponseWriter, status int, code string) {
+	writeJSON(w, status, map[string]string{"error": code})
+}
+```
+
+That map is the whole database. The handler goes in `send.go`:
+
+```go
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"log"
+	"net/http"
+	"regexp"
+	"time"
+)
+
+// +91 and a ten-digit mobile number that starts with 6, 7, 8 or 9.
+var indianMobile = regexp.MustCompile(`^\+91[6-9][0-9]{9}$`)
+
+// The random UUID the app made for this login.
+var loginUUID = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
+
+func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		PhoneNumber string `json:"phoneNumber"`
+		LoginID     string `json:"loginId"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if !indianMobile.MatchString(in.PhoneNumber) {
+		writeError(w, http.StatusBadRequest, "invalid_phone")
+		return
+	}
+	if !loginUUID.MatchString(in.LoginID) {
+		writeError(w, http.StatusBadRequest, "invalid_login_id")
+		return
+	}
+	if !s.phones.allow(in.PhoneNumber + " " + clientIP(r)) {
+		w.Header().Set("Retry-After", "30")
+		writeError(w, http.StatusTooManyRequests, "resend_too_soon")
+		return
+	}
+
+	// The key stays until a send works, so the next press repeats a lost one.
+	// After 5 minutes that code would be dead, so a new key takes over.
+	name := in.PhoneNumber + " " + in.LoginID
+	s.mu.Lock()
+	l := s.logins[name]
+	if now := time.Now(); l.key == "" || now.After(l.expiresAt) {
+		l.key = rand.Text() // crypto/rand, Go 1.24 and later
+		l.expiresAt = now.Add(5 * time.Minute)
+		s.logins[name] = l
+	}
+	s.mu.Unlock()
+
+	// WithoutCancel: if the user reloads the page now, the SMS may already be
+	// out, and somebody has to store its requestId.
+	res, err := s.sendOTP(context.WithoutCancel(r.Context()), in.PhoneNumber, l.key)
+	if err != nil {
+		sendFailed(w, err)
+		return
+	}
+
+	s.mu.Lock()
+	s.logins[name] = login{id: res.RequestID, expiresAt: res.ExpiresAt}
+	s.mu.Unlock()
+
+	// The requestId stays here. The app gets only what a countdown needs.
+	writeJSON(w, http.StatusOK, map[string]any{"sent": true, "expiresAt": res.ExpiresAt})
+}
+
+// sendOTP uses the same idempotency key again on its one retry, so a call
+// that timed out after the SMS went cannot send a second SMS.
+func (s *server) sendOTP(ctx context.Context, phone, key string) (*SendResult, error) {
+	res, err := s.api.Send(ctx, phone, key)
+	if !retryable(err) {
+		return res, err
+	}
+	time.Sleep(2 * time.Second)
+	return s.api.Send(ctx, phone, key)
+}
+
+// retryable reports whether the same request with the same key is worth
+// one more try.
+func retryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.Status >= 500 || apiErr.Code == "IDEMPOTENCY_IN_PROGRESS"
+	}
+	// No answer at all: a timeout or a dropped connection. The SMS may have
+	// gone, which is the case the key exists for.
+	return true
+}
+
+// sendFailed turns a failed send into the answer our own client sees. Two
+// cases are the user's to wait out; the rest are ours, so they are logged.
+func sendFailed(w http.ResponseWriter, err error) {
+	var apiErr *APIError
+	switch {
+	case !errors.As(err, &apiErr):
+		log.Printf("otp send: %v", err)
+		writeError(w, http.StatusGatewayTimeout, "sms_no_answer")
+	case apiErr.Status == http.StatusBadRequest && apiErr.Code == "RATE_LIMIT_EXCEEDED":
+		// The API's own limit: 3 OTPs to one number in 5 minutes.
+		writeError(w, http.StatusTooManyRequests, "too_many_codes")
+	case apiErr.Status == http.StatusTooManyRequests:
+		// The API's request limit, not this user's doing: pass the wait on.
+		if apiErr.RetryAfter != "" {
+			w.Header().Set("Retry-After", apiErr.RetryAfter)
+		}
+		writeError(w, http.StatusServiceUnavailable, "busy")
+	default:
+		// 401, 403, INSUFFICIENT_BALANCE, OTP_SEND_FAILED and the like.
+		log.Printf("otp send: %v", err)
+		writeError(w, http.StatusBadGateway, "sms_unavailable")
+	}
+}
+```
+
+The `loginId` is what keeps strangers out. When we named the map entry after the number alone, three wrong codes from someone who only knew the number were enough: the owner's right code got `too_many_attempts`. A stranger does not know the `loginId`, so their guesses and sends never touch the owner's login. A web page makes it with `crypto.randomUUID()` and keeps it in `sessionStorage`, so a reload does not lose it.
+
+The idempotency key is the part that is easy to skip. If a send times out you cannot tell whether the SMS went. So the handler makes the key once with `rand.Text()` (at least 128 random bits, 26 characters today; the API accepts up to 255), `sendOTP` repeats the request once with it, and the login keeps it until a send works. The reference defines what comes back:
+
+- Same key and request within 24 hours: the first response again, with the header `Idempotent-Replayed: true`. No SMS, no charge, and it does not count toward the per-number limit.
+- Same key while the first request is still running: `409 IDEMPOTENCY_IN_PROGRESS`. Retry in a few seconds with the same key.
+- Same key after a request that failed: a fresh attempt.
+
+So the retry is safe after a timeout, a dropped connection, a 5xx or `IDEMPOTENCY_IN_PROGRESS`, and pointless after any other 4xx, which is what `retryable` encodes. A press after a lost answer or a reload repeats the same OTP. A user pressing "Resend" wants a new one and gets a new key, because a send that worked clears the old key. [Idempotency keys in OTP APIs](/blog/idempotency-keys-otp) covers the common mistakes with keys.
+
+Keeping the `requestId` on the server means the verify endpoint takes the number, the `loginId` and a code, and the server decides which request they belong to. A resend replaces the stored request, so only the newest code can sign the user in.
+
+`sendFailed` decides what the app hears when a send fails. `RATE_LIMIT_EXCEEDED` arrives with two statuses that mean different things, so the switch checks both: with a `400` it means more than 3 OTPs to that number in 5 minutes and becomes `429 too_many_codes`; with a `429` it means more than 200 requests in 10 seconds on the endpoint and becomes `503 busy` with the API's `Retry-After`. Everything else (`401`, `403`, `INSUFFICIENT_BALANCE`, `OTP_SEND_FAILED`) is nothing the user can fix, so it is logged with the API's `requestId` and answered with `502 sms_unavailable`. No answer at all, even after the retry, becomes `504 sms_no_answer`.
+
+## Step 3: Verify the code and map each error to a status
+
+The verify handler looks up the stored `requestId` for this login, posts it with the typed code to `POST /otp/verify`, and turns the API's answer into one status and one fixed string per outcome. Save this as `verify.go`:
+
+```go
+package main
+
+import (
+	"errors"
+	"log"
+	"net/http"
+	"regexp"
+)
+
+var sixDigits = regexp.MustCompile(`^[0-9]{6}$`)
+
+// clientError is what our own client gets: an HTTP status and a fixed string.
+type clientError struct {
+	status int
+	code   string
+}
+
+// verifyErrors maps the API's error.code on POST /otp/verify to our answer.
+var verifyErrors = map[string]clientError{
+	"OTP_INVALID":           {http.StatusBadRequest, "wrong_code"},
+	"OTP_ATTEMPTS_EXCEEDED": {http.StatusTooManyRequests, "too_many_attempts"},
+	"OTP_EXPIRED":           {http.StatusGone, "code_expired"},
+	"OTP_ALREADY_VERIFIED":  {http.StatusConflict, "code_already_used"},
+	"NOT_FOUND":             {http.StatusNotFound, "no_pending_code"},
+}
+
+func (s *server) handleVerify(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		PhoneNumber string `json:"phoneNumber"`
+		LoginID     string `json:"loginId"`
+		OTPCode     string `json:"otpCode"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if !indianMobile.MatchString(in.PhoneNumber) || !sixDigits.MatchString(in.OTPCode) {
+		writeError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+
+	name := in.PhoneNumber + " " + in.LoginID
+	s.mu.Lock()
+	id := s.logins[name].id
+	s.mu.Unlock()
+	if id == "" {
+		writeError(w, http.StatusNotFound, "no_pending_code")
+		return
+	}
+
+	res, err := s.api.Verify(r.Context(), id, in.OTPCode)
+	if err != nil {
+		s.verifyFailed(w, name, id, err)
+		return
+	}
+
+	// A code works once, so the request is finished. Start the user's
+	// session here, for res.PhoneNumber: the number the API verified.
+	s.forget(name, id)
+	writeJSON(w, http.StatusOK, map[string]any{"verified": true, "phoneNumber": res.PhoneNumber})
+}
+
+func (s *server) verifyFailed(w http.ResponseWriter, name, id string, err error) {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		log.Printf("otp verify: %v", err)
+		writeError(w, http.StatusGatewayTimeout, "verify_no_answer")
+		return
+	}
+	e, known := verifyErrors[apiErr.Code]
+	if !known {
+		// 401, 403, 429, 5xx: nothing the user typed caused this.
+		log.Printf("otp verify: %v", err)
+		writeError(w, http.StatusBadGateway, "verify_unavailable")
+		return
+	}
+	if apiErr.Code != "OTP_INVALID" {
+		s.forget(name, id) // the code is dead: the next step is a new send
+	}
+	body := map[string]any{"error": e.code}
+	if apiErr.AttemptsLeft != nil {
+		body["attemptsLeft"] = *apiErr.AttemptsLeft
+	}
+	writeJSON(w, e.status, body)
+}
+```
+
+A correct code answers `200` with `data.verified` true and `data.phoneNumber`, and the handler trusts that number, not the one the app sent. Everything else goes through `verifyErrors`:
+
+| API answer | Our status | `error` we return | What the app does |
+|---|---|---|---|
+| `400 OTP_INVALID` | 400 | `wrong_code`, plus `attemptsLeft` | Lets the user retype |
+| `400 OTP_ATTEMPTS_EXCEEDED` | 429 | `too_many_attempts` | Offers a new code |
+| `410 OTP_EXPIRED` | 410 | `code_expired` | Offers a new code |
+| `409 OTP_ALREADY_VERIFIED` | 409 | `code_already_used` | Offers a new code |
+| `404 NOT_FOUND`, or nothing stored for the login | 404 | `no_pending_code` | Offers a new code |
+| Any other code, such as `401` or `403` | 502 | `verify_unavailable` | Shows "try again" |
+| No answer | 504 | `verify_no_answer` | Shows "try again" |
+
+Only `OTP_INVALID` leaves the request alive. The other four codes mean this code can never succeed, so `forget` drops the request and the next step is a new send. `forget` compares the id first, so a late failure for an old code cannot delete the request a resend just created.
+
+The API counts the 3 tries and enforces the 5 minutes, so the handler keeps no counter and no clock, and verifying is free. One edge to know: if a verify call times out after the API accepted the code, the user's second press answers `409 OTP_ALREADY_VERIFIED`, because a code works once. Send a new code in that case.
+
+## Step 4: Rate limit by IP and by phone number
+
+Two sets of token buckets from `golang.org/x/time/rate` sit in front of the API: one bucket per client IP on every route, and one per phone number and IP on send. Save this as `limit.go`:
+
+```go
+package main
+
+import (
+	"net"
+	"net/http"
+	"sync"
+	"time"
+
+	"golang.org/x/time/rate"
+)
+
+// keyedLimiter keeps one token bucket per key.
+type keyedLimiter struct {
+	limit rate.Limit
+	burst int
+
+	mu      sync.Mutex
+	buckets map[string]*bucket
+}
+
+type bucket struct {
+	limiter  *rate.Limiter
+	lastSeen time.Time
+}
+
+// newKeyedLimiter allows burst events at once per key, then one per interval.
+func newKeyedLimiter(interval time.Duration, burst int) *keyedLimiter {
+	return &keyedLimiter{
+		limit:   rate.Every(interval),
+		burst:   burst,
+		buckets: make(map[string]*bucket),
+	}
+}
+
+func (k *keyedLimiter) allow(key string) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	b, ok := k.buckets[key]
+	if !ok {
+		b = &bucket{limiter: rate.NewLimiter(k.limit, k.burst)}
+		k.buckets[key] = b
+	}
+	b.lastSeen = time.Now()
+	return b.limiter.Allow()
+}
+
+// sweep forgets keys that have been idle for longer than maxIdle, so the map
+// cannot grow without limit. A bucket idle that long is full again, so
+// dropping it changes nothing for that key.
+func (k *keyedLimiter) sweep(maxIdle time.Duration) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	for key, b := range k.buckets {
+		if time.Since(b.lastSeen) > maxIdle {
+			delete(k.buckets, key)
+		}
+	}
+}
+
+// clientIP reads the peer that opened the connection: behind a proxy that is
+// the proxy, not the user.
+func clientIP(r *http.Request) string {
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return ip
+}
+
+// limitByIP wraps every route.
+func (s *server) limitByIP(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.ips.allow(clientIP(r)) {
+			w.Header().Set("Retry-After", "6")
+			writeError(w, http.StatusTooManyRequests, "too_many_requests")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+```
+
+`rate.NewLimiter(rate.Every(interval), burst)` is a bucket that holds `burst` tokens and refills one per interval ([rate package documentation](https://pkg.go.dev/golang.org/x/time/rate)). `newServer` in step 2 created two keyed limiters:
+
+- **Per IP:** 10 requests at once, then one every 6 seconds. Past that the answer is `429 too_many_requests`.
+- **Per phone number and IP:** one send every 30 seconds. An earlier resend answers `429 resend_too_soon` with `Retry-After: 30`. This is the 30 to 60 second resend timer the API reference asks you to add. The address belongs in the key: by number alone, a stranger asking every 30 seconds kept the owner at `resend_too_soon` for as long as we ran it.
+
+The API keeps its own limits behind yours: 3 OTPs to one mobile number in 5 minutes, 200 requests in 10 seconds on send and on verify, and 1,200 requests a minute per IP across all endpoints. The layers meet like this: sends at 0, 30 and 60 seconds are the three the API allows, and a fourth at 90 seconds gets the API's `400 RATE_LIMIT_EXCEEDED`, which step 2 turns into `429 too_many_codes`.
+
+The API's limit protects a person from being texted repeatedly: one number can cost at most 3 OTPs in 5 minutes, which at ₹0.25 each is ₹0.75. It counts by number, so a stranger can still use up those three, and the owner then gets `too_many_codes` until one frees up. If that keeps happening to a number, ask for a CAPTCHA before the send. The per-IP limit protects your wallet from one client walking through many numbers: once the burst is spent it allows 10 requests a minute, and if every one were a delivered OTP that is 10 × ₹0.25 = ₹2.50 a minute from that address. Do not tighten it much further, because mobile operators commonly put many subscribers behind one public IPv4 address. [How to rate limit OTP requests](/blog/otp-rate-limiting-guide) goes further, into sliding windows and Redis.
+
+The last file wires it together. Save this as `main.go`:
+
+```go
+package main
+
+import (
+	"log"
 	"net/http"
 	"os"
 	"time"
 )
 
-const baseURL = "https://api.startmessaging.com"
-
-type sendReq struct {
-	PhoneNumber    string            `json:"phoneNumber"`
-	Variables      map[string]string `json:"variables"` // must contain "otp"
-	IdempotencyKey string            `json:"idempotencyKey,omitempty"`
+func (s *server) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /otp/send", s.handleSend)
+	mux.HandleFunc("POST /otp/verify", s.handleVerify)
+	return s.limitByIP(mux)
 }
 
-type SendResponse struct {
-	Data struct {
-		OtpRequestID string `json:"otpRequestId"` // pass to /otp/verify as requestId
-		MessageID    string `json:"messageId"`    // use with GET /messages/:id
-		Status       string `json:"status"`
-	} `json:"data"`
-}
-
-var client = &http.Client{Timeout: 10 * time.Second}
-
-// generateOTP returns a cryptographically secure 6-digit code.
-func generateOTP() (string, error) {
-	n, err := rand.Int(rand.Reader, big.NewInt(1000000))
-	if err != nil {
-		return "", err
+func main() {
+	apiKey := os.Getenv("STARTMESSAGING_API_KEY")
+	if apiKey == "" {
+		log.Fatal("STARTMESSAGING_API_KEY is not set")
 	}
-	return fmt.Sprintf("%06d", n.Int64()), nil
-}
+	s := newServer(NewClient("https://api.startmessaging.com", apiKey))
 
-func Send(phone, idemKey string) (*SendResponse, error) {
-	code, err := generateOTP()
-	if err != nil {
-		return nil, err
-	}
-	body, _ := json.Marshal(sendReq{
-		PhoneNumber:    phone,
-		Variables:      map[string]string{"otp": code},
-		IdempotencyKey: idemKey,
-	})
-	req, _ := http.NewRequest("POST", baseURL+"/otp/send", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-API-Key", os.Getenv("STARTMESSAGING_API_KEY"))
+	// One janitor for the three maps.
+	go func() {
+		for now := range time.Tick(time.Minute) {
+			s.sweep(now)
+			s.ips.sweep(10 * time.Minute)
+			s.phones.sweep(10 * time.Minute)
+		}
+	}()
 
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
+	srv := &http.Server{
+		Addr:              ":8080",
+		Handler:           s.routes(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second, // above the send path's worst case: 8s + 2s + 8s
+		IdleTimeout:       60 * time.Second,
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 400 {
-		return nil, errors.New("startmessaging: send failed status " + resp.Status)
-	}
-	var out SendResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	log.Printf("listening on %s", srv.Addr)
+	log.Fatal(srv.ListenAndServe())
 }
 ```
 
+`"POST /otp/send"` is a method pattern, part of `ServeMux` since Go 1.22 ([Routing Enhancements for Go 1.22](https://go.dev/blog/routing-enhancements)). A `GET` on that path gets `405 Method Not Allowed` with `Allow: POST` from the mux itself, so no router library is needed. `WriteTimeout` sits above the send path's worst case of 8 + 2 + 8 = 18 seconds, and the janitor goroutine keeps the three maps small.
 
-## Verify the OTP
-      
-```typescript
-type verifyReq struct {
-	RequestID string `json:"requestId"`
-	OtpCode   string `json:"otpCode"`
-}
+## Step 5: Test with httptest so CI sends no SMS
 
-type VerifyResponse struct {
-	Data struct {
-		Verified bool `json:"verified"`
-	} `json:"data"`
-}
+`httptest.NewServer` starts a real HTTP server on a loopback port, so the test points the client at it in place of the live API: no SMS is sent, nothing is charged and CI needs no API key. Save this as `service_test.go`:
 
-func Verify(requestID, code string) (bool, error) {
-	body, _ := json.Marshal(verifyReq{RequestID: requestID, OtpCode: code})
-	req, _ := http.NewRequest("POST", baseURL+"/otp/verify", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-API-Key", os.Getenv("STARTMESSAGING_API_KEY"))
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return false, err
-	}
-	defer resp.Body.Close()
-
-	var out VerifyResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return false, err
-	}
-	return out.Data.Verified, nil
-}
-```
-
-
-## Full Gin Server Example
-      
 ```go
 package main
 
 import (
+	"encoding/json"
+	"io"
 	"net/http"
-	"yourapp/otp"
-
-	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
+	"net/http/httptest"
+	"strings"
+	"testing"
 )
 
-func main() {
-	r := gin.Default()
+// The two success bodies are the examples from the API reference.
+const sendCreated = `{
+  "success": true,
+  "statusCode": 201,
+  "requestId": "req_fe3d7ab51f4a40be",
+  "timestamp": "2026-12-22T10:56:59.898Z",
+  "data": {
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "expiresAt": "2026-12-22T11:01:59.894Z",
+    "attemptsLeft": 3,
+    "messageId": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+    "status": "sent",
+    "phoneNumber": "+919876543210",
+    "createdAt": "2026-12-22T10:56:59.894Z"
+  }
+}`
 
-	r.POST("/auth/send-otp", func(c *gin.Context) {
-		var body struct{ PhoneNumber string `json:"phoneNumber"` }
-		if err := c.BindJSON(&body); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
-			return
+const verifyOK = `{
+  "success": true,
+  "statusCode": 200,
+  "requestId": "req_2f0f6b0c1d2e4a55",
+  "timestamp": "2026-12-22T10:58:31.204Z",
+  "data": {
+    "verified": true,
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "phoneNumber": "+919876543210",
+    "verifiedAt": "2026-12-22T10:58:31.201Z"
+  }
+}`
+
+// A wrong code, cut down to the fields the client reads.
+const wrongCode = `{"success":false,"statusCode":400,"error":{"code":"OTP_INVALID","details":{"attemptsLeft":2}}}`
+
+// fakeAPI stands in for the OTP API: same paths, same headers, same JSON,
+// no SMS. The only code it accepts is 482913.
+func fakeAPI(t *testing.T) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /otp/send", func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("X-API-Key"); got != "sm_test_key" {
+			t.Errorf("send: X-API-Key = %q", got)
 		}
-		res, err := otp.Send(body.PhoneNumber, uuid.NewString())
-		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
-			return
+		if r.Header.Get("X-Idempotency-Key") == "" {
+			t.Error("send: no X-Idempotency-Key header")
 		}
-		c.JSON(http.StatusOK, gin.H{
-			"requestId": res.Data.OtpRequestID,
-		})
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		io.WriteString(w, sendCreated)
 	})
-
-	r.POST("/auth/verify-otp", func(c *gin.Context) {
-		var body struct {
+	mux.HandleFunc("POST /otp/verify", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
 			RequestID string `json:"requestId"`
-			OtpCode   string `json:"otpCode"`
+			OTPCode   string `json:"otpCode"`
 		}
-		if err := c.BindJSON(&body); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			t.Errorf("verify: %v", err)
+		}
+		if in.RequestID != "98ed10e6-4314-4802-b64a-c63d06db6bef" {
+			t.Errorf("verify: requestId = %q", in.RequestID)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if in.OTPCode != "482913" {
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, wrongCode)
 			return
 		}
-		ok, err := otp.Verify(body.RequestID, body.OtpCode)
-		if err != nil || !ok {
-			c.JSON(http.StatusUnauthorized, gin.H{"verified": false})
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"verified": true})
+		io.WriteString(w, verifyOK)
 	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
 
-	r.Run(":8080")
+const (
+	ownerIP    = "192.0.2.1"
+	strangerIP = "198.51.100.7"
+	owner      = `{"phoneNumber":"+919876543210","loginId":"5e0c1b7a-93d2-4f6e-8a41-2b7d90c3f518","otpCode":"482913"}`
+)
+
+// The same number with another loginId, and the owner's login with a wrong code.
+var (
+	stranger  = strings.Replace(owner, "5e0c1b7a", "00000000", 1)
+	ownerTypo = strings.Replace(owner, "482913", "000000", 1)
+)
+
+// post sends one JSON request through the service without opening a port.
+func post(h http.Handler, ip, path, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.RemoteAddr = ip + ":1234"
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestSendThenVerify(t *testing.T) {
+	api := fakeAPI(t)
+	app := newServer(NewClient(api.URL, "sm_test_key")).routes()
+
+	rec := post(app, ownerIP, "/otp/send", owner)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("send: status %d, body %s", rec.Code, rec.Body)
+	}
+	if strings.Contains(rec.Body.String(), "98ed10e6") {
+		t.Fatal("send: the requestId reached the client")
+	}
+
+	rec = post(app, ownerIP, "/otp/verify", ownerTypo)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"wrong_code"`) {
+		t.Fatalf("wrong code: status %d, body %s", rec.Code, rec.Body)
+	}
+
+	rec = post(app, ownerIP, "/otp/verify", owner)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("right code: status %d, body %s", rec.Code, rec.Body)
+	}
+
+	// A resend inside 30 seconds is stopped by our own limiter.
+	rec = post(app, ownerIP, "/otp/send", owner)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("resend: status %d, want 429", rec.Code)
+	}
+}
+
+func TestAStrangerCannotTouchTheOwnersLogin(t *testing.T) {
+	api := fakeAPI(t)
+	app := newServer(NewClient(api.URL, "sm_test_key")).routes()
+
+	for _, step := range []struct {
+		what, ip, path, body string
+		want                 int
+	}{
+		{"owner sends", ownerIP, "/otp/send", owner, http.StatusOK},
+		{"stranger guesses", strangerIP, "/otp/verify", stranger, http.StatusNotFound},
+		{"stranger sends", strangerIP, "/otp/send", stranger, http.StatusOK},
+		{"owner verifies", ownerIP, "/otp/verify", owner, http.StatusOK},
+	} {
+		if rec := post(app, step.ip, step.path, step.body); rec.Code != step.want {
+			t.Fatalf("%s: status %d, body %s", step.what, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestALostSendKeepsItsKey(t *testing.T) {
+	var keys []string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		keys = append(keys, r.Header.Get("X-Idempotency-Key"))
+		if len(keys) <= 2 { // the first press and its retry
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		io.WriteString(w, sendCreated)
+	}))
+	defer api.Close()
+
+	s := newServer(NewClient(api.URL, "sm_test_key"))
+	s.phones = newKeyedLimiter(0, 1) // no resend timer in this test
+	for range 3 {
+		post(s.routes(), ownerIP, "/otp/send", owner)
+	}
+	if len(keys) != 4 || keys[1] != keys[0] || keys[2] != keys[0] || keys[3] == keys[0] {
+		t.Fatalf("want one key until a send works, then a new one: %q", keys)
+	}
+}
+
+func TestVerifyErrorMap(t *testing.T) {
+	cases := []struct {
+		apiErr     *APIError
+		wantStatus int
+		wantError  string
+	}{
+		{&APIError{Status: 400, Code: "OTP_INVALID"}, http.StatusBadRequest, "wrong_code"},
+		{&APIError{Status: 400, Code: "OTP_ATTEMPTS_EXCEEDED"}, http.StatusTooManyRequests, "too_many_attempts"},
+		{&APIError{Status: 410, Code: "OTP_EXPIRED"}, http.StatusGone, "code_expired"},
+		{&APIError{Status: 409, Code: "OTP_ALREADY_VERIFIED"}, http.StatusConflict, "code_already_used"},
+		{&APIError{Status: 401, Code: "UNAUTHORIZED"}, http.StatusBadGateway, "verify_unavailable"},
+	}
+	s := newServer(NewClient("http://127.0.0.1:0", "sm_test_key"))
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		s.verifyFailed(rec, "+919876543210", "", tc.apiErr)
+		if rec.Code != tc.wantStatus || !strings.Contains(rec.Body.String(), tc.wantError) {
+			t.Errorf("%s: status %d, body %s", tc.apiErr.Code, rec.Code, rec.Body)
+		}
+	}
 }
 ```
 
+The fake API answers with the reference's own example bodies, so the structs in step 1 are checked against the documented JSON, and it fails the test if a send arrives without `X-Idempotency-Key`. The first test walks send, a wrong code, the right code and an early resend, and asserts that the `requestId` never reaches the client. The second plays a stranger who knows the number, on another address. The third loses a send and checks that the next press carries the same key and the one after it a new key. The fourth pins the error map, so changing a status becomes a deliberate edit.
 
-## Error Handling & Retries
+### Run it and check with curl
 
-Wrap the `Send` call in a small retry helper that backs off
-        on 5xx and 429 responses but never retries 4xx — those will not succeed
-        on retry. Combine this with 
-        [idempotency keys](/blog/idempotency-keys-otp) so a
-        retried network request never bills the wallet twice.
+Format, vet, test, then start the service:
 
+```bash
+gofmt -l .
+go vet ./...
+go test ./...
+go run .
+```
 
-## Best Practices
+`gofmt -l .` prints nothing when every file is formatted. On 25 December 2026 the four tests passed on Go 1.26.12 and 1.27.5. We also ran the service against a local stand-in for the API, never the live one: the calls below, a stranger on a second address, a client that hung up during a slow send, and a second press after every answer was lost. The owner signed in each time, with one SMS per OTP. From a second terminal, send a code to your own number:
 
+```bash
+LOGIN=$(uuidgen)
+curl -i -X POST http://localhost:8080/otp/send \
+  -H "Content-Type: application/json" \
+  -d "{\"phoneNumber\":\"+919876543210\",\"loginId\":\"$LOGIN\"}"
+```
 
-- **Validate phone numbers** server-side using libphonenumber or a regex before calling the API.
-- **Set short HTTP timeouts** (8–10 seconds) to avoid blocked goroutines.
-- **Hide the API key** behind environment variables and never log it.
-- **Track verify attempts** in your own DB so you can lock accounts after repeated failures — see  [OTP rate limiting guide](/blog/otp-rate-limiting-guide) .
+The answer is `200` with a body like `{"expiresAt":"2026-12-22T11:01:59.894Z","sent":true}`: no `requestId`, and an expiry five minutes after the send. The SMS is the one fixed text every OTP uses, `Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.`, with the digits in place of the asterisks. Now verify it:
 
+```bash
+curl -i -X POST http://localhost:8080/otp/verify \
+  -H "Content-Type: application/json" \
+  -d "{\"phoneNumber\":\"+919876543210\",\"loginId\":\"$LOGIN\",\"otpCode\":\"482913\"}"
+```
 
+With the code from the SMS the answer is `200` and `{"phoneNumber":"+919876543210","verified":true}`. A wrong code answers `400` and `{"attemptsLeft":2,"error":"wrong_code"}`, and a second send inside 30 seconds `429` with `Retry-After: 30`.
 
-## FAQ
+## Problems you will hit
 
-Compare costs in our 
-        [OTP API pricing comparison](/blog/otp-api-pricing-comparison-india) 
-        or jump straight to [StartMessaging pricing](/pricing) 
-        at Rs 0.25 per OTP.
+Each problem below is an answer the API reference defines, except the timeout, which Go reports; the first column says where you will see it.
 
+| Symptom | Cause | Fix |
+|---|---|---|
+| `401 UNAUTHORIZED` in the log, `502` to the app | The key is missing or invalid, or the call came from an IP outside the key's allow list | Check the variable is set in the process that runs the binary, and that the server's outbound IP is on the allow list if the key has one |
+| `403 FORBIDDEN` in the log, `502` to the app | Mobile verification or KYC is not finished on the account | Finish both in the dashboard. No code change fixes this |
+| `429 too_many_codes` from your service, which is the API's `400 RATE_LIMIT_EXCEEDED` | More than 3 OTPs to that number in 5 minutes | Wait. For repeated test runs use the fake API from step 5 |
+| `503 busy` on send, which is the API's `429 RATE_LIMIT_EXCEEDED` | More than 200 requests in 10 seconds on send, or 1,200 a minute from one IP | Wait for the seconds in `Retry-After`. The same `429` on verify is not in `verifyErrors`, so it is answered `502 verify_unavailable` and logged |
+| `context deadline exceeded` in the log, `504` to the app | No answer inside the 8-second budget. The SMS may or may not have gone | The user presses Send again, which repeats the same request with the same key. If the line keeps appearing, check that the server can reach `api.startmessaging.com` |
+| `400 INSUFFICIENT_BALANCE` in the log, `502` to the app | The wallet holds less than the price of one OTP | Top up. `GET /wallet/balance` returns `otpsRemaining` |
+| `409 IDEMPOTENCY_CONFLICT` in the log | One key was reused for a different number | Keep the key with its number and login, as `handleSend` does, never one per process |
+
+### Going to production
+
+The code above is correct for one process; a real deployment needs these changes.
+
+1. **Shared state.** The login map and both limiters live in memory. With two or more instances, move them to Redis, or a user can send on one instance and get `no_pending_code` on the other.
+2. **The real client IP.** Behind nginx, a load balancer or Cloudflare, `clientIP` returns the proxy, so all users share one IP bucket and the number limit counts by number alone. Read the address from the header your proxy sets, and only on connections from that proxy, or anyone can forge the header and walk past the limit.
+3. **Your session.** `handleVerify` only reports `verified`. Issue your own cookie or token at the marked line.
+4. **Delivery questions.** Keep `MessageID` and poll `GET /messages/:id` until it reads `delivered` or `failed`; the SMS API has no delivery webhooks.
+5. **Money.** An OTP costs ₹0.25, charged when the operator confirms delivery; a failed message is not charged. Alert on `otpsRemaining`, because `INSUFFICIENT_BALANCE` stops every login.
+6. **Shutdown and logs.** Call `Server.Shutdown` on SIGTERM so a send in flight can finish, and log the last four digits of a phone number, not the whole number.
+
+Know the product limits as well: Indian mobile numbers only, one OTP per call, and one fixed message text with no app or brand name in it.
+
+## Frequently Asked Questions
+
+**Q: How do I send an OTP in Golang without an SDK?**
+
+A: Use `net/http`. POST JSON with `phoneNumber` to `https://api.startmessaging.com/otp/send`, with your key in `X-API-Key` and a fresh `X-Idempotency-Key`, and keep `data.requestId` from the `201` response. The API is plain HTTPS and JSON, so there is nothing to install.
+
+**Q: Do I need to generate or store the OTP in my Go service?**
+
+A: No. Leave `variables` out of the send request and the platform generates a 6-digit code, texts it and checks it at `POST /otp/verify`. Your service stores only the `requestId`, under the number and a random login id. If you prefer to check the code yourself, send your own 4 to 6 digit code as `variables.otp`.
+
+**Q: Is Go OTP verification by SMS the same as TOTP with a library like pquerna/otp?**
+
+A: No. TOTP (RFC 6238) is the authenticator-app method: the app and your server compute codes from a shared secret and no message is sent. SMS OTP sends a random code to a phone number, so it needs a delivery API. TOTP libraries do not send SMS.
+
+**Q: How do I test OTP login in Go without sending a real SMS?**
+
+A: Point the client at an `httptest.NewServer` whose handler answers `/otp/send` and `/otp/verify` with the documented JSON. The test in step 5 does this, so CI needs no API key, sends nothing and spends nothing.
+
+---
+
+The same two calls work from any backend. The [Node.js guide](/blog/send-otp-nodejs) covers the flow in the most detail, and there are versions for [Rust with Axum](/blog/send-otp-any-framework#rust-with-axum), [.NET and C#](/blog/send-otp-dotnet-csharp) and [Java with Spring Boot](/blog/send-otp-java-spring-boot). To run this service against real phones, [create an account](https://app.startmessaging.com/register), finish the KYC and put the key in the environment.

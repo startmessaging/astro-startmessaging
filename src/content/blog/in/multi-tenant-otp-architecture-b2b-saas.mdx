@@ -1,198 +1,313 @@
 ---
-title: "Multi-Tenant OTP Architecture: Isolating SMS for B2B SaaS Platforms"
-description: "Build a robust multi tenant otp architecture for B2B SaaS in India. Learn code patterns in Node.js to isolate sender IDs, DLT templates, API keys, and logs."
+title: "Multi-Tenant OTP Architecture for B2B SaaS in Node.js"
+description: "Multi-tenant OTP architecture for B2B SaaS in India: one API account or one per tenant, whose name the SMS shows, tenant caps, and bills for delivered OTPs."
 publishedAt: "2026-06-16"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: "tutorials"
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "multi tenant otp architecture"
-  - "b2b saas otp isolation"
+  - "b2b saas otp"
   - "tenant sms otp india"
   - "saas otp per tenant sender id"
   - "multi tenant sms api"
+  - "otp usage per tenant"
+  - "postgres row level security otp"
 relatedSlugs:
-  - "how-to-send-transactional-sms-india"
-  - "sms-api-abstraction-layer-multiple-providers"
-  - "best-bulk-sms-api-india-2026"
-  - "otp-delivery-rates-india"
+  - "otp-database-schema-best-practices"
+  - "idempotency-keys-otp"
+  - "sms-sender-id-india-otp-guide"
+  - "dpdp-act-sms-otp-india-developer-compliance-guide-2027"
 featured: false
+summary: "Use one OTP API account for all tenants and keep them apart in your own database: a tenant id on every send, in the idempotency key and in the verify lookup, plus a monthly cap enforced in one SQL statement. Give a tenant its own provider account only when it needs its own wallet or its own sender name."
 ---
 
-Building a B2B SaaS platform means designing for isolation. When multi-tenant applications onboard corporate clients, each client expects separate data storage, distinct user roles, and isolated brand representation. 
+A multi-tenant OTP architecture can run on one OTP API account if your own database keeps the tenants apart. Put the tenant id on every send, in the idempotency key and in the lookup before you verify, enforce each tenant's cap in one SQL statement, and bill only OTPs that were delivered. A tenant needs its own provider account only for its own wallet or its own sender name.
 
-For notification systems in India, this isolation extends to the SMS layer. A B2B e-commerce platform or school management SaaS cannot send OTPs using a single generic sender ID. Each tenant needs their own branded header (sender ID), custom [DLT templates](/blog/dlt-template-variables-rules-india), and detailed cost tracking to bill back SMS consumption. This tutorial shows you how to design a multi tenant otp architecture in Node.js that isolates SMS configurations, handles dynamic credential resolution, and manages cost allocations at scale.
+This tutorial is for a B2B SaaS in India, such as a school or store management platform, whose customers' users log in by SMS. It builds the tables and the Node.js code on the StartMessaging [OTP API](/otp-api) and tests the ways that tenants leak into each other. Allow about 90 minutes. You need Node.js 22 or newer, PostgreSQL, and an API key on an account with KYC done.
 
-## The B2B SaaS SMS Isolation Challenge
+## Should tenants share one OTP account?
 
-In a standard single-tenant app, your backend uses one API key and routes all OTP requests through a default DLT-registered header. In a B2B SaaS context, this shared approach breaks down for three reasons:
+Start with one shared account. Move a tenant to its own account when it wants to pay for its own messages or send under its own name. The API has no sub-accounts and no tenant field, so in the shared design all of the separation is yours to build.
 
-First, brand representation matters. If an enterprise customer uses your platform, their end-users expect to see an SMS header matching their brand (e.g., `MYCORP`), not your SaaS name. 
+| | One account, tenants in your database | One account, an API key per tenant | An account per tenant |
+|---|---|---|---|
+| Wallet | One, yours | One, yours | One each, topped up by the tenant |
+| KYC | Once | Once | Every tenant, 1 to 2 business days |
+| Stopping one tenant | Your cap | Your cap, or switch off its key | It runs out of its own balance |
+| Knowing who sent what | Your table | Your table, or `apiKeyId` on each message | Its own dashboard |
+| Secrets you store | One key | One key per tenant, encrypted | One key per tenant, encrypted |
+| Good for | Most platforms | A few tenants that you may need to cut off | A large tenant that wants its own bill |
 
-Second, compliance boundaries are rigid. Under TRAI regulations, templates must align with the sending business entity. If Tenant A sends notifications using templates registered to Tenant B's [Principal Entity](/blog/peid-registration-india) ID (PE-ID), carriers will block the messages during the template scrubbing phase.
+Separate keys do not separate everything. The limit of 1,200 requests a minute is counted per IP address, so tenants that send through your servers share it whichever key they use. The cap of 3 OTPs to one number in 5 minutes is counted per number, so a parent who logs in to two of your schools at once can meet it.
 
-Third, billing must be precise. SaaS operators need to track exactly how many messages each tenant sends. If you cannot measure usage per client account, you cannot calculate cost allocation or enforce monthly sending limits.
+Check one more thing before you put OTPs on a tenant's invoice. Our [terms of use](/terms-of-use) do not allow you to "resell or sublicense API access without written authorization". We read that as leaving you free to send login codes for your own product, including the logins of your tenants' users. The terms do not spell that case out, so describe your setup and ask us in writing before you build on it, and in any case before you charge tenants for OTPs. If the codes themselves are what you want to sell, start with [should you build an OTP SaaS product](/blog/build-otp-saas-product).
 
-## Architecture Options: Shared Key vs. Isolated Credentials
+## Whose name does the SMS show?
 
-When architecting multi-tenant SMS routing, developers generally choose between three patterns depending on the level of isolation required.
+Neither yours nor the tenant's. Every OTP goes out as one fixed message from one fixed sender: "Your OTP is 123456. Do not share this code with anyone. Powered by Start Messaging." You cannot set a brand name, a template or a sender ID per tenant. In return, neither you nor your tenants need [DLT registration](/dlt-free-otp).
 
-### Shared API Key with Tenant Metadata
-In this model, your SaaS uses a single StartMessaging API key. When triggering the `/otp/send` request, you pass a tenant identifier inside the variables payload. While this is simple to implement, it requires you to parse and aggregate API logs on your backend to calculate costs.
+So say it on the screen. "We have sent a code by SMS. It comes from Start Messaging" under the code field answers the question before a user takes the message for spam.
 
-### Per-Tenant Subaccounts
-This is the most secure pattern. You provision a separate subaccount under your main StartMessaging developer dashboard for each B2B tenant. Each subaccount gets its own API key, isolated wallet balance, and dedicated log history.
+A tenant that must have its own name in the SMS needs a different route, and most of the work is the tenant's:
 
-### Dynamic Tenant Configuration Resolver
-In this hybrid model, your application stores tenant-specific headers and template IDs in a metadata database. Before sending an OTP, the backend resolves the tenant's configuration from the database and forwards the custom credentials to the API.
+1. The tenant registers as a Principal Entity on an operator's DLT portal, in its own name.
+2. It registers its header and an OTP template. The rules for the header are in our [sender ID guide](/blog/sms-sender-id-india-otp-guide).
+3. It approves the chain of providers that carry its messages. Our [DLT guide for developers](/blog/dlt-registration-india-developer-guide) explains how that works.
+4. Your code sends that tenant's OTPs through a provider set up with those values.
 
-## Implementing Tenant-Aware OTP Routing in Node.js
+Sending on a customer's own DLT header and templates is available from us on request, outside the self-serve API. In your code it is a second adapter behind [one provider interface](/blog/sms-api-abstraction-layer-multiple-providers), chosen by tenant. This is informational content, not legal advice.
 
-We will build a dynamic tenant configuration resolver in [Node.js](/blog/send-otp-nodejs). This service queries a database to retrieve a tenant's specific sending headers and templates, formats the request, and dispatches the OTP through the gateway.
+## Step 1: create tables that keep tenants apart
 
-First, let us define our database schema mock and tenant routing logic.
-
-```javascript
-// tenant-resolver.js
-
-// Mock database containing B2B tenant credentials and configurations
-const tenantDatabase = {
-  'tenant_alpha_99': {
-    name: 'Alpha Retail',
-    apiKey: 'sm_live_alpha_key_xyz123',
-    templateId: 'DLT_TEMP_ALPHA_883',
-    senderHeader: 'ALPHAR'
-  },
-  'tenant_beta_44': {
-    name: 'Beta logistics',
-    apiKey: 'sm_live_beta_key_abc789',
-    templateId: 'DLT_TEMP_BETA_992',
-    senderHeader: 'BETALOG'
-  }
-};
-
-export async function resolveTenantConfig(tenantId) {
-  const config = tenantDatabase[tenantId];
-  if (!config) {
-    throw new Error(`Tenant configuration not found for ID: ${tenantId}`);
-  }
-  return config;
-}
-```
-
-Now, we will implement the core dispatching service. This service resolves the tenant config, constructs the API call, and logs the consumption metrics for cost allocation.
-
-```javascript
-// tenant-otp-dispatcher.js
-import { resolveTenantConfig } from './tenant-resolver.js';
-
-const GATEWAY_URL = 'https://api.startmessaging.com/otp/send';
-
-export async function dispatchTenantOtp(tenantId, phoneNumber, otpCode) {
-  try {
-    // 1. Resolve tenant configurations dynamically
-    const tenantConfig = await resolveTenantConfig(tenantId);
-
-    const payload = {
-      phoneNumber: phoneNumber,
-      templateId: tenantConfig.templateId,
-      variables: {
-        otp: otpCode,
-        appName: tenantConfig.name
-      }
-    };
-
-    // 2. Execute the API request using the tenant's isolated API Key
-    const response = await fetch(GATEWAY_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': tenantConfig.apiKey
-      },
-      body: JSON.stringify(payload)
-    });
-
-    const result = await response.json();
-
-    if (!response.ok) {
-      return {
-        success: false,
-        tenantId,
-        error: result.error?.message || 'Gateway dispatch failed'
-      };
-    }
-
-    // 3. Log usage data for internal cost allocation tracking
-    console.log(`[Billing Log] Tenant: ${tenantId} | SMS Sent to ${phoneNumber} | Message ID: ${result.data.messageId}`);
-    
-    return {
-      success: true,
-      tenantId,
-      messageId: result.data.messageId
-    };
-  } catch (error) {
-    console.error(`Failed to route OTP for tenant ${tenantId}:`, error.message);
-    return {
-      success: false,
-      tenantId,
-      error: error.message
-    };
-  }
-}
-
-// Example Execution
-const runDispatch = async () => {
-  const delivery = await dispatchTenantOtp('tenant_alpha_99', '+919876543210', '492811');
-  console.log('Result:', delivery);
-};
-
-runDispatch();
-```
-
- free of hardcoded values, the dispatcher resolves configuration parameters on a per-request basis. If a B2B client updates their brand header or DLT templates, you update the metadata database without restarting the SaaS application servers.
-
-## DLT Implications for B2B SaaS Platforms
-
-When running a B2B SaaS platform in India, you must plan for DLT registry rules. If your tenants require their own sender headers, they must complete entity registration on DLT portals (like Jio DLT or Airtel DLT).
-
-During registration, the tenant obtains a Principal Entity ID (PE-ID). They must then register their 6-character [sender ID](/blog/what-is-sms-sender-id) under their PE-ID. When you call the StartMessaging API, the platform passes these parameters to carrier routers. If there is a mismatch between the PE-ID, header, and templates, operator scrubbing engines block the message.
-
-To streamline onboarding for smaller clients, you can offer a shared compliance path. StartMessaging provides pre-registered DLT routes, allowing you to bypass individual tenant registrations. Your clients can use these pre-approved channels, while your billing logic continues to track cost allocations.
-
-## Cost Allocation and Billing Computations
-
-Outbound messages incur delivery costs. For Indian routes, StartMessaging bills at exactly ₹0.25/OTP. Your SaaS must track usage to prevent tenants from exhausting your corporate wallet.
-
-To manage this, implement a ledger service in your database. Every successful dispatch returns a message ID, which you log to a `tenant_sms_ledger` table containing the columns: `id`, `tenant_id`, `message_id`, `cost` (0.25), and `created_at`.
-
-At the end of the billing cycle, running a SQL query calculates the usage invoice for each client:
+Three tables are enough: the tenants with their caps, a counter for each month, and one row for each send. Row-level security on the third means that a query which forgets its tenant returns nothing.
 
 ```sql
-SELECT tenant_id, COUNT(id) as total_sms, SUM(cost) as total_cost 
-FROM tenant_sms_ledger 
-WHERE created_at >= '2026-06-01' AND created_at < '2026-07-01'
-GROUP BY tenant_id;
+CREATE TABLE tenants (
+  id           text PRIMARY KEY,
+  name         text NOT NULL,
+  monthly_cap  int  NOT NULL CHECK (monthly_cap > 0)
+);
+
+CREATE TABLE tenant_usage (
+  tenant_id  text NOT NULL REFERENCES tenants,
+  month      date NOT NULL,
+  sends      int  NOT NULL,
+  PRIMARY KEY (tenant_id, month)
+);
+
+CREATE TABLE otp_sends (
+  id          uuid PRIMARY KEY,
+  tenant_id   text NOT NULL REFERENCES tenants,
+  phone       text NOT NULL,
+  request_id  uuid,                              -- for POST /otp/verify
+  message_id  uuid,                              -- for GET /messages/:id
+  status      text NOT NULL DEFAULT 'reserved',  -- reserved, sent, delivered, failed
+  cost        numeric(10,4) NOT NULL DEFAULT 0,  -- filled in from the API, never assumed
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  checked_at  timestamptz                        -- last time we asked for its status
+);
+CREATE INDEX otp_sends_open ON otp_sends (tenant_id, checked_at NULLS FIRST, created_at) WHERE status = 'sent';
+
+-- A query that forgets its tenant sees nothing. FORCE applies this to the table's owner too.
+ALTER TABLE otp_sends ENABLE ROW LEVEL SECURITY;
+ALTER TABLE otp_sends FORCE ROW LEVEL SECURITY;
+CREATE POLICY one_tenant ON otp_sends
+  USING (tenant_id = current_setting('app.tenant_id', true));
 ```
 
-You can also enforce safety caps. By checking a tenant's monthly usage count before calling the resolver, you can block outgoing requests if a tenant exceeds their allocated credit limit, protecting your SaaS from billing spikes.
+The application must connect as an ordinary role. A PostgreSQL superuser skips row-level security, so a test run as `postgres` proves nothing. There is no column for the code: the API generates it, never returns it, and checks it. If you keep codes yourself, use the [OTP table design](/blog/otp-database-schema-best-practices), which counts a try and checks the code in one statement.
+
+## Step 2: send and verify for one tenant
+
+Every function takes the tenant id first. That id has to come from the host name or the logged-in session, never from the request body.
+
+```bash
+npm install pg
+```
+
+```javascript
+// tenant-otp.js: Node.js 22 or newer, PostgreSQL
+import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
+import pg from 'pg';
+
+const API = process.env.STARTMESSAGING_API_URL ?? 'https://api.startmessaging.com';
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const MONTH = `date_trunc('month', now() AT TIME ZONE 'Asia/Kolkata')::date`;
+
+export class OtpError extends Error {}
+
+/** One transaction in which row-level security shows this tenant's rows only. */
+async function asTenant(tenantId, work) {
+  const db = await pool.connect();
+  try {
+    await db.query('BEGIN');
+    await db.query(`SELECT set_config('app.tenant_id', $1, true)`, [tenantId]); // true: until COMMIT
+    const result = await work(db);
+    await db.query('COMMIT');
+    return result;
+  } catch (error) {
+    await db.query('ROLLBACK');
+    throw error;
+  } finally {
+    db.release();
+  }
+}
+
+async function callApi(method, path, body, headers = {}) {
+  const response = await fetch(`${API}${path}`, {
+    method,
+    headers: { 'Content-Type': 'application/json', 'X-API-Key': process.env.STARTMESSAGING_API_KEY, ...headers },
+    body: body && JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  });
+  return { status: response.status, ...(await response.json()) };
+}
+
+/** Counts the send against the tenant's cap in one statement, so parallel sends cannot pass it. */
+function reserve(tenantId, sendId, phone) {
+  return asTenant(tenantId, async (db) => {
+    const { rowCount } = await db.query(
+      `INSERT INTO tenant_usage AS u (tenant_id, month, sends) VALUES ($1, ${MONTH}, 1)
+       ON CONFLICT (tenant_id, month) DO UPDATE SET sends = u.sends + 1
+       WHERE u.sends < (SELECT monthly_cap FROM tenants WHERE id = $1)`,
+      [tenantId],
+    );
+    if (rowCount === 0) throw new OtpError('TENANT_CAP_REACHED');
+    await db.query('INSERT INTO otp_sends (id, tenant_id, phone) VALUES ($1, $2, $3)', [sendId, tenantId, phone]);
+  });
+}
+
+/** Keep the returned id in the server-side login session. The browser never needs it. */
+export async function sendTenantOtp(tenantId, phone) {
+  const sendId = randomUUID();
+  await reserve(tenantId, sendId, phone);
+
+  // All tenants share one API account, so the tenant is part of the idempotency key.
+  const headers = { 'X-Idempotency-Key': `${tenantId}:${sendId}` };
+  let result;
+  let maybeSent = false; // true once a try ends without a definite answer
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    result = await callApi('POST', '/otp/send', { phoneNumber: phone }, headers).catch(() => null);
+    const open = !result || result.status >= 500 || result.error?.code === 'IDEMPOTENCY_IN_PROGRESS';
+    if (!open) break;
+    maybeSent = true;
+    if (attempt < 3) await sleep(2000 * attempt); // then repeat with the same key
+  }
+
+  if (!result?.success) {
+    if (!maybeSent) {
+      // Refused on the first try: nothing was sent, so give the slot back.
+      await asTenant(tenantId, async (db) => {
+        await db.query(`UPDATE otp_sends SET status = 'failed' WHERE id = $1`, [sendId]);
+        await db.query(`UPDATE tenant_usage SET sends = sends - 1 WHERE tenant_id = $1 AND month = ${MONTH}`, [tenantId]);
+      });
+    }
+    throw new OtpError(result?.error.code ?? 'NO_ANSWER');
+  }
+  const { requestId, messageId } = result.data;
+  await asTenant(tenantId, (db) =>
+    db.query(`UPDATE otp_sends SET status = 'sent', request_id = $2, message_id = $3 WHERE id = $1`, [
+      sendId, requestId, messageId,
+    ]),
+  );
+  return sendId;
+}
+
+/** tenantId comes from the host name or the session, never from the request body. */
+export async function verifyTenantOtp(tenantId, sendId, code) {
+  const { rows } = await asTenant(tenantId, (db) =>
+    db.query('SELECT request_id, phone FROM otp_sends WHERE id = $1', [sendId]),
+  );
+  if (!rows[0]?.request_id) throw new OtpError('NO_PENDING_LOGIN');
+
+  const result = await callApi('POST', '/otp/verify', { requestId: rows[0].request_id, otpCode: code });
+  if (!result.success) throw new OtpError(result.error.code); // the API counts the tries
+  if (result.data.phoneNumber !== rows[0].phone) throw new OtpError('OTP_INVALID');
+  return { tenantId, phone: rows[0].phone };
+}
+
+/** Run on a timer for each tenant: asks what became of each SMS and records what it cost. */
+export async function settleTenant(tenantId, limit = 100) {
+  const { rows } = await asTenant(tenantId, (db) =>
+    // Least recently asked first, so rows that never reach a final status cannot hold up the rest.
+    db.query(
+      `UPDATE otp_sends SET checked_at = now()
+        WHERE id IN (SELECT id FROM otp_sends WHERE status = 'sent'
+                      ORDER BY checked_at NULLS FIRST, created_at LIMIT $1)
+       RETURNING id, message_id`,
+      [limit],
+    ),
+  );
+  for (const row of rows) {
+    const result = await callApi('GET', `/messages/${row.message_id}`).catch(() => null);
+    if (!result?.success || !['delivered', 'failed'].includes(result.data.status)) continue;
+    const cost = result.data.status === 'delivered' ? result.data.costAmount : 0;
+    await asTenant(tenantId, (db) =>
+      db.query('UPDATE otp_sends SET status = $2, cost = $3 WHERE id = $1', [row.id, result.data.status, cost]),
+    );
+  }
+}
+```
+
+Three lines in that file prevent the three classic leaks:
+
+- **The verify lookup.** All tenants share one API account, so `POST /otp/verify` accepts any `requestId` from that account. If the browser could post a `requestId`, a login on tenant A could be finished with a code sent for tenant B. Here the id is read under the tenant's own policy, and the number that comes back is compared with the one that was asked for.
+- **The idempotency key.** The key belongs to the account, not to a tenant. Two tenants that both number their logins from 1 would collide, and the second would get `409 IDEMPOTENCY_CONFLICT` or, for the same phone number, a replay that sends nothing. The tenant id in front prevents that. The rest of the rules are in [idempotency keys](/blog/idempotency-keys-otp).
+- **The cap.** The count and the check are one statement. Reading the count first and adding one afterwards lets parallel requests through; the test below shows how many.
+
+The slot goes back only when the first try was refused. After a timeout the SMS may be on its way, so a refusal on a later try proves nothing about it: the slot stays used and the row stays `reserved`. In the worst case the three tries take 36 seconds, 3 × 10 for the timeouts and 2 + 4 between them. If your users should not wait on that, run the send from a queue.
+
+## Step 3: bill tenants for what was delivered
+
+Count delivered messages, not sends. You pay ₹0.25 when the operator confirms delivery and nothing for a failed message, so a ledger that writes 0.25 at the moment of sending overcharges your tenants.
+
+The SMS API has no delivery webhooks, so `settleTenant()` asks `GET /messages/:id` for each open row and stores the `costAmount` it returns. Run it every few minutes. It starts with the rows it asked about longest ago, so messages that stay at `sent` cannot hold up the billing of newer ones. The reference does not say how long a message can stay at `sent`, so pick an age after which you stop asking and look at those rows by hand. For a large volume, use the schedule in our [delivery status tutorial](/blog/webhooks-otp-delivery-status-guide), because these requests count toward the 1,200 a minute.
+
+The month's figures for one tenant are then one query, run inside `asTenant()`:
+
+```sql
+SELECT count(*) FILTER (WHERE status = 'delivered') AS delivered,
+       count(*) FILTER (WHERE status = 'failed')    AS failed,
+       sum(cost)                                    AS cost_in_rupees
+  FROM otp_sends
+ WHERE created_at >= timestamptz '2026-12-01 00:00+05:30'
+   AND created_at <  timestamptz '2027-01-01 00:00+05:30';
+```
+
+Rows still at `reserved` are not in that sum, though one of them may have been delivered. Compare the month's total with your wallet's debits before you send invoices.
+
+Two more things are easy to miss. The month has to start at midnight in India and not in UTC, which is why the query names `+05:30`. And Razorpay's fee, 2% plus GST on that fee, is added when you top up the wallet. Say 40 tenants use 1,500 delivered OTPs each: 40 × 1,500 × ₹0.25 = ₹15,000 of messages, plus about ₹24 on each ₹1,000, or ₹360, in top-up fees.
+
+One wallet also means one shared failure. If it runs empty, every tenant's logins stop with `INSUFFICIENT_BALANCE`. Read `GET /wallet/balance` on a timer, and alert while there is still a day of sends left.
+
+## What we tested, and the problems to expect
+
+On 25 December 2026 we ran the files on Node.js 26.4.0 with `pg` 8.23.1 and PostgreSQL 16.14, against a local stub that answers in the shapes of the [API reference](/docs/sms/send-sms). Nothing was sent to the live API.
+
+| Test | Result |
+|---|---|
+| Tenant B verifies with tenant A's send id and the right code | `NO_PENDING_LOGIN` |
+| The same code used twice by tenant A | Verified once, then `OTP_ALREADY_VERIFIED` |
+| 200 sends at once for a tenant with a cap of 50 | 50 sent, 150 refused with `TENANT_CAP_REACHED` |
+| The same 200 with a cap that is read first and raised afterwards | 163 to 200 let through, depending on the size of the connection pool |
+| A send refused with `OTP_SEND_FAILED` | The slot was given back; the count stayed at 0 |
+| The SMS went out, but the answer was lost | `sent` after 12 seconds with the same key; 1 SMS |
+| The answer was lost and the repeat got a `429` or a `401` | Error to the user, slot kept, row `reserved` |
+| The API took 12 seconds to answer | `sent` after 12 seconds; 1 SMS |
+| 100 messages stuck at `sent`, then 10 delivered ones | All 10 settled on the second run of 100 |
+| One status request that never answered | The other rows in that run were settled |
+| One delivered and one failed message, settled | ₹0.25 for the first, ₹0 for the second |
+| A query with no tenant set | 0 of 166 rows |
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| One tenant's sale slows down everyone's logins | A shared request budget | A limit per minute for each tenant, or a queue with a turn for each |
+| A script on one tenant's login page empties the wallet | The monthly cap is the only limit | Per-IP and per-number limits in front of the send |
+| Row-level security seems to do nothing | The app connects as a superuser | Use an ordinary role and keep `FORCE` |
+| Rows stay at `reserved` | The send got no definite answer in three tries | Count them against the cap, and have the user ask again |
+| A tenant asks for its users' data to be erased | Rows without a tenant id | Every row has one here; see the [DPDP guide for OTP logs](/blog/dpdp-act-sms-otp-india-developer-compliance-guide-2027) |
 
 ## Frequently Asked Questions
 
-**Q: Can multiple tenants share one DLT-registered sender ID?**
+**Q: Can each tenant have its own sender ID for OTP SMS?**
 
-A: Yes. Your tenants can share a generic sender ID (such as `STRMSG`). In this case, the SMS body will display the generic header, but you can customize the business name inside the message text variables (e.g., "Your OTP for Alpha Retail is...").
+A: Not on our self-serve OTP API, where every OTP uses one sender and one message. A tenant that wants its own header needs its own DLT registration, header and template, and a provider that sends custom templates. We offer sending on a customer's own header and templates on request.
 
-**Q: How do you onboard a new tenant's SMS config without downtime?**
+**Q: Can I put the tenant's name in the OTP message?**
 
-A: By storing configurations in a metadata database instead of system environment variables. When a new tenant registers, your onboarding script inserts a config row into your database. The routing resolver fetches this configuration on the next API call, requiring no deployment cycle.
+A: No. The text is fixed, and an `appName` value from an older integration is accepted but has no effect. Show the tenant's name on the login screen, and tell the user that the SMS comes from Start Messaging.
 
-**Q: Do I need separate API keys for every tenant?**
+**Q: Do I need a separate API key for every tenant?**
 
-A: It is not mandatory, but it is recommended for large enterprise tenants who require strict data isolation. For standard SMB tenants, using a single master API key and routing messages using separate dynamic `templateId` properties is more cost-effective.
+A: No. One key with a tenant id on every row in your database is enough for most platforms. Separate keys help when you may need to cut one tenant off at once. They do not split the wallet or the per-IP request limit.
 
-**Q: How does the system handle wallet depletion for a single tenant?**
+**Q: How do I stop one tenant from using up the whole wallet?**
 
-A: If you use the subaccount pattern, only that tenant's API calls will fail when their sub-wallet drops below the threshold. If you use a single master wallet, you must build credit-limit checks into your application code to pause routing for clients who have depleted their allocated balance.
+A: Give each tenant a monthly cap and enforce it in the same SQL statement that counts the send, so parallel requests cannot pass it. Add per-IP and per-number limits, because a cap alone still lets a script burn a month's allowance in minutes.
 
-Ready to build a scalable B2B notification engine? Sign up for a developer account at [StartMessaging Dashboard](https://app.startmessaging.com) (minimum top-up ₹1,000) and start testing multi-tenant routing configurations.
+---
+
+Create the tables, set a cap of 3 on a test tenant and try to pass it. Then add the resend timer and sessions from our [OTP verification flow](/blog/otp-verification-flow), or [create a StartMessaging account](https://app.startmessaging.com/register) to get a key.

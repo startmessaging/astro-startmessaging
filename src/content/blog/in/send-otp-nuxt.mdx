@@ -1,173 +1,587 @@
 ---
-title: "How to Send OTP with Nuxt 3 (2026)"
-description: "Nuxt 3 OTP login tutorial using the StartMessaging API: server routes, useRuntimeConfig for secrets, signed cookies, and a two-step verification flow."
+title: "How to Send OTP in Nuxt 4: Server Routes, Sealed Sessions"
+description: "Send OTP in Nuxt 4 with two server routes and the sealed sessions built into nuxt/server. Covers a login page, route guard, real logout, tests and common traps."
 publishedAt: "2026-05-07"
 updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "send otp nuxt"
-  - "nuxt 3 otp"
+  - "send otp in nuxt"
+  - "nuxt otp login"
+  - "nuxt 4 authentication"
+  - "nuxt usesession"
+  - "nuxt sealed session cookie"
   - "nuxt sms otp"
-  - "nuxt authentication"
+  - "nuxt auth utils otp"
 relatedSlugs:
+  - "send-otp-astro"
   - "send-otp-sveltekit"
   - "send-otp-nextjs-app-router"
-  - "send-otp-remix"
   - "send-otp-nodejs"
 featured: false
+summary: "Nuxt 4 can run an OTP login with its own parts. One server route sends the code and seals the request id into a short-lived cookie. Another checks the code and seals the number the API returns into a login cookie. A list of logged-out ids makes logout final, and route middleware only decides which page to show."
 ---
 
+To send OTP in Nuxt 4, write two server routes. `send.post.ts` passes the +91 number to `POST /otp/send` and seals the returned `requestId` in a cookie with `useSession` from `nuxt/server`. `verify.post.ts` sends that id with the typed code to `POST /otp/verify` and seals the number the API answers with in a second cookie. The platform makes, texts and checks the code.
 
-Nuxt 3 + Nitro gives you typed server routes with native cookie
-        helpers — a tidy match for OTP login. This tutorial wires 
-        [StartMessaging](/otp-api).
+This tutorial builds the whole login on the [StartMessaging OTP API](/otp-api) with Nuxt 4.7 and Zod. Since version 4.6 Nuxt has sealed sessions of its own, so you need no signing code and no auth module. A sealed cookie has one weakness, though: the server cannot take it back. The post shows where that matters and closes the gap with a few lines.
 
+## Set up Nuxt 4 and the runtime config
 
-## Setup
-      
 ```bash
-pnpm create nuxt@latest otp-nuxt
-cd otp-nuxt && pnpm install
-pnpm add zod
+npm create nuxt@latest otp-app -- --template minimal --packageManager npm --no-gitInit --no-modules
+cd otp-app
+npm install zod
+npm install --save-dev @nuxt/test-utils vitest vue-tsc typescript
 ```
 
+Declare the settings in `nuxt.config.ts` with empty values:
 
-## Runtime Config
-      
 ```typescript
 // nuxt.config.ts
 export default defineNuxtConfig({
+  compatibilityDate: '2026-12-25',
   runtimeConfig: {
-    smApiKey: process.env.SM_API_KEY,
-    smBaseUrl: 'https://api.startmessaging.com',
-    sessionSecret: process.env.SESSION_SECRET,
+    // Filled when the server starts, from NUXT_STARTMESSAGING_API_KEY and so on.
+    startmessagingApiKey: '',
+    startmessagingBaseUrl: 'https://api.startmessaging.com',
+    logoutsRedisUrl: '', // see "Before production"
   },
-});
+})
 ```
 
+Then put the real ones in `.env`:
 
-## Server Routes
-      
+```bash
+NUXT_STARTMESSAGING_API_KEY=sm_live_your_api_key_here
+NUXT_APP_SECRET=paste_the_output_of_openssl_rand_-base64_32
+```
+
+Nuxt fills each key from the variable with the same name in capitals after `NUXT_`, when the server starts. Do not write `process.env.SOME_KEY` in this file. We tried it: the value present during the build was copied into the `.output` folder, and the one set on the server was ignored. Keep the key out of `runtimeConfig.public` as well, because that part goes to the browser.
+
+The API key comes from a [StartMessaging account](https://app.startmessaging.com/register) with mobile verification and KYC finished; until then a send answers `403 FORBIDDEN`. An OTP costs ₹0.25 when it is delivered.
+
+## Step 1: Write the API client in server/utils
+
+Files in `server/utils` are auto-imported by your routes and never reach the browser.
+
 ```typescript
-// server/api/auth/send.post.ts
-import { randomUUID, randomInt } from 'node:crypto';
+// server/utils/otp.ts
+import { createError, useRuntimeConfig } from 'nuxt/server'
 
-type SendData = { otpRequestId: string; messageId: string; status: string };
+export class OtpError extends Error {
+  constructor(
+    readonly code: string, // error.code from the API: branch on this
+    readonly status = 0, // 0 when no answer arrived
+    readonly attemptsLeft?: number,
+  ) {
+    super(`${code} (HTTP ${status})`)
+  }
+}
 
-export default defineEventHandler(async (event) => {
-  const cfg = useRuntimeConfig();
-  const { phoneNumber } = await readBody(event);
-  const data = await $fetch<{ data: SendData }>(`${cfg.smBaseUrl}/otp/send`, {
-    method: 'POST',
-    headers: { 'X-API-Key': cfg.smApiKey, 'Content-Type': 'application/json' },
-    body: {
-      phoneNumber,
-      // Generated on the server; StartMessaging delivers it
-      variables: { otp: String(randomInt(100000, 1000000)) },
-      idempotencyKey: randomUUID(),
-    },
-  });
-  setCookie(event, 'otp_req', data.data.otpRequestId, {
-    httpOnly: true, sameSite: 'lax', secure: true, maxAge: 900,
-  });
-  return { status: data.data.status };
-});
+async function post(path: string, body: object, headers: Record<string, string> = {}) {
+  const { startmessagingApiKey, startmessagingBaseUrl } = useRuntimeConfig()
+  let res: Response
+  try {
+    res = await fetch(startmessagingBaseUrl + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-API-Key': startmessagingApiKey, ...headers },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
+    })
+  }
+  catch {
+    throw new OtpError('NO_ANSWER')
+  }
+  const json = await res.json().catch(() => null)
+  if (res.ok && json?.data) return json.data
+  const error = json?.error
+  throw new OtpError(error?.code ?? 'UNEXPECTED_RESPONSE', res.status, error?.details?.attemptsLeft)
+}
+
+/** Texts a platform-generated code. One key never texts twice, so a lost call is repeated. */
+export async function sendOtp(phoneNumber: string, key: string): Promise<{ requestId: string, expiresAt: string }> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await post('/otp/send', { phoneNumber }, { 'X-Idempotency-Key': key })
+    }
+    catch (err) {
+      const { code, status } = err as OtpError
+      const repeat = status >= 500 || code === 'NO_ANSWER' || code === 'IDEMPOTENCY_IN_PROGRESS'
+      if (!repeat || attempt === 3) throw err
+      await new Promise((resolve) => setTimeout(resolve, attempt * 1000))
+    }
+  }
+}
+
+/** Returns the proven number. Never repeated: each call uses up one of 3 tries. */
+export async function verifyOtp(requestId: string, otpCode: string): Promise<string> {
+  return (await post('/otp/verify', { requestId, otpCode })).phoneNumber
+}
+
+const FINISHED: Record<string, string> = {
+  OTP_ATTEMPTS_EXCEEDED: 'No tries left. Ask for a new code.',
+  OTP_EXPIRED: 'That code has expired. Ask for a new one.',
+  OTP_ALREADY_VERIFIED: 'That code was already used. Ask for a new one.',
+  NOT_FOUND: 'That code no longer works. Ask for a new one.',
+}
+
+/** Turns a refusal into what the visitor may read. A 410 means this code is finished. */
+export function explain(err: unknown) {
+  if (!(err instanceof OtpError)) throw err
+  const { code, status, attemptsLeft } = err
+  if (code === 'OTP_INVALID' && attemptsLeft) {
+    return createError({ status: 400, message: `That code is not right. Tries left: ${attemptsLeft}.` })
+  }
+  if (code === 'OTP_INVALID') return createError({ status: 410, message: FINISHED.OTP_ATTEMPTS_EXCEEDED })
+  if (code in FINISHED) return createError({ status: 410, message: FINISHED[code] })
+  if (code === 'RATE_LIMIT_EXCEEDED' && status === 400) {
+    return createError({ status: 429, message: 'Too many codes to this number. Wait 5 minutes.' })
+  }
+  console.error('OTP call failed:', err.message) // key, KYC, balance, network: ours to fix
+  return createError({ status: 503, message: 'We could not do that just now. Try again in a minute.' })
+}
 ```
 
-      
+The send carries an `X-Idempotency-Key`, so it can be repeated after a lost answer without a second SMS. The verify is not repeated: if the answer to a right code gets lost, that code is spent and the visitor has to ask for a new one. The [SMS OTP API reference](/docs/sms/send-sms) has the full error list.
+
+## Step 2: Choose what the sealed cookies hold
+
+`useSession` encrypts and signs its data, so the browser carries the cookie but cannot read or change it. Each cookie name gets its own key, derived from `NUXT_APP_SECRET`.
+
 ```typescript
 // server/utils/session.ts
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createError, useSession, type SessionEvent } from 'nuxt/server'
 
-const sign = (body: string, secret: string) => createHmac('sha256', secret).update(body).digest('base64url');
+const WEEK = 7 * 24 * 60 * 60
+type Pending = { requestId: string, phone: string, sentAt: number }
 
-/** The cookie value: the proven number, an expiry, and a signature nobody can make without the secret. */
-export function createSession(phone: string, secret: string, maxAge = 1800): string {
-  if (!secret || secret.length < 32) throw new Error('SESSION_SECRET must be at least 32 characters');
-  const body = `${phone}.${Math.floor(Date.now() / 1000) + maxAge}`;
-  return `${body}.${sign(body, secret)}`;
+/** 10 minutes between "Send code" and "Verify". Holds what the browser must not choose. */
+export const pendingLogin = (event: SessionEvent) =>
+  useSession<{ pending?: Pending }>(event, { name: 'otp-pending', maxAge: 600 })
+
+/** The login itself: a second cookie, sealed with a key of its own. */
+const login = (event: SessionEvent) => useSession<{ phone?: string }>(event, { name: 'login', maxAge: WEEK })
+
+export async function logIn(event: SessionEvent, phone: string) {
+  const session = await login(event)
+  await session.clear() // a new id for every login
+  await session.update({ phone })
 }
 
-/** The signed-in number, or null when the cookie is missing, altered or expired. */
-export function readSession(value: string | undefined, secret: string): string | null {
-  const [phone, expires, mac] = (value ?? '').split('.');
-  if (!phone || !expires || !mac || !secret) return null;
-  const given = Buffer.from(mac);
-  const right = Buffer.from(sign(`${phone}.${expires}`, secret));
-  if (given.length !== right.length || !timingSafeEqual(given, right)) return null;
-  return Number(expires) > Date.now() / 1000 ? phone : null;
+/** For every handler that returns private data: the proven number, or a 401. */
+export async function requirePhone(event: SessionEvent): Promise<string> {
+  const { id, data } = await login(event)
+  if (!data.phone || await useStorage('logouts').hasItem(id)) {
+    throw createError({ status: 401, message: 'Log in first.' })
+  }
+  return data.phone
 }
-```
 
-The session cookie is signed, and it holds the number the API confirmed. A fixed value such as `verified` would let anyone type the cookie in by hand and be signed in. Check it with `readSession` on every request that needs a login, and create the secret once with `openssl rand -base64 32`.
-
-```typescript
-// server/api/auth/verify.post.ts
-export default defineEventHandler(async (event) => {
-  const cfg = useRuntimeConfig();
-  const { otpCode } = await readBody(event);
-  const requestId = getCookie(event, 'otp_req');
-  if (!requestId) throw createError({ statusCode: 400, message: 'No active OTP' });
-  const { data } = await $fetch<{ data: { phoneNumber: string } }>(`${cfg.smBaseUrl}/otp/verify`, {
-    method: 'POST',
-    headers: { 'X-API-Key': cfg.smApiKey, 'Content-Type': 'application/json' },
-    body: { requestId, otpCode },
-  });
-  deleteCookie(event, 'otp_req');
-  setCookie(event, 'session', createSession(data.phoneNumber, cfg.sessionSecret), { httpOnly: true, sameSite: 'lax', secure: true, maxAge: 1800 });
-  return { verified: true };
-});
-```
-
-
-## Auth Composable
-      
-```typescript
-// composables/useAuth.ts
-export function useAuth() {
-  return {
-    sendOtp: (phoneNumber: string) =>
-      $fetch('/api/auth/send', { method: 'POST', body: { phoneNumber }}),
-    verifyOtp: (otpCode: string) =>
-      $fetch('/api/auth/verify', { method: 'POST', body: { otpCode }}),
-  };
+/** Deleting the cookie is not enough: a copy of it stays valid, so remember its id. */
+export async function logOut(event: SessionEvent) {
+  const session = await login(event)
+  if (session.data.phone) await useStorage('logouts').setItem(session.id, Date.now(), { ttl: WEEK })
+  await session.clear()
 }
 ```
 
+Three details carry the security here:
 
-## Login Page
-      
+- **Two cookies, two keys.** We pasted the value of `otp-pending` into the `login` cookie and got a 401. A number that was only typed can never pass as a proven one. A refusal clears only the first cookie, so a late second request cannot undo a login that has just succeeded.
+- **Logout is remembered.** A sealed cookie is valid until its time runs out, wherever a copy of it is. `logOut` stores the session id, and `requirePhone` refuses it from then on.
+- **No counters in the cookie.** A visitor can put an old cookie back, and a counter inside would go back with it. After three wrong codes we replayed the first cookie with the right code, and the API still refused, because it keeps the count of tries.
+
+Import these helpers from `nuxt/server` by name. The `useSession` that Nuxt 4 auto-imports is an older one from h3 that needs a password of its own. If a handler uses the auto-imported `defineEventHandler` with these helpers, it stops with error `NUXT_E8012`. The [Nuxt upgrade guide](https://nuxt.com/docs/4.x/getting-started/upgrade#moving-to-nuxtserver) explains the two sets (read on 25 December 2026).
+
+## Step 3: Add the server routes
+
 ```typescript
-<!-- pages/login.vue -->
+// server/api/otp/send.post.ts
+import { createError, defineHandler, readValidatedBody } from 'nuxt/server'
+import { z } from 'zod'
+
+// Drops spaces and dashes but keeps a +, so a foreign number cannot pass as an Indian one.
+const indianMobile = z.string().max(20).transform((typed, ctx) => {
+  const digits = typed.replace(/[\s-]/g, '').match(/^(?:\+91|91|0)?([6-9]\d{9})$/)?.[1]
+  if (digits) return `+91${digits}`
+  ctx.addIssue({ code: 'custom', message: 'Enter a 10-digit Indian mobile number.' })
+  return z.NEVER
+})
+const Body = z.object({ phone: indianMobile, attempt: z.uuid() })
+
+export default defineHandler(async (event) => {
+  const { phone, attempt } = await readValidatedBody(event, Body, {
+    onError: ({ issues }) => ({ status: 400, message: issues[0]?.message }),
+  })
+  const session = await pendingLogin(event)
+  const last = session.data.pending
+  if (last?.phone === phone && Date.now() - last.sentAt < 30_000) {
+    throw createError({ status: 429, message: 'Wait 30 seconds before asking for another code.' })
+  }
+  const { requestId } = await sendOtp(phone, `${attempt}:${phone}`)
+    // An old key can replay a code that has expired since. Then this is a new OTP.
+    .then((sent) => Date.parse(sent.expiresAt) < Date.now() ? sendOtp(phone, crypto.randomUUID()) : sent)
+    .catch((err) => { throw explain(err) })
+  await session.update({ pending: { requestId, phone, sentAt: Date.now() } })
+  return { sentTo: phone }
+})
+```
+
+```typescript
+// server/api/otp/verify.post.ts
+import { createError, defineHandler, readValidatedBody } from 'nuxt/server'
+import { z } from 'zod'
+
+const Body = z.object({ code: z.string().trim().regex(/^\d{6}$/, 'Enter the 6 digits from the SMS.') })
+
+export default defineHandler(async (event) => {
+  const { code } = await readValidatedBody(event, Body, {
+    onError: ({ issues }) => ({ status: 400, message: issues[0]?.message }),
+  })
+  const session = await pendingLogin(event)
+  const { pending } = session.data
+  if (!pending) throw createError({ status: 410, message: 'Ask for a code first.' })
+
+  const phone = await verifyOtp(pending.requestId, code).catch(async (err) => {
+    const problem = explain(err)
+    if (problem.status === 410) await session.clear()
+    throw problem
+  })
+  await logIn(event, phone) // the number the API proved, not one from the browser
+  await session.clear()
+  return { phone }
+})
+```
+
+`verify` reads a code from the body and nothing else. In our test we sent another phone number along with a right code, and the login still belonged to the number that got the SMS.
+
+Three small routes complete the set. The first lets the page survive a reload, the second is the pattern for any private data, and the third ends the login:
+
+```typescript
+// server/api/otp/pending.get.ts
+import { defineHandler } from 'nuxt/server'
+
+export default defineHandler(async (event) => {
+  const { data } = await pendingLogin(event)
+  return { sentTo: data.pending?.phone ?? '' } // never the request id
+})
+```
+
+```typescript
+// server/api/me.get.ts
+import { defineHandler } from 'nuxt/server'
+
+export default defineHandler(async (event) => ({ phone: await requirePhone(event) }))
+```
+
+```typescript
+// server/api/logout.post.ts
+import { defineHandler } from 'nuxt/server'
+
+export default defineHandler(async (event) => {
+  await logOut(event)
+  return { ok: true }
+})
+```
+
+Nuxt does not check where a form post comes from. Before we added the next file, a plain HTML form on another site could make a visitor's browser request an SMS from our app, at your cost. A browser too old to send the `Sec-Fetch-Site` header is still let through.
+
+```typescript
+// server/middleware/same-origin.ts
+import { createError, defineHandler, getRequestHeader } from 'nuxt/server'
+
+/** Browsers say where a request comes from. Another site must not post to ours. */
+export default defineHandler((event) => {
+  const from = getRequestHeader(event, 'sec-fetch-site')
+  if (event.req.method === 'POST' && from && from !== 'same-origin') {
+    throw createError({ status: 403, message: 'Cross-site request refused.' })
+  }
+})
+```
+
+## Step 4: Build the login page and the guard
+
+```html
+<!-- app/pages/login.vue -->
 <script setup lang="ts">
-const { sendOtp, verifyOtp } = useAuth();
-const phone = ref('');
-const code = ref('');
-const stage = ref<'phone' | 'verify'>('phone');
-async function handleSend() {
-  await sendOtp(phone.value); stage.value = 'verify';
+const { data: pending } = await useFetch('/api/otp/pending')
+const sentTo = ref(pending.value?.sentTo ?? '')
+const phone = ref('')
+const code = ref('')
+const problem = ref('')
+const busy = ref(true) // until the page has hydrated, then during each call
+const attempt = ref('')
+
+// sessionStorage survives a reload, so a send that was cut off is repeated with its own key.
+function newAttempt() {
+  attempt.value = crypto.randomUUID()
+  sessionStorage.setItem('attempt', attempt.value)
 }
-async function handleVerify() {
-  await verifyOtp(code.value); navigateTo('/dashboard');
+
+onMounted(() => {
+  attempt.value = sessionStorage.getItem('attempt') ?? ''
+  if (!attempt.value) newAttempt()
+  busy.value = false
+})
+
+async function run(work: () => Promise<unknown>) {
+  if (busy.value) return
+  busy.value = true
+  problem.value = ''
+  try {
+    await work()
+  }
+  catch (err) {
+    const { status, data } = err as { status?: number, data?: { message?: string } }
+    problem.value = data?.message ?? 'No answer from the server. Try again.'
+    if (status === 410) sentTo.value = '' // this code is finished
+  }
+  busy.value = false
 }
+
+const send = () => run(async () => {
+  const body = { phone: phone.value, attempt: attempt.value }
+  sentTo.value = (await $fetch('/api/otp/send', { method: 'POST', body })).sentTo
+  newAttempt() // the next send is a new one; a failed send keeps its key
+  code.value = ''
+})
+
+const verify = () => run(async () => {
+  await $fetch('/api/otp/verify', { method: 'POST', body: { code: code.value } })
+  await navigateTo('/account')
+})
 </script>
+
 <template>
-  <form v-if="stage === 'phone'" @submit.prevent="handleSend">
-    <input v-model="phone" placeholder="+919876543210" />
-    <button>Send OTP</button>
-  </form>
-  <form v-else @submit.prevent="handleVerify">
-    <input v-model="code" placeholder="482910" />
-    <button>Verify</button>
-  </form>
+  <main>
+    <h1>Log in</h1>
+    <p role="alert">{{ problem }}</p>
+    <form v-if="sentTo" @submit.prevent="verify">
+      <label>Code sent to {{ sentTo }}
+        <input v-model="code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required>
+      </label>
+      <button :disabled="busy">Verify</button>
+      <button type="button" :disabled="busy" @click="sentTo = ''">Use another number or resend</button>
+    </form>
+    <form v-else @submit.prevent="send">
+      <label>Mobile number
+        <input v-model="phone" name="phone" type="tel" autocomplete="tel" required>
+      </label>
+      <button :disabled="busy">Send code</button>
+    </form>
+  </main>
 </template>
 ```
 
+`busy` starts as `true` on purpose. Nuxt sends the form as HTML before Vue is running, and a click in that moment would make the browser submit it the old way, with the phone number in the address bar. The disabled button prevents that, and later it stops a double click. It also means that this page needs JavaScript. `attempt` changes only after a send that worked, so a second press after an error, or a reload during the send, repeats the same send.
 
-## FAQ
+The page to protect, and the middleware that guards it:
 
-Same flow in [Next.js](/blog/send-otp-nextjs-app-router), SvelteKit, Remix? See our 
-        [tutorial library](/blog).
+```html
+<!-- app/pages/account.vue -->
+<script setup lang="ts">
+definePageMeta({ middleware: 'auth' })
+const phone = useState('phone')
 
+async function logOut() {
+  await $fetch('/api/logout', { method: 'POST' })
+  await navigateTo('/login')
+}
+</script>
+
+<template>
+  <main>
+    <p>Signed in as {{ phone }}</p>
+    <button @click="logOut">Log out</button>
+  </main>
+</template>
+```
+
+```typescript
+// app/middleware/auth.ts
+export default defineNuxtRouteMiddleware(async () => {
+  const phone = useState('phone', () => '')
+  try {
+    phone.value = (await useRequestFetch()('/api/me')).phone
+  }
+  catch {
+    phone.value = ''
+    return navigateTo('/login')
+  }
+})
+```
+
+`useRequestFetch` passes the visitor's cookie along when the page is rendered on the server; plain `$fetch` would not. Set `app/app.vue` to `<template><NuxtPage /></template>` so the pages show.
+
+Two things to keep in mind about this guard:
+
+**It protects the view, not the data.** Route middleware also runs in the browser, where anyone can skip it. Every server route that returns something private has to call `requirePhone` itself.
+
+**Keep the visitor in `useState`, never in a `ref` outside `setup`.** A module on the server is shared by all requests. We put a phone number in such a `ref`, opened the page again without it, and the second visitor saw the first one's number.
+
+## Step 5: Test the real server
+
+`@nuxt/test-utils` builds the app and starts it. A small fake API stands behind it and returns whatever the test queued.
+
+```typescript
+// test/login.test.ts
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { fetch, setup } from '@nuxt/test-utils/e2e'
+import { beforeEach, expect, test } from 'vitest'
+
+type Answer = [status: number, body?: object]
+let answers: Answer[] = []
+let calls: { path?: string, key?: string | string[] }[] = []
+let cookies: Record<string, string> = {}
+
+// Stands in for the API: returns the next queued answer and records the call.
+const api = createServer((req, res) => {
+  calls.push({ path: req.url, key: req.headers['x-idempotency-key'] })
+  const [status, body] = answers.shift()!
+  if (!status) return req.socket.destroy()
+  res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(body))
+}).listen(0, '127.0.0.1')
+await once(api, 'listening')
+
+// Builds the app once and starts the real server.
+await setup({
+  env: {
+    NUXT_APP_SECRET: 'only-for-tests-only-for-tests-only-for-tests',
+    NUXT_STARTMESSAGING_API_KEY: 'sm_live_test',
+    NUXT_STARTMESSAGING_BASE_URL: `http://127.0.0.1:${(api.address() as AddressInfo).port}`,
+  },
+})
+beforeEach(() => {
+  answers = []
+  calls = []
+  cookies = {}
+})
+
+const PHONE = '+919876543210'
+const sent: Answer = [201, { data: { requestId: '98ed10e6-4314-4802-b64a-c63d06db6bef' } }]
+const verified: Answer = [200, { data: { verified: true, phoneNumber: PHONE } }]
+const refused = (status: number, code: string, details?: object): Answer => [status, { error: { code, details } }]
+
+async function call(path: string, body?: object) {
+  const cookie = Object.entries(cookies).map((pair) => pair.join('=')).join('; ')
+  const headers = { cookie, 'content-type': 'application/json' }
+  const res = await fetch(path, body ? { method: 'POST', headers, body: JSON.stringify(body) } : { headers })
+  for (const line of res.headers.getSetCookie()) {
+    const [, name, value] = line.match(/^([^=]+)=([^;]*)/)!
+    cookies[name!] = value!
+  }
+  return { status: res.status, body: await res.json() }
+}
+const send = (attempt = crypto.randomUUID()) => call('/api/otp/send', { phone: '98765 43210', attempt })
+const verify = (code: string, more = {}) => call('/api/otp/verify', { code, ...more })
+
+test('a right code logs in the number the API proved', async () => {
+  answers = [sent, verified]
+  await send()
+  await verify('482913', { phone: '+919999999999' })
+  expect((await call('/api/me')).body).toEqual({ phone: PHONE })
+})
+
+test('neither a made-up cookie nor the pending one is a login', async () => {
+  answers = [sent]
+  await send()
+  for (const value of ['verified', PHONE, cookies['otp-pending']!]) {
+    cookies.login = value
+    expect((await call('/api/me')).status).toBe(401)
+  }
+})
+
+test('a wrong code keeps the login, an expired one ends it', async () => {
+  answers = [sent, refused(400, 'OTP_INVALID', { attemptsLeft: 2 }), refused(410, 'OTP_EXPIRED')]
+  await send()
+  expect((await verify('000000')).body.message).toContain('Tries left: 2')
+  expect((await call('/api/otp/pending')).body).toEqual({ sentTo: PHONE })
+  expect((await verify('482913')).status).toBe(410)
+  expect((await call('/api/otp/pending')).body).toEqual({ sentTo: '' })
+})
+
+test('a cookie copied before logout stops working', async () => {
+  answers = [sent, verified]
+  await send()
+  await verify('482913')
+  const copy = cookies.login!
+  await call('/api/logout', {})
+  cookies.login = copy
+  expect((await call('/api/me')).status).toBe(401)
+})
+
+test('a lost send is repeated with the same key', async () => {
+  answers = [[0], sent]
+  const attempt = crypto.randomUUID()
+  expect((await send(attempt)).status).toBe(200)
+  expect(calls.map((c) => c.key)).toEqual([`${attempt}:${PHONE}`, `${attempt}:${PHONE}`])
+})
+```
+
+```typescript
+// vitest.config.ts
+import { defineConfig } from 'vitest/config'
+
+export default defineConfig({ test: { include: ['test/**/*.test.ts'] } })
+```
+
+Run `npx vitest run`:
+
+```text
+ Test Files  1 passed (1)
+      Tests  5 passed (5)
+```
+
+**What was run.** On 25 December 2026, on Node.js 26.4.0 with Nuxt 4.7.1: `nuxt typecheck`, the build and these tests. Then the built server ran against a local stand-in for the API that answers in the documented shapes. We tried right, wrong, reused and expired codes, a fourth send to one number, another phone number at verify, forged, swapped and replayed cookies, a cookie copied before logout, a post from another site, an empty wallet, a `429`, a `500` and dropped connections. The login also ran in headless Chromium, on the build and in `nuxt dev`, including a reload during a send, a second press after three lost answers, and double taps with and without 240 ms of network delay. The live API was not called.
+
+## Problems you will hit, and what production needs
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `appSecret is not set` with status 500, only after deploying | Development makes a secret for you, a build does not | Set `NUXT_APP_SECRET` on the server, the same on every instance |
+| The log says `UNAUTHORIZED (HTTP 401)`, though `.env` has the key | The built server does not read `.env` | Set the variables on the host, or start with `node --env-file=.env .output/server/index.mjs` |
+| `crypto.randomUUID is not a function` on your phone | Browsers offer it only on HTTPS and `localhost` | Test over HTTPS; the cookies are `Secure` and need it too |
+| A check for the `login` cookie lets everyone in | `useSession` writes an empty session for every visitor | Test `data.phone`, never the presence of a cookie |
+| "Too many codes to this number" | The API allows 3 OTPs to one number in 5 minutes | Wait, or test with a second number |
+
+The list of logged-out ids lives in memory by default, so a restart forgets it. In production, keep it in Redis. Run `npm install ioredis`, add the plugin and set `NUXT_LOGOUTS_REDIS_URL`:
+
+```typescript
+// server/plugins/logouts.ts
+import redisDriver from 'unstorage/drivers/redis'
+
+export default defineNitroPlugin(() => {
+  const url = useRuntimeConfig().logoutsRedisUrl // from NUXT_LOGOUTS_REDIS_URL
+  if (url) useStorage().mount('logouts', redisDriver({ base: 'logouts', url }))
+})
+```
+
+With two servers sharing one store (Valkey 9.1, which is Redis-compatible), a cookie logged out on the first was refused by the second. Each id expires by itself after a week.
+
+Nuxt has no rate limiter, so limit sends per IP address at your proxy or CDN. The API allows 3 OTPs to one number in 5 minutes, however many addresses ask. A script that walks through many numbers stays below that, and you pay ₹0.25 for every delivered SMS. The [OTP rate limiting guide](/blog/otp-rate-limiting-guide) has starting values.
+
+## Frequently Asked Questions
+
+**Q: Should I use nuxt-auth-utils instead?**
+
+A: It is a good choice if you also want social login or passkeys. Version 0.6 seals its cookie with the same Nuxt helpers, but its logout clears only the browser's copy, so keep the list of logged-out ids. Put the `requestId` under its `secure` key, because its `/api/_auth/session` route returns all the rest to the browser.
+
+**Q: Where should I store the user?**
+
+A: In your database. Find or create the user by phone number inside `logIn`, and seal the user id as well. Keep the session small: Nuxt refuses a cookie over 4,096 bytes.
+
+**Q: Does this work with `nuxt generate`?**
+
+A: No. A generated site has no server, and both the API key and the sessions need one. Use `nuxt build`.
+
+**Q: Will the code work in Nuxt 3?**
+
+A: Not as written, because `nuxt/server` arrived in Nuxt 4.6. Nuxt 3 reached end of life on 31 July 2026, according to the [Nuxt 4.6 release post](https://nuxt.com/blog/v4-6) (read on 25 December 2026), so upgrade first.
+
+---
+
+From here, connect `logIn` to your user table, move the logout list to Redis and set the limit per IP address. For a mostly static site, the [Astro version](/blog/send-otp-astro) needs less JavaScript, and [SvelteKit](/blog/send-otp-sveltekit) handles the same login with form actions. The [Node.js tutorial](/blog/send-otp-nodejs) covers the API itself in more depth, and [OTP without your own DLT registration](/dlt-free-otp) explains the sender side.

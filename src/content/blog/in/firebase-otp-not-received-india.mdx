@@ -1,0 +1,243 @@
+---
+title: "Firebase OTP Not Received in India? 8 Causes and Fixes (2027)"
+description: "Firebase OTP not received on Indian numbers? Rule out eight causes in order: SMS region policy, billing, limits and app checks, with exact error codes."
+publishedAt: "2027-01-01"
+updatedAt: "2027-01-01"
+category: "guides"
+country: "in"
+author: "Madhav Dadhich"
+keywords:
+  - "firebase otp not received"
+  - "firebase otp not coming india"
+  - "firebase phone auth not sending sms"
+  - "firebase otp not working"
+  - "firebase phone auth otp not received"
+  - "firebase sms region policy"
+  - "firebase auth too many requests phone"
+  - "firebase phone auth billing not enabled"
+  - "firebase otp cost india"
+relatedSlugs:
+  - "otp-sms-delivery-failure-india-debugging-guide-2026"
+  - "otp-rate-limit-error-fix"
+  - "otp-not-received-india"
+featured: false
+summary: "When a Firebase verification SMS does not reach an Indian phone, rule out what stops it before sending: an SMS region policy that does not allow India, a project without the Blaze plan, and the limit of 5 codes in 4 hours per number. Then check app verification, and last, operator delivery and ported numbers."
+---
+
+If your Firebase OTP is not received on an Indian number, check two settings first: new projects have an SMS region policy that allows no regions until you allow India, and since September 2024 SMS needs a project linked to a Cloud Billing account. Then check the limit of 5 SMS per 4 hours to one number.
+
+This runbook is for a developer whose Firebase phone sign-in sends nothing, or reaches some numbers and not others. It lists eight causes in the order to rule them out, each with the exact error string, the console screen that confirms it and the fix. Every Firebase fact was read from Google's own pages and SDK source on 24 December 2026. The last sections work out what the SMS costs in India and show how to move only that step to a domestic [OTP API](/otp-api) while keeping Firebase Auth.
+
+## Quick Diagnosis: What You See, the Cause and Where to Check
+
+Start with one question: when you asked for the code, did the SDK return an error or report it as sent? An error means no SMS was requested from any operator, and the code names the cause. No error means Firebase accepted the request, so the cause is a test number, a resend that was never sent, or delivery.
+
+| What you see | Likely cause | Where to check | Fix |
+|---|---|---|---|
+| `auth/operation-not-allowed`, with text such as "SMS unable to be sent until this region enabled by the app developer" (developer-reported wording) | The SMS region policy does not allow India | Firebase console: Security, Authentication, Settings, SMS region policy | Allow India (IN) and save: cause 1 |
+| `auth/operation-not-allowed`: "The given sign-in provider is disabled for this Firebase project." | Phone sign-in is switched off | Authentication, Sign-in method | Enable the Phone provider: cause 5 |
+| `BILLING_NOT_ENABLED`, on the web `auth/billing-not-enabled` (developer-reported) | No Cloud Billing account on the project | The project's plan: Spark or Blaze | Upgrade to Blaze: cause 2 |
+| `auth/too-many-requests`: "We have blocked all requests from this device due to unusual activity. Try again later." | A per-number or per-IP limit | The limits listed in cause 3 | Wait, and test with a fictional number |
+| `auth/quota-exceeded`: "The project's quota for this operation has been exceeded." On Android, `FirebaseTooManyRequestsException` | The project's SMS quota | Metrics explorer, Sent SMS | Find what used it, then raise it: cause 3 |
+| `auth/invalid-phone-number` | The number is not in E.164 format | The string your code passes | Send `+91` and the 10 digits: cause 5 |
+| `auth/captcha-check-failed`, `auth/invalid-app-credential` or `auth/app-not-authorized` on the web | reCAPTCHA, the domain or the API key | Authorized domains and API key restrictions | Cause 4 |
+| On iOS, `ERROR_APP_NOT_VERIFIED` (17055) or `ERROR_MISSING_APP_TOKEN` (17053) | APNs is not set up, or the silent push did not arrive | APNs key, Background Modes | Cause 4 |
+| No error, code reported as sent, nothing arrives on any number | A test number, or an Android resend before the timeout | Phone numbers for testing | Causes 5 and 6 |
+| No error, and only some numbers or one operator get nothing | A ported number, operator delivery or the handset | Sent SMS against Verified SMS for India | Cause 8 |
+
+The quoted messages are copied from the Firebase JavaScript SDK and iOS SDK source on GitHub. FlutterFire reports the same codes without the `auth/` prefix: Google's Flutter sample checks for `invalid-phone-number`. Two rows are marked developer-reported because Google's pages state the rule but do not print the error text.
+
+## Eight Causes in Order of Likelihood, With the Check and the Fix
+
+The eight causes run from settings that stop every SMS in a project, through limits that stop some numbers, to delivery problems the console cannot show. Google publishes no failure counts, so the order is our judgment: causes that block a whole project come first, because they explain a total failure and take a minute to check.
+
+### 1. The SMS region policy does not allow India
+
+Google's phone sign-in setup pages for Android, iOS and the web carry the same step: set a policy on the regions that may receive SMS, and "For new projects, the default policy allows no regions." That wording implies older projects were created with a looser default, so a new staging project can fail where an old production project works.
+
+**Confirm:** in the Firebase console open Security, then Authentication, then the Settings tab, then SMS region policy. The policy is either an allow list or a deny list, and Google's SMS regions page says it blocks requests "based on the region code of the phone number". If Allow is selected and India is missing, or Deny is selected and India is listed, no `+91` number gets an SMS. In Cloud Monitoring's Metrics explorer, `identitytoolkit.googleapis.com/usage/blocked_sms_count` grouped by `region_code` shows the blocked requests.
+
+**Fix:** select Allow, click Select regions, add India (IN) and save. The same page says the policy is enforced immediately after a change. Allow only the countries where you have users: Google recommends the allow list as protection against SMS abuse. In a multi-tenant project set it per tenant: project-level policies do not apply to tenants.
+
+### 2. The project has no Cloud Billing account
+
+Firebase no longer sends verification SMS from a project on the free Spark plan. Google's [Firebase Authentication FAQ](https://firebase.google.com/docs/auth/faq-and-troubleshooting) says: "Starting September 2024, to improve the security and service quality of Phone Authentication, Firebase projects must be linked to a Cloud Billing account to enable and use the SMS Service." The Firebase pricing table lists Phone Auth as "Not applicable" on Spark and "Billed per SMS sent" on Blaze.
+
+**Confirm:** check whether the project is on Spark or Blaze. Developers report the server error as `BILLING_NOT_ENABLED`. The JavaScript SDK has no named code for it, but its rule for unmapped server errors (lower case, underscores to hyphens) turns it into `auth/billing-not-enabled`.
+
+**Fix:** upgrade the project to Blaze, which links a billing account. Light use still costs nothing: Google's pricing page says the first ten SMS sent per day are not billed.
+
+### 3. You hit a per-number, per-IP or daily limit
+
+Firebase caps verification SMS at four levels, and the per-number cap is the one a developer reaches while testing on their own phone. The figures on Google's [Firebase Authentication limits page](https://firebase.google.com/docs/auth/limits) are:
+
+- 5 SMS per 4 hours to a single phone number, marked "subject to change".
+- 150 verification requests per IP address per hour.
+- 50 SMS a minute and 500 an hour per IP address.
+- 900 SMS a minute and 3,000 a day per project, with "No limit" a day on Firebase Authentication with Identity Platform.
+
+After five test logins on one number, the sixth sends nothing for up to four hours. The per-IP limits catch offices and mobile networks where many users share one public address.
+
+**Confirm:** the error is `auth/too-many-requests` or `auth/quota-exceeded`, and on Android `FirebaseTooManyRequestsException`, which Google's sample comments as "The SMS quota for the project has been exceeded". Google lists limits and error codes on different pages, so treat the pairing as a lead. For proof, turn on Activity Logging in Identity Platform (it is off by default): it logs each `SendVerificationCode` request, and the limits page says it lets you track codes sent per phone number.
+
+**Fix:** wait out the window and do not retry in a loop. Test with fictional numbers, which send no SMS and are never throttled. If the daily quota is gone, find what consumed it before raising it, then move to Identity Platform or contact Firebase support, which asks for two weeks' notice. Our guide to [OTP rate limit errors](/blog/otp-rate-limit-error-fix) sets these limits beside those of six other platforms.
+
+### 4. App verification failed before any SMS was requested
+
+Firebase requests an SMS only after it has verified that the call came from your app, and each platform proves that in its own way.
+
+- **Android:** Play Integrity needs the app's SHA-256 fingerprint in the project settings. Without Google Play services, or when the app is not distributed through Google Play, Firebase falls back to reCAPTCHA, which needs a SHA-1 and an API key that is unrestricted or allowlisted for `PROJECT_ID.firebaseapp.com`. With Play App Signing, Google's client authentication guide warns that "the upload key certificate will be different than the app signing key certificate", so a Play Store build carries a fingerprint you may never have registered. It is in Play Console under Release > Setup > App Integrity.
+- **iOS:** Firebase sends a silent APNs push and falls back to reCAPTCHA when background refresh is off or on a simulator. Upload the APNs authentication key, enable the Background fetch and Remote notifications modes, and add the Encoded App ID as a URL scheme. With swizzling disabled, pass the APNs token yourself and forward notifications to `canHandleNotification`. Error 17055 reads: "Firebase could not retrieve the silent push notification and therefore could not verify your app."
+- **Web:** the `RecaptchaVerifier` must resolve first, and your domain must be under Authorized domains. Google's web page says localhost is not allowed as a hosted domain for phone auth, and the FAQ adds that projects created after 28 April 2025 no longer authorize `localhost` by default. After any error, reset the reCAPTCHA before the next attempt.
+
+**Confirm:** reproduce on a release build installed the way users install it, because a debug build signed with a different key proves little. On Android, `forceRecaptchaFlowForTesting` exercises the fallback. An SMS that names `PROJECT_ID.firebaseapp.com` where your app name should be also means the request went through reCAPTCHA, per Google's Android page. On iOS, Google advises testing on a physical device with background app refresh on and off.
+
+**Fix:** on Android, register every fingerprint: debug, upload and app signing. On iOS and the web, the fix is whichever item in the list above is missing.
+
+### 5. The number is a test number, the provider is off, or the format is wrong
+
+Three small settings produce a silent or instant failure, and each takes a minute to check.
+
+- **Test number:** under Sign-in method, Phone, "Phone numbers for testing" holds up to 10 fictional numbers with fixed 6-digit codes. For these, Google's page says, "no actual SMS is sent". If a teammate registered the number you are testing with, the app reports success and the phone stays silent by design.
+- **Provider off:** `auth/operation-not-allowed` with "The given sign-in provider is disabled for this Firebase project" means the Phone provider is not enabled in the Sign-in method tab.
+- **Format:** `auth/invalid-phone-number` asks for E.164, which for India is `+91` followed by the 10-digit mobile number, as in `+919876543210`. A bare 10-digit number has no country code and fails.
+
+Emulators belong here too. Google's Flutter page says phone sign-in is available only on real devices and the web, so use fictional numbers on an emulator or simulator.
+
+### 6. The resend was not a new SMS
+
+On Android, calling `verifyPhoneNumber` again does not always send again. Google's page says the method "will not send a second SMS unless the original request has timed out", so a Resend button that repeats the call inside your `setTimeout` window (60 seconds in Google's sample) does nothing. Save the `ForceResendingToken` from `onCodeSent` and pass it to `setForceResendingToken`, which the reference describes as forcing another SMS before the auto-retrieval timeout.
+
+The opposite case looks the same to a tester. `onVerificationCompleted` fires for instant verification, where no code is sent or typed, and for auto-retrieval, where Google Play services reads the SMS itself. An interface that only waits for a typed code will seem stuck although the user is already verified.
+
+### 7. App Check or reCAPTCHA SMS defense blocked the request
+
+Two optional protections can reject a request before any SMS is sent, and Google marks both as Preview. App Check lists "Firebase Authentication (Preview)" among its supported services; once enforced, requests without a valid attestation are rejected, which includes old app versions that shipped without the App Check SDK. reCAPTCHA SMS defense scores each request, and Google's page says that above your threshold Identity Platform "blocks the request and doesn't send an SMS message".
+
+**Confirm:** see whether enforcement is on for Authentication under App Check in the Firebase console, and whether SMS defense is enabled on the reCAPTCHA settings page in the Cloud console.
+
+**Fix:** Google's FAQ says to monitor App Check traffic before enforcing. If real users are being rejected, turn enforcement off until older versions have aged out, or relax the SMS defense threshold.
+
+### 8. The SMS was sent but never reached the handset
+
+When the SDK returns no error, a fictional number signs in and a real number still gets nothing, the problem lies beyond the console. Google's FAQ is plain about it: "Firebase Authentication supports phone number verification globally, but not all networks reliably deliver verification messages." India is on its list of regions with good rates of delivery.
+
+Three things are known, and one is not.
+
+- **Ported numbers.** The same FAQ says: "At this time, numbers ported between carriers will result in all SMS becoming undeliverable for those end users. There is no workaround, and Firebase is working on this issue." In India porting is common. TRAI's Press Release 166/2026 counts 16.43 million porting requests in October 2026 alone, against 1,217.30 million active mobile subscribers, which is about 1.35% of the base in one month. The statement is Google's; we have not tested it on ported Indian numbers.
+- **Operator rules.** TRAI's Press Release 92/2024 says senders and telemarketers must register their message paths on DLT, and that "Effective 11th December 2024, SMS traffic sent through unregistered paths is being rejected".
+- **International traffic.** In Press Release 91/2024 TRAI recommended treating an application-to-person SMS as international if it cannot be generated, transmitted or received without a computer system located outside India. That is a recommendation to the Department of Telecommunications; we could not confirm that it has been adopted.
+- **Not documented.** None of the Google pages we read names the sender ID, route or aggregator that carries Firebase SMS in India, or says whether it is registered on DLT. So nobody outside Google can tell you whether either TRAI rule touches your traffic, and you cannot see or change the route from the console. All TRAI releases were read on 24 December 2026. This is informational content, not legal advice.
+
+**Confirm:** in Metrics explorer compare Sent SMS with Verified SMS for India. Google's FAQ calls 70 to 85% healthy. Ask each affected user for their operator and whether the number was ported, and work through the handset checks in our [OTP delivery failure debugging guide](/blog/otp-sms-delivery-failure-india-debugging-guide-2026).
+
+**Fix:** no setting changes delivery. Offer a second sign-in method, report clusters by operator to Firebase support, or move the SMS step to a route you can inspect, as the last section shows.
+
+## How to Tell It Is Fixed
+
+It is fixed when four checks pass in this order, each one widening what you have proved.
+
+1. **A fictional number signs in.** Add one under Phone numbers for testing with a 6-digit code. This proves the provider, the app configuration and your own code path, with no SMS and no quota used.
+2. **One real number on each operator receives the code.** Use Jio, Airtel, Vi and BSNL numbers that have not had 5 SMS in the last 4 hours, and include a ported number if you can. Failures that [follow one operator](/blog/otp-failing-jio-airtel-vi) point to cause 8.
+3. **A release build repeats step 2.** Install it from the Play Store testing track or TestFlight, so the signing key and the production APNs path are the ones users get.
+4. **The numbers agree a day later.** Verified SMS divided by Sent SMS for India sits in the range Google calls healthy, and Blocked SMS for India is zero.
+
+Real test sends count toward the ten unbilled SMS a day and toward the 5 per 4 hours on each number.
+
+## How to Stop It Recurring
+
+These causes return when a setting changes or a new project starts from defaults, so prevention is logging plus a checklist.
+
+- **Log the error code of every failed send** with the country code, platform and app version. A jump in one code tells you which cause above has returned.
+- **Watch verified against sent by `region_code`.** Alert when India drops below the 70% that Google's FAQ gives as the bottom of the healthy range; our guide to [OTP SLOs and alerts](/blog/otp-monitoring-slos-error-budgets) covers thresholds.
+- **Keep a second way to sign in.** Google's own phone sign-in pages say to offer phone sign-in alongside more secure methods. An email link or Google Sign-In rescues the user whose SMS never comes.
+- **Write the settings into your release checklist:** region policy, plan, every SHA fingerprint, the APNs key and App Check enforcement. Each new project begins with a policy that allows no regions.
+- **Know where outages are posted.** The Firebase Status Dashboard sends Authentication incidents to Cloud Service Health in the Cloud console.
+
+## What Does Firebase SMS Cost in India at 10,000 OTPs a Month?
+
+At 10,000 verification SMS a month to Indian numbers, Firebase costs about ₹63,032 and a domestic route at ₹0.25 costs about ₹2,559 with the payment fee. The working uses two published figures.
+
+Google's [Identity Platform pricing page](https://cloud.google.com/identity-platform/pricing), read on 24 December 2026, lists India (IN) at $0.07 per SMS sent and says the first ten SMS a day are not billed. FBIL's reference rate for 24 December 2026, as shown on rbi.org.in, was ₹92.8311 per US dollar. So one SMS is $0.07 x 92.8311 = ₹6.50.
+
+| | Firebase phone sign-in | StartMessaging OTP API |
+|---|---|---|
+| Unit price | $0.07 per SMS sent, about ₹6.50 | ₹0.25 per delivered OTP |
+| Charged on | Every SMS sent | Delivery confirmed by the operator; a failed message is not charged |
+| Not billed | First 10 SMS a day, 300 in a 30-day month | Nothing |
+| 10,000 a month | 9,700 x $0.07 = $679.00, about ₹63,032 | 10,000 x ₹0.25 = ₹2,500 |
+| Added at payment | Not included here | Razorpay's fee on the top-up: 2% is ₹50, plus 18% GST on that fee, ₹9 |
+| Monthly total | about ₹63,032 | about ₹2,559 |
+
+The difference is ₹63,032 minus ₹2,559 = ₹60,473, about ₹60,500 a month. Three notes keep the table honest. The columns count different things: Firebase bills sends and we bill deliveries, so for the same 10,000 login attempts the right-hand figure can only be lower. Google's page says accounts that pay in another currency are charged the prices listed in that currency on its SKU pages, so an INR invoice can differ from this conversion, and any tax on Google's side is not included. On our side the only thing added to the ₹0.25 is Razorpay's gateway fee when you top up: 2% plus GST on that fee. Both are on the [pricing page](/pricing).
+
+## When Should You Stay on Firebase?
+
+Stay on Firebase when the fix above was a setting and at least one of three things is true about your product.
+
+- **Your volume is tiny.** At ten SMS a day or fewer the Firebase bill is zero, and no other route beats zero.
+- **You have users outside India.** Our API accepts Indian mobile numbers in `+91` format only. Firebase's FAQ lists well over a hundred regions.
+- **Nobody on the team will own authentication code.** Firebase verifies the app, generates and checks the code, and auto-reads the SMS on Android. Moving the SMS means running a backend endpoint and rate limiting it yourself.
+
+Know what you give up as well. Every OTP we send is one fixed message, "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.", with no app name in it, while Firebase's template has an app name field. The fixed text cannot carry the app hash that the zero-tap SMS Retriever API needs, so [Android autofill](/blog/otp-autofill-android-ios-sms-retriever) means adding the SMS User Consent API, which Google lists as one tap to approve. Sending also needs a one-time KYC and mobile verification on your account first.
+
+Move when your users are Indian, you send thousands of codes a month, and either the bill or the silent failures of cause 8 are costing you sign-ups.
+
+## Keep Firebase Auth and Move Only the SMS Delivery
+
+You can keep every Firebase user, security rule and client call except the SMS step: verify the number through your own backend, then sign the user in with a Firebase custom token. The flow has four steps.
+
+1. The app sends the phone number to your backend, where the API key stays.
+2. The backend calls `POST /otp/send` and keeps `data.requestId`.
+3. The user types the code and the backend calls `POST /otp/verify`.
+4. On `data.verified` being true, the backend creates a custom token with the Firebase Admin SDK's `createCustomToken(uid)` and the app passes it to `signInWithCustomToken`. Google's page says a custom token expires after one hour.
+
+The send is one plain HTTPS request, copied from our API reference.
+
+```bash
+curl -X POST https://api.startmessaging.com/otp/send \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -H "X-Idempotency-Key: $(uuidgen)" \
+  -d '{
+    "phoneNumber": "+919876543210"
+  }'
+```
+
+The `201 Created` response carries `data.requestId`, `data.messageId`, `data.expiresAt` and `data.attemptsLeft`; the code itself is never returned. Verify with that request id.
+
+```bash
+curl -X POST https://api.startmessaging.com/otp/verify \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -d '{
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "otpCode": "482913"
+  }'
+```
+
+A correct code returns `data.verified: true`. A code is valid for 5 minutes, allows 3 tries and works once, and the six documented errors are `OTP_INVALID`, `OTP_ATTEMPTS_EXCEEDED`, `OTP_EXPIRED`, `OTP_ALREADY_VERIFIED`, `NOT_FOUND` and `VALIDATION_ERROR`. `GET /messages/:id` with the `messageId` then answers `delivered` or `failed` with a `failureReason`, the per-message status we did not find anywhere in Google's pages. There are no delivery webhooks, so poll it.
+
+Two things move to your side. Your endpoint needs its own limits, because reCAPTCHA and Play Integrity no longer stand in front of the SMS; the API's own guard is 3 OTPs to one number in 5 minutes. And returning users must keep their UIDs. That, the security-rule changes and a full backend are in our [Firebase phone auth cost comparison](/blog/firebase-phone-auth-cost-india-vs-otp-api). The backend there generates and checks the code itself; with `POST /otp/verify` you can let the API do both. For a Flutter client on Cloud Functions, see [sending OTP in Flutter with a Firebase backend](/blog/send-otp-flutter-firebase).
+
+## Frequently Asked Questions
+
+**Q: Why is my Firebase OTP not received in India?**
+
+A: First rule out the causes that stop the SMS before it is sent: the project's SMS region policy does not allow India, the project has no Cloud Billing account, or the number has already had 5 codes in 4 hours. If the SDK reports no error and a fictional test number signs in, the cause is operator delivery or a ported number.
+
+**Q: Does Firebase phone auth still work on the free Spark plan?**
+
+A: Not for real SMS. Google's FAQ says that since September 2024 a project must be linked to a Cloud Billing account to use the SMS service, and the Firebase pricing table lists Phone Auth as not applicable on Spark. On Blaze the first ten SMS a day are not billed, as read on 24 December 2026.
+
+**Q: Which sender ID or DLT route does Firebase use for SMS in India?**
+
+A: Google does not document it. The Firebase and Identity Platform pages we read on 24 December 2026 name no sender ID, route or DLT registration for India. They say only that not all networks reliably deliver verification messages and that ported numbers do not receive SMS. You cannot inspect or change the route from the Firebase console.
+
+**Q: Can I keep Firebase Auth and send the OTP through another SMS provider?**
+
+A: Yes. Verify the phone number on your own backend, create a Firebase custom token with the Admin SDK and sign the user in with signInWithCustomToken. The user remains a Firebase Auth user, and if your backend reuses the existing UID, rules that rely on it keep working.
+
+---
+
+Stop debugging when the SDK returns no error, a fictional number signs in and real numbers on one operator still get nothing: no setting in your project changes that, so report it through Firebase's Phone Authentication Troubleshooter. If your users are in India, [create an account](https://app.startmessaging.com/register), complete the one-time KYC and send the next code through `POST /otp/send`.

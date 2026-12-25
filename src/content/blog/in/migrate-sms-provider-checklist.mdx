@@ -1,380 +1,238 @@
 ---
-title: "SMS Provider Migration Checklist for Devs"
-description: "Checklist for migrating from one SMS or OTP provider to another: API abstraction, DLT template mapping, staging tests, rollout, monitoring and rollback."
+title: "SMS Provider Migration Checklist: Switch OTP APIs Safely"
+description: "SMS provider migration checklist for OTP: what changes, the DLT chain step, tested Node.js rollout code, how many codes a fair test needs, when to roll back."
 publishedAt: "2026-02-14"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: business
 country: "in"
 author: "StartMessaging Team"
 keywords:
+  - "sms provider migration checklist"
   - "migrate sms provider"
   - "switch otp api provider"
-  - "sms provider migration checklist"
   - "change sms api provider"
   - "otp provider migration"
-  - "sms api abstraction layer"
   - "sms migration rollback plan"
+  - "otp canary rollout"
 relatedSlugs:
-  - "best-otp-api-india"
-  - "build-otp-saas-product"
+  - "sms-api-abstraction-layer-multiple-providers"
   - "twilio-alternatives-india"
+  - "best-otp-api-india"
+  - "otp-delivery-status-polling-vs-webhooks"
 featured: false
+summary: "To move OTP traffic to a new SMS provider, list what depends on the old one, put both behind the same two functions, and send a fixed share of phone numbers to the new one. Check each code with the provider that sent it. Compare completed logins, not delivery reports, and keep the old account live until its last code has expired."
 ---
 
+An SMS provider migration for OTP comes down to five steps: list what depends on the old provider, put both behind one interface, send a small fixed share of phone numbers to the new one, compare completed logins, and close the old account last. The mistake that locks users out is checking a code with the wrong provider after a switch or a rollback.
 
-Switching SMS or OTP providers is something most development teams will
-        face at least once. Maybe your current provider's delivery rates
-        have dropped. Maybe their pricing no longer makes sense at your current
-        volume. Maybe you need better support, Indian-specific features, or
-        simpler DLT compliance. Whatever the reason, migrating SMS providers
-        requires careful planning to avoid disrupting your users.
+This checklist is for a team moving login codes in India, with rollout code we ran and the arithmetic for a fair test. It works for any pair of providers; the examples use the StartMessaging [OTP API](/otp-api) as the new one. If you want two providers for good and not a one-way move, read [the abstraction layer guide](/blog/sms-api-abstraction-layer-multiple-providers). This is informational content, not legal advice.
 
+## What should you list before you touch code?
 
-This guide provides a complete, step-by-step checklist for migrating
-        from one SMS or OTP provider to another. Follow it and you will get
-        through the migration with zero downtime and minimal risk.
+List everything that names the old provider or depends on its SMS text, because the API call is the smallest part of the move.
 
+| Item | What to write down | What can break |
+|---|---|---|
+| Each use of SMS | Login, payment, alerts, offers, with monthly counts | An OTP-only API cannot carry the alerts |
+| Who makes the code | You, or the provider's verify service | Codes made by a provider can be checked only by it |
+| Message text | The exact wording and length | Autofill that needs a hash or a domain line in the SMS |
+| Sender name | The header users see today | Support calls, and users who distrust a new name |
+| Delivery updates | Webhooks or polling | A webhook handler that never fires again |
+| Limits | Requests per second, sends per number | `429` errors on the first busy evening |
+| Contract | Notice period, minimum spend, unused balance | Paying two bills for longer than planned |
 
-## When to Migrate Providers
+Then search the code and the configuration for the old provider's domain and key names, scheduled jobs and mobile apps included. An app release that calls the old provider directly can stay in use for months, so move that call to your server first.
 
-Moving from Twilio Verify? The [Twilio alternatives in India guide](/blog/twilio-alternatives-india) maps Verify calls to send and verify endpoints.
+## What happens to your DLT registration?
 
-Migration carries risk and effort, so make sure the reasons justify it.
-        Common valid reasons to switch providers include:
+It stays yours. Your entity, headers and templates are registered on an operator's portal, not with the SMS provider. You do not register them again to change provider.
 
+What you do need is a new telemarketer chain. Vi's chain manual (PDF dated 28 September 2026, read on 25 December 2026) describes it: the business starts the chain on any DLT portal, each provider in it approves, and the business gives the final approval. Until that is done, operators reject the traffic. Start it before you write the adapter, because it waits on other people. The [DLT developer guide](/blog/dlt-registration-india-developer-guide) has the rest.
 
+Moving to a provider that sends on its own registration is a different change. There is no chain and no template of yours, and in return you lose control of the text. With us, every OTP is one fixed message, `Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.`, under our sender name. Your brand is not in it. The Android SMS Retriever and WebOTP stop working, because each needs its own marker in the SMS; [the autofill guide](/blog/otp-autofill-android-ios-sms-retriever) shows what works in their place. If you need your own wording, that rules out our self-serve API. Sending on your own DLT header and templates is available from us on request.
 
-- **Declining delivery rates:** If your OTP delivery success rate drops below 95%, users are experiencing failed logins and abandoned transactions. This directly impacts revenue.
-- **Cost increases:** Providers sometimes raise prices, especially after acquisitions or when your contract comes up for renewal. Compare your current effective rate against alternatives like  [StartMessaging at Rs 0.25 per OTP](/pricing).
-- **Poor support responsiveness:** When delivery issues arise and your provider takes days to respond, every hour of degraded service costs you users and money.
-- **DLT compliance burden:** Managing your own DLT registration, template approvals, and compliance updates is time-consuming. Providers like StartMessaging handle this entirely.
-- **Currency and billing complexity:** If your provider bills in USD and you operate in INR, exchange rate fluctuations make cost planning difficult.
-- **Missing features:** You need idempotency keys, better status tracking, webhook notifications, or other features your current provider does not offer.
+## How do you split traffic between two providers?
 
+Split by phone number, not at random, and save which provider sent each code. This file does both. Write your old provider in the same shape as the new one: a `name`, a `send` that takes the number and an idempotency key, and a `verify`.
 
+```javascript
+// otp-rollout.mjs: move OTP traffic from one provider to another, a percentage at a time.
+// Node.js 18 or newer, no packages.
+import { createHash, randomUUID } from 'node:crypto';
 
-If you are experiencing two or more of these issues simultaneously,
-        migration is likely overdue.
-
-
-## Pre-Migration Audit
-
-Before writing any migration code, audit your current SMS usage. This
-        step prevents surprises during the switch.
-
-### Checklist: Current Provider Inventory
-
-
-- **List all SMS use cases:** OTP login, OTP for transactions, order notifications, appointment reminders, marketing campaigns. Each may have different requirements for the new provider.
-- **Document current API endpoints used:** Which send, verify, status check, and webhook endpoints does your code call?
-- **Record current sender IDs:** What sender ID (header) appears on messages? Will this change with the new provider?
-- **Measure current performance baselines:** Average delivery time, delivery success rate, verification success rate, monthly volume by use case. You need these to compare against the new provider.
-- **Identify all integration points:** Search your codebase for the current provider's domain, SDK imports, and API key references. Every integration point must be updated.
-- **Check contractual obligations:** Review your current contract for termination notice periods, minimum commitments, and any exit fees.
-- **Inventory DLT assets:** If you manage your own DLT registration, document all registered templates, entity IDs, and sender IDs. These may need to be recreated or transferred.
-
-
-
-## Building the Abstraction Layer
-
-If your current code calls the SMS provider's API directly
-        throughout the codebase, the first step is to refactor into an
-        abstraction layer. This makes the actual migration trivial and
-        protects you from future provider changes.
-
-      
-```typescript
-// sms-provider.interface.ts
-interface SmsProvider {
-  sendOtp(phoneNumber: string, options?: SendOtpOptions): Promise<SendOtpResult>;
-  verifyOtp(requestId: string, code: string): Promise<VerifyResult>;
-  getDeliveryStatus(messageId: string): Promise<DeliveryStatus>;
-}
-
-interface SendOtpOptions {
-  idempotencyKey?: string;
-}
-
-interface SendOtpResult {
-  requestId: string;  // ID you pass back to verifyOtp
-  messageId?: string; // ID for delivery status lookups
-  provider: string;   // Track which provider handled it
-}
-
-interface VerifyResult {
-  verified: boolean;
-  attemptsRemaining?: number;
-}
-
-type DeliveryStatus = 'initiated' | 'queued' | 'sent' | 'delivered' | 'failed';
-```
-
-
-Implement this interface for your current provider first. Replace all
-        direct API calls in your codebase with calls to this interface. Deploy
-        and verify everything works exactly as before. Only then move to
-        implementing the new provider.
-
-      
-```typescript
-// startmessaging-provider.ts
-import crypto from 'node:crypto';
-
-class StartMessagingProvider implements SmsProvider {
-  private baseUrl = 'https://api.startmessaging.com';
-  private apiKey: string;
-
-  constructor(apiKey: string) {
-    this.apiKey = apiKey;
+export class OtpError extends Error {
+  constructor(code, { details, notSent = false } = {}) {
+    super(code);
+    this.code = code;
+    this.details = details;
+    this.notSent = notSent; // true only when no SMS can be on its way
   }
+}
 
-  async sendOtp(phoneNumber: string, options?: SendOtpOptions): Promise<SendOtpResult> {
-    const response = await fetch(`${this.baseUrl}/otp/send`, {
+const NOT_SENT = new Set(['OTP_SEND_FAILED', 'INSUFFICIENT_BALANCE', 'UNAUTHORIZED', 'FORBIDDEN']);
+const WRONG_OR_DEAD_CODE = new Set(['OTP_INVALID', 'OTP_ATTEMPTS_EXCEEDED', 'OTP_EXPIRED', 'OTP_ALREADY_VERIFIED']);
+
+// The new provider. Write the old one in the same shape: name, send(), verify().
+export function startMessaging(apiKey, base = 'https://api.startmessaging.com') {
+  async function call(path, body, extraHeaders = {}) {
+    const response = await fetch(base + path, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': this.apiKey,
-      },
-      body: JSON.stringify({
-        phoneNumber,
-        variables: { otp: crypto.randomInt(100000, 1000000).toString() }, // you generate the code
-        idempotencyKey: options?.idempotencyKey,
-      }),
+      headers: { 'Content-Type': 'application/json', 'X-API-Key': apiKey, ...extraHeaders },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
     });
-
-    const { data } = await response.json();
-    // data: { otpRequestId, messageId, status: "queued" }
-    return {
-      requestId: data.otpRequestId,
-      messageId: data.messageId,
-      provider: 'startmessaging',
-    };
+    const result = await response.json().catch(() => null);
+    if (response.ok && result?.success) return result.data;
+    const code = result?.error?.code ?? `HTTP_${response.status}`;
+    throw new OtpError(code, { details: result?.error?.details, notSent: response.status === 429 || NOT_SENT.has(code) });
   }
-
-  async verifyOtp(requestId: string, code: string): Promise<VerifyResult> {
-    const response = await fetch(`${this.baseUrl}/otp/verify`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': this.apiKey,
-      },
-      body: JSON.stringify({ requestId, otpCode: code }),
-    });
-
-    const { data } = await response.json();
-    return { verified: data.verified };
-  }
-
-  async getDeliveryStatus(messageId: string): Promise<DeliveryStatus> {
-    // Query message status from StartMessaging (no SMS webhooks; poll this endpoint)
-    const response = await fetch(`${this.baseUrl}/messages/${messageId}`, {
-      headers: { 'X-API-Key': this.apiKey },
-    });
-    const { data } = await response.json();
-    return data.status;
-  }
-}
-```
-
-
-## Setting Up the New Provider
-
-With the abstraction layer in place, set up the new provider account
-        and implementation:
-
-
-
-- **Create the account:** Sign up at  [app.startmessaging.com](https://app.startmessaging.com)  (or your chosen provider). Complete any verification steps.
-- **Generate API credentials:** Create an API key for your production environment. Store it securely in your environment variables or secrets manager. Never commit it to source control.
-- **Add wallet credit:** For prepaid providers like StartMessaging, add sufficient credit for testing and the initial rollout period. A starting balance of Rs 500 to Rs 1,000 is adequate for testing.
-- **Review the API documentation:** Read the  [OTP API docs](/otp-api) thoroughly. Note any differences in request format, response structure, error codes, or rate limits compared to your current provider.
-- **Implement the provider adapter:** Write the implementation of your SmsProvider interface for the new provider. Map response formats to your standardized interface.
-- **Handle error mapping:** Map the new provider's error codes to your application's error handling. Different providers use different HTTP status codes and error formats for the same conditions.
-
-
-
-## Testing Strategy
-
-Never go directly from implementation to production. Follow this
-        testing progression:
-
-### Unit Tests
-
-Test the new provider adapter in isolation with mocked HTTP responses.
-        Verify that request formatting, response parsing, and error handling
-        all work correctly. Test edge cases: malformed phone numbers, expired
-        OTPs, rate limiting responses, and network timeouts.
-
-### Integration Tests
-
-Test against the actual new provider API in a staging environment.
-        Send real OTPs to test phone numbers. Verify the complete send and
-        verify cycle works end-to-end. Measure delivery latency.
-
-### Load Tests
-
-If your production volume is significant (more than 10,000 OTPs per
-        day), run a load test against the new provider. Send a burst of
-        requests to verify rate limits, response times under load, and
-        whether the provider throttles your account.
-
-### Canary Tests
-
-Route a small percentage (1% to 5%) of production traffic to the new
-        provider while the rest continues on the old provider. Monitor
-        delivery rates and latency in real production conditions for at least
-        48 hours before expanding.
-
-
-## Gradual Rollout Plan
-
-A gradual rollout minimizes risk by slowly shifting traffic to the new
-        provider. Here is a proven rollout schedule:
-
-      <div>
-      <table>
-        <thead>
-          <tr>
-            <th>Phase</th>
-            <th>Traffic Split</th>
-            <th>Duration</th>
-            <th>Success Criteria</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td>Canary</td>
-            <td>5% new, 95% old</td>
-            <td>2 days</td>
-            <td>Delivery rate within 1% of old provider</td>
-          </tr>
-          <tr>
-            <td>Early Rollout</td>
-            <td>25% new, 75% old</td>
-            <td>3 days</td>
-            <td>No increase in support tickets</td>
-          </tr>
-          <tr>
-            <td>Mid Rollout</td>
-            <td>50% new, 50% old</td>
-            <td>3 days</td>
-            <td>Latency within acceptable range</td>
-          </tr>
-          <tr>
-            <td>Late Rollout</td>
-            <td>90% new, 10% old</td>
-            <td>3 days</td>
-            <td>All metrics stable</td>
-          </tr>
-          <tr>
-            <td>Complete</td>
-            <td>100% new</td>
-            <td>Ongoing</td>
-            <td>Old provider decommissioned</td>
-          </tr>
-        </tbody>
-      </table>
-      </div>
-
-Implement the traffic split using a feature flag or a simple
-        configuration value. A random number check works for percentage-based
-        routing:
-
-      
-```typescript
-// provider-router.ts
-class ProviderRouter implements SmsProvider {
-  constructor(
-    private oldProvider: SmsProvider,
-    private newProvider: SmsProvider,
-    private newProviderPercentage: number, // 0 to 100
-  ) {}
-
-  async sendOtp(phoneNumber: string, options?: SendOtpOptions) {
-    const useNew = Math.random() * 100 < this.newProviderPercentage;
-    const provider = useNew ? this.newProvider : this.oldProvider;
-
-    try {
-      return await provider.sendOtp(phoneNumber, options);
-    } catch (error) {
-      // Fallback to old provider if new one fails during rollout
-      if (useNew) {
-        console.warn('New provider failed, falling back to old provider');
-        return await this.oldProvider.sendOtp(phoneNumber, options);
+  return {
+    name: 'startmessaging',
+    async send(phoneNumber, key) {
+      const data = await call('/otp/send', { phoneNumber }, { 'X-Idempotency-Key': key });
+      return { requestId: data.requestId, messageId: data.messageId };
+    },
+    async verify(requestId, otpCode) {
+      try {
+        return { verified: (await call('/otp/verify', { requestId, otpCode })).verified === true };
+      } catch (error) {
+        if (!WRONG_OR_DEAD_CODE.has(error.code)) throw error;
+        return { verified: false, reason: error.code, attemptsLeft: error.details?.attemptsLeft };
       }
-      throw error;
+    },
+  };
+}
+
+// 0 to 99, and always the same for one number, so pass it in one format (+919876543210).
+// A Resend stays with one provider unless the share changes in between.
+export const bucketOf = (phoneNumber) =>
+  createHash('sha256').update(`otp-rollout:${phoneNumber}`).digest().readUInt32BE(0) % 100;
+
+// percent is a function, so the share can change while the service runs. It may be async.
+export function createRollout({ oldProvider, newProvider, percent }) {
+  const providers = { [oldProvider.name]: oldProvider, [newProvider.name]: newProvider };
+
+  // Every failure carries what a retry needs: the same provider and the same key.
+  async function sendWith(provider, phoneNumber, key) {
+    try {
+      return { ...(await provider.send(phoneNumber, key)), provider: provider.name };
+    } catch (error) {
+      throw Object.assign(error, { retry: { provider: provider.name, key } });
     }
   }
 
-  // Similar pattern for verifyOtp...
+  return {
+    // Store the whole return value with the login attempt, on the server.
+    // To repeat an unclear failure without a second SMS: send(phoneNumber, error.retry).
+    async send(phoneNumber, retry) {
+      // An earlier try may have sent the SMS, so on a retry no other provider steps in.
+      if (retry) return sendWith(providers[retry.provider], phoneNumber, retry.key);
+
+      const key = randomUUID();
+      const share = Number.parseFloat(await percent());
+      if (Number.isNaN(share)) console.warn('OTP rollout: percent is not a number, so the old provider sends');
+      if (!(bucketOf(phoneNumber) < share)) return sendWith(oldProvider, phoneNumber, key);
+      try {
+        return await sendWith(newProvider, phoneNumber, key);
+      } catch (error) {
+        if (!error.notSent) throw error;
+        console.warn('New OTP provider refused: %s', error.code);
+        return sendWith(oldProvider, phoneNumber, key);
+      }
+    },
+    // A code is checked by the provider that sent it, whatever the percentage is now.
+    verify: (sent, code) => providers[sent.provider].verify(sent.requestId, code),
+  };
 }
 ```
 
+Five choices in it are worth copying even if you write your own:
 
-The key detail: during the rollout phase, the new provider falls back
-        to the old provider on failure. This means the worst case during
-        migration is slightly slower delivery for some requests, never a
-        complete failure.
+- **Errors are read, not assumed.** A `400` still has a JSON body. Code that skips the check reads `data` from an error and fails later, somewhere less helpful.
+- **The old provider steps in only when no SMS was sent.** After a timeout or a `503` the first SMS may be on its way, so the code stops. A bad number or a per-number limit also stops, because the other provider should not be a way round it.
+- **A retry is not a new send.** Call `send(phoneNumber, error.retry)` to repeat the request with the same key at the same provider, even if you have rolled back since. That is safe only at a provider that honours the key; for 24 hours ours returns the first answer and sends nothing more. If the old one ignores keys, show the error and let the user press Resend, which is a new code.
+- **The bucket comes from the number.** `Math.random()` would send one person's first code through one provider and the Resend through the other.
+- **Checking follows the sender.** `verify` uses the stored provider, so a code still works after the percentage changes. If the user pressed Resend in between, only the newest code counts, so say so on the screen. Keep the stored value and `error.retry` on the server; do not accept either from the browser.
 
+### What we ran
 
-## Monitoring During Migration
+On 25 December 2026 the file passed `node --check` and ran on Node.js 26.4.0 against a local stub. No real SMS was sent.
 
-Active monitoring during the migration is non-negotiable. Track these
-        metrics continuously:
+| The new provider answered | Result | SMS sent |
+|---|---|---|
+| `201` | New provider | 1 |
+| `400 INSUFFICIENT_BALANCE`, or `429` | Old provider used | 1 |
+| `400 VALIDATION_ERROR`, or `400 RATE_LIMIT_EXCEEDED` | Error returned, old provider not called | 0 |
+| `503` | Error returned, old provider not called | 0 |
+| SMS sent, then the connection dropped | Error returned, old provider not called | 1 |
+| The same, then a retry with `error.retry` | New provider's first answer again, also after a rollback to 0% | 1 |
+| The same, but the retry met `429` or `INSUFFICIENT_BALANCE` | Error returned, old provider not called | 1 |
 
+A request that got no answer stopped after 10 seconds, and its retry sent no second SMS. A code sent before a rollback to 0% was still accepted after it. An async `percent` worked, and one that returned nothing left the old provider in charge with a warning in the log. Across 1,00,000 made-up numbers, a setting of 5% caught 4.95% of them, and 25% caught 25.07%.
 
+## How many codes make a fair test?
 
-- **Delivery success rate:** The percentage of OTPs successfully delivered. Compare new vs. old provider in real-time. Any drop below 95% should trigger investigation.
-- **Average delivery latency:** Time from API call to SMS delivery. Measure at the p50, p95, and p99 percentiles. Latency spikes at p99 can indicate provider-side queuing issues.
-- **Verification success rate:** The percentage of sent OTPs that are successfully verified. A drop here could indicate delivery issues (users not receiving the SMS) or code generation problems.
-- **Error rates by type:** Track 4xx and 5xx errors separately. 4xx errors usually indicate your integration issues. 5xx errors indicate provider-side problems.
-- **Fallback trigger rate:** How often the new provider fails and falls back to the old provider. If this exceeds 5%, pause the rollout and investigate.
-- **Support ticket volume:** Monitor for increases in user complaints about OTPs not being received or login issues.
+More than most plans allow for. Two days at 5% proves very little unless you send a great many codes. The measure to compare is completed logins: codes entered correctly, divided by codes sent. You can count it the same way for both providers, while "delivered" means whatever each provider's report says.
 
+Suppose 80% of codes end in a login today, and you send 2,000 a day. This table shows how many codes the new provider needs to carry before a drop of a given size stands out from chance (95% confidence, 80% power, standard two-proportion formula).
 
+| Drop you want to catch | New provider at 5% | At 25% | At 50% |
+|---|---|---|---|
+| 80% to 75% | 615 codes, 7 days | 756 codes, 2 days | 1,091 codes, 2 days |
+| 80% to 77% | 1,618 codes, 17 days | 2,010 codes, 5 days | 2,940 codes, 3 days |
+| 80% to 78% | 3,532 codes, 36 days | 4,414 codes, 9 days | 6,507 codes, 7 days |
 
-Set up automated alerts for each metric crossing its threshold. Do not
-        rely on manually checking dashboards during the migration period.
+The 80% is an example for the arithmetic, not a benchmark. Put your own figure in. There is no universal pass mark either: compare the two providers over the same days, and split by operator, because a route that is fine on three networks can be poor on the fourth.
 
+So use the first stage to catch breakage, and the later ones to compare quality:
 
-## Rollback Plan
+1. **Your team only.** One real handset on Jio, Airtel, Vi and BSNL. Read the SMS, check autofill, let one code expire.
+2. **5% for two days.** You are looking for errors, not percentages. Any unexpected error code stops the rollout.
+3. **25%, then 50%.** Hold each until the table says you have enough codes, and cover a weekend and your busiest hour.
+4. **100%, old account still open.**
 
-Every migration needs a tested rollback plan. Here is yours:
+## When do you roll back, and how?
 
+Set the triggers before you start, so nobody argues about them at night. Three are enough:
 
+- a new kind of error from the new provider, or refusals above a share you choose;
+- completed logins on any one operator well below the old provider's, once you have the codes to tell;
+- a rise in support messages about codes.
 
-- **Keep the old provider active:** Do not cancel your old provider account or revoke API keys until at least two weeks after the migration is complete at 100%.
-- **One-line rollback:** Your ProviderRouter should allow you to set `newProviderPercentage` back to 0 instantly. This routes all traffic back to the old provider with no code deployment needed. Use a feature flag service or environment variable.
-- **Verify rollback works:** Before starting the migration, test the rollback by setting the percentage to 0 and confirming the old provider handles all traffic correctly.
-- **Handle in-flight OTPs:** During rollback, OTPs sent via the new provider but not yet verified still need to verify against the new provider. Your verification logic should route to the correct provider based on which one issued the requestId.
-- **Communication plan:** If a rollback is needed, notify your team. If users were affected, prepare a status page update.
+Rolling back is one change: set `percent` to 0. It works at once if the function reads a value you can change while running, such as a key in Redis or a flag service. If that read can fail, return the last value you had, or sending stops with it. Codes already sent go on being checked by the provider that sent them. Practise it at 5%, because an untested rollback is only a hope.
 
+For delivery status, check how the new provider reports it. Our SMS API has no webhooks, so you poll `GET /messages/:id`; [polling and webhooks compared](/blog/otp-delivery-status-polling-vs-webhooks) has the code.
 
+## What do you close at the end?
 
-## Post-Migration Cleanup
+Work through this list in order, and only after the new provider has carried everything through at least one busy period.
 
-After running at 100% on the new provider for at least two weeks with
-        stable metrics, complete the cleanup:
+1. Wait until the last code from the old provider has expired, and keep its `verify` until then.
+2. Remove the old adapter and the percentage setting. Keep the interface.
+3. Download delivery logs and invoices. You may lose access when the account closes.
+4. Revoke the old API keys and delete them from every environment.
+5. Suspend the old telemarketer chain on the DLT portal, if you had one.
+6. Ask for any unused balance back, in writing, and give notice under the contract.
+7. Update your privacy notice and vendor list, since a new company now handles your users' numbers.
 
+## Frequently Asked Questions
 
+**Q: How long does it take to switch SMS providers?**
 
-- **Remove the old provider implementation:** Delete the old provider adapter code, SDK dependencies, and configuration values. Keep the abstraction interface for future flexibility.
-- **Remove the routing layer:** Replace the ProviderRouter with a direct reference to the new provider. Simplify the code path now that migration is complete.
-- **Cancel the old provider account:** After confirming there are no remaining dependencies, terminate the old provider contract and revoke API keys.
-- **Update documentation:** Update internal documentation, runbooks, and environment variable templates to reflect the new provider.
-- **Archive migration metrics:** Save the comparative delivery metrics from the migration period. This data is valuable for future provider evaluations.
-- **Conduct a retrospective:** Document what went well and what could be improved. This saves time on any future provider migrations.
+A: The code is the short part. Allow for the new provider's account checks, for DLT chain approval if you send under your own header, and for enough codes to compare fairly. At 2,000 codes a day, catching a five-point drop in completed logins at a 5% share takes about a week.
 
+**Q: Do I need to register my DLT templates again with a new provider?**
 
+A: No. Entity, header and template registrations belong to your business and sit on the operators' DLT platform. You add the new provider to your telemarketer chain and give it your entity ID, header and template IDs.
 
-## FAQ
+**Q: What happens to OTPs already sent when I switch?**
 
+A: They keep working if you saved which provider sent each one and send the check there. If you generate and check the codes yourself, it does not matter who carried them. Keep the old provider's keys until the last code has expired.
 
-Planning a migration to StartMessaging? Start by reviewing our 
-        [OTP API documentation](/otp-api) to understand the
-        integration points, then check our 
-        [pricing page](/pricing) to compare costs with your
-        current provider. For a broader view of your options, see our 
-        [guide to the best OTP APIs in India](/blog/best-otp-api-india)
-        .
+**Q: Should I send the OTP through both providers during the migration?**
 
+A: No. The user gets two messages, you pay twice, and you cannot tell which provider worked. Use the second provider only when the first has clearly refused the request, not after a timeout. After a timeout, repeat the request at the same provider with the same idempotency key.
+
+---
+
+Make the first table for your own product today, and start the DLT chain if you need one, since that is the step you cannot speed up. To set up the new side, [create a StartMessaging account](https://app.startmessaging.com/register), finish the one-time KYC, usually 1 to 2 business days, and see the [pricing page](/pricing) for what a delivered OTP costs.

@@ -1,107 +1,167 @@
 ---
 title: "PCI-DSS and OTP: What Indian Payment Apps Need to Know"
-description: "How PCI-DSS applies to OTP and SMS workflows in Indian payment apps: scope, segregation, audit-trail expectations, and where OTP fits relative to RBI AFA."
+description: "PCI DSS and OTP in India: when an OTP system or provider is in scope, which card digits an SMS may show, and how long PCI DSS and RBI make you keep the logs."
 publishedAt: "2026-05-06"
-updatedAt: "2026-06-22"
+updatedAt: "2026-12-25"
 category: compliance
 country: "in"
 author: "StartMessaging Team"
 keywords:
+  - "pci dss and otp"
   - "pci dss otp"
   - "pci dss india"
-  - "payment app otp compliance"
   - "pci dss sms"
-  - "card otp compliance"
+  - "pci dss log retention"
+  - "card number in sms"
+  - "sensitive authentication data otp"
+  - "payment app otp compliance"
 relatedSlugs:
   - "rbi-afa-guidelines-otp-2026"
   - "rbi-authentication-directions-2025-developer-guide"
   - "otp-fintech-india"
-  - "dpdp-act-otp-compliance-india"
+  - "otp-nbfc-loan-apps-india"
 featured: false
+summary: "A sign-up or login OTP is not card data, so an OTP system stays outside PCI DSS if it never receives a full card number, has no route into your card systems and does no PCI DSS job for you. Unprotected card numbers are banned from SMS. RBI lets a merchant keep only the last four digits and the issuer's name."
 ---
 
-*Disclaimer: This is informational content, not legal advice. Consult a PCI QSA or compliance officer for your specific assessment scope.*
+PCI DSS and OTP meet in fewer places than most payment teams fear. The standard covers systems that store, process or transmit card data, or that could affect its security. A sign-up or login OTP is not card data. So an OTP system stays outside unless it receives a full card number, can reach your card systems, or does a PCI DSS job for you.
 
-PCI-DSS is the global security standard for entities that store, process, or transmit cardholder data. If your Indian payment app handles card payments, you are either PCI-DSS compliant yourself or rely on a PCI-compliant payment gateway. The good news: OTP is rarely in scope unless you actively put cardholder data into your SMS messages. The bad news: the boundary between in-scope and out-of-scope is easy to cross by accident. This guide explains where OTP sits relative to PCI-DSS, how to keep your SMS provider out of scope, and how PCI-DSS intersects with [RBI's AFA](/blog/rbi-authentication-directions-2025-developer-guide) requirements in India.
+This page is for Indian apps that take cards through a gateway and send their own codes for sign-up or login through an [OTP API](/otp-api). It gives the scope test, the card digits you may show, and the log periods that apply. This is informational content, not legal advice; your acquirer or a Qualified Security Assessor decides your scope.
 
-## PCI-DSS Scope and Where OTP Fits
+*Corrected on 25 December 2026: we found no RBI rule that sets 7 to 10 years for OTP logs, PCI DSS wants three of its 12 months of logs immediately available, and log protection is requirement 10.3, not 10.5.*
 
-PCI-DSS scope is defined by one thing: cardholder data. Specifically, the Primary Account Number (PAN), cardholder name, expiration date, and service code. If a system component stores, processes, or transmits any of these data elements, it falls within PCI-DSS scope.
+## What counts as card data under PCI DSS?
 
-OTPs themselves are not cardholder data. An OTP is an authentication credential — a 4–6 digit code that verifies the user's identity. The OTP code, the phone number it was sent to, the request ID, and the delivery status are all authentication data, not payment data. They sit outside PCI-DSS scope by default.
+The full card number is what matters. PCI SSC, the body that writes the standard, says in its glossary: "At a minimum, cardholder data consists of the full PAN." PAN means the primary account number, the long number on the card.
 
-Where this gets complicated:
+| Data | How PCI SSC treats it | May you store it in India? |
+|---|---|---|
+| Full card number (PAN) | Cardholder data | No. Only card issuers and card networks may, for online payments |
+| Name, expiry date, service code | Cardholder data when they appear with the full number | No, as we read paragraph N |
+| CVV, full stripe or chip data, PIN | Sensitive authentication data, never stored after authorisation | No |
+| Last four digits and the issuer's name | Outside, if kept away from card systems and other card data | Yes, for tracking and reconciliation |
+| Sign-up or login OTP, phone number, OTP request id | Not listed as either kind | Yes, as personal data under other rules |
 
-- **The OTP is in scope if your SMS body contains PAN.** If your OTP confirmation SMS says "Transaction of ₹5,000 on card ending 4532, OTP: 829461" — the last four digits of the card are not full PAN, so this is acceptable. But if you include the full 16-digit card number in any SMS, that SMS (and the system that generated it) enters PCI-DSS scope.
-- **Payment result SMS can accidentally include cardholder data.** A post-payment confirmation SMS that includes the full card number, expiration date, or any sensitive authentication data brings your SMS provider into scope.
-- **Tokenised card references are safe.** If your SMS references a token ("Transaction on your card token T-4532"), the token is not PAN and does not trigger PCI-DSS scope.
+The last row is our reading. PCI SSC's FAQ 1603 (September 2026) says sensitive authentication data "consists of full magnetic-stripe data, card verification codes or values, and PINs or PIN blocks". An SMS code is not on that list, and the FAQ does not mention OTPs. The glossary is wider: it covers information "used to authenticate cardholders and/or authorize payment card transactions" and says its list is not complete. A sign-up or login code does neither, but ask your assessor about a code that approves a card payment.
 
-The rule of thumb: keep your SMS bodies free of raw PAN, and your OTP workflow stays out of PCI-DSS scope.
+The India column comes from paragraph N of RBI's [Card-based transaction Directions](https://www.rbi.org.in/Scripts/BS_ViewMasDirections.aspx?id=13760) of 27 November 2026 (RBI/DPSS/2026-27/477). It is stricter than PCI DSS, which lets a merchant store a protected card number.
 
-## Cardholder Data Segregation Architecture
+## Is an OTP system or an OTP provider in scope?
 
-The most effective way to keep your OTP system out of PCI-DSS scope is architectural segregation. Your PCI-scoped systems (payment processing, card tokenisation, transaction authorisation) and your non-scoped systems (OTP sending, user authentication, notification delivery) should be on separate network segments with controlled data flows between them.
+Ask three questions. One yes is enough to bring it in.
 
-Architecture principles:
+| Question | Example of a yes | How to keep it a no |
+|---|---|---|
+| Does it receive a full card number? | An order reference built from the card number goes into the API call or the log | Send a phone number and a random id, nothing else |
+| Can it reach the systems that hold card data? | The OTP service shares a network, server or admin login with a card vault | Separate network, separate credentials |
+| Does it do a PCI DSS job for you? | The same codes protect your staff's access to card systems | Use a different second factor for staff |
 
-- **Cardholder data stays inside the PCI boundary.** Your payment gateway processes the card, returns a transaction ID and a token — never the raw PAN. Your application receives the token, not the card number.
-- **OTP system receives only non-PAN data.** The OTP trigger contains: phone number, transaction amount, merchant name, and a transaction reference ID. No card data crosses into the OTP system.
-- **SMS provider never sees PAN.** Your SMS provider (whether StartMessaging or another) receives the SMS body you compose. If you compose it correctly (no PAN in the body), the provider stays out of PCI scope. This matters because bringing a third-party provider into your PCI scope significantly increases your compliance burden and cost.
-- **Authorisation responses stay inside the PCI environment.** The approve/decline response from the card network goes to your payment gateway, not to your OTP or notification system. Your application receives a sanitised status (approved / declined / pending) and composes the SMS from that.
+The second and third questions come from [PCI SSC's FAQ 1579](https://www.pcisecuritystandards.org/faqs/1579/) (June 2024). It brings in a service provider that never touches card data if it "has direct or indirect access to a customer's CDE" (the cardholder data environment), or provides a service that meets a PCI DSS requirement for someone else.
 
-If your architecture follows these boundaries, your PCI-DSS Self-Assessment Questionnaire (SAQ) can exclude your OTP and SMS infrastructure entirely, reducing audit scope and cost.
+Being a messaging company is not an exemption. The glossary leaves out only a company "providing just the communication link". If your provider is in scope, requirement 12.8 applies to you: check the provider, sign an agreement, and review its status at least once a year (FAQ 1312).
 
-## Audit Trail Requirements
+**Our own API.** It takes an Indian mobile number and, if you like, your own 4 to 6 digit code and an idempotency key. It needs no card data, and none should be sent. The key is free text of up to 255 characters, so use a random UUID there. We publish no PCI DSS attestation, so do not use our codes to guard staff access to card systems.
 
-PCI-DSS Requirement 10 mandates comprehensive logging for all system components within scope. Since OTP systems are typically out of scope, PCI-DSS does not directly mandate OTP audit logging. However, RBI's AFA guidelines do require authentication event logging, and Indian payment apps must satisfy both standards.
+## Which card digits can go in an SMS?
 
-For each OTP-authenticated transaction, retain:
+Never the full number, and in India only the last four. FAQ 1085 (August 2025) says requirement 4.2.2 "prohibits the sending of unprotected primary account numbers (PANs) via end-user messaging technologies", and it names SMS as one.
 
-- `transactionId` — links the OTP event to the payment transaction
-- `OTPrequestId` — the unique identifier from your OTP provider
-- `status` — sent, verified, failed, expired
-- `timestamp` — server-side UTC timestamp
-- `IP address` and `deviceId` — client identification at OTP verification time
-- `factor type` — SMS OTP, voice OTP, [WhatsApp OTP](/blog/whatsapp-otp-india-developer-guide-authentication-template-sms-fallback), or biometric
+PCI DSS has two separate limits for partial numbers, which are often quoted as one "first six, last four" rule:
 
-PCI-DSS requires 12 months of readily accessible logs and a total retention of at least 12 months. RBI's requirements are longer — 7 to 10 years for financial transaction records. If you operate under both standards, set your retention to the longer of the two.
+- **On a screen or report:** "no more than the BIN and last four digits", unless there is a documented business reason (FAQ 1492, April 2024). The BIN is the first six or eight digits.
+- **In storage:** the card brand decides. FAQ 1091 allows the first eight and any other four for a 16-digit Visa or Mastercard number, and the first six and last four for American Express.
 
-Store logs in a tamper-evident format — append-only databases, write-once storage, or cryptographically signed log entries. PCI-DSS Requirement 10.5 specifically requires that audit trails cannot be altered, and RBI examiners check for the same.
+RBI is tighter: a merchant may keep the "last four digits of actual card number and card issuer's name". So a payment alert that says "card ending 1111" is the safe form.
 
-## PCI-DSS + RBI AFA: How They Interact
+None of this can go in an SMS sent through our OTP API. Every message is one fixed text: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." There is no field for an amount, a merchant or card digits.
 
-PCI-DSS is a global standard; RBI AFA is India-specific. They are complementary, not conflicting, but they have different focuses:
+If a customer types a card number into your support chat, FAQ 1157 says to delete it or secure it, not to repeat it in your reply, and to move the customer to a safe channel.
 
-- **PCI-DSS focuses on protecting cardholder data** — the card number, expiration date, and sensitive authentication data. Its security controls (encryption, access control, network segmentation) are designed to prevent data breaches.
-- **RBI AFA focuses on authenticating the user** — confirming that the person initiating the payment is the legitimate cardholder. Its controls (two-factor authentication, risk-based escalation) are designed to prevent unauthorised transactions.
+## How long must you keep the logs?
 
-OTP sits at the intersection: it is an AFA mechanism (RBI) that exists outside the cardholder data environment (PCI-DSS). Your OTP system helps you satisfy RBI compliance while not increasing your PCI-DSS scope — provided you maintain the data segregation described above.
+It depends on which record it is. Four periods can apply to one payment app, and none of the texts we read sets one for OTP logs by name.
 
-In practice, most Indian payment apps satisfy both by:
+| Record | Keep for | Source |
+|---|---|---|
+| Audit logs of systems in PCI DSS scope | At least 12 months, with the most recent three months immediately available | PCI DSS requirement 10.5.1 |
+| Audit logs of a non-bank payment system operator, such as a payment aggregator | At least five years (small operators: from 1 April 2028) | RBI's [Cyber Resilience Directions](https://www.rbi.org.in/Scripts/BS_ViewMasDirections.aspx?id=13751) of 5 November 2026, paragraph 27(e) |
+| A lender's transaction and identification records | At least five years, counted for identification records from the end of the relationship | RBI's KYC Directions, explained in [OTP for NBFC loan apps](/blog/otp-nbfc-loan-apps-india) |
+| The record of each OTP request: number, purpose, time | At least one year, then erase, from 13 May 2027 | DPDP Rules, rule 8(3), explained in the [DPDP guide for OTP developers](/blog/dpdp-act-sms-otp-india-developer-compliance-guide-2027) |
 
-- Using their PCI-compliant payment gateway for card processing
-- Keeping OTP authentication on a separate, non-PCI system
-- Logging both payment events and OTP events, but storing them in separate audit trails with appropriate retention periods
-- Ensuring no cardholder data crosses from the payment system into the OTP or SMS system
+The payment system operator row binds companies that RBI has authorised. Paragraph 5 tells them to make gateways and vendors follow the same Directions, "subject to mutual agreement", so look in your contract too.
 
-Read our [RBI AFA guidelines guide](/blog/rbi-afa-guidelines-otp-2026) for the authentication-side requirements.
+Protecting logs from change is a separate PCI DSS requirement, 10.3: "Audit logs are protected from destruction and unauthorized modifications."
+
+**What we read.** We did not open the full standard. The wording of 10.3 and 10.5.1 comes from PCI SSC's own questionnaire D for version 4.0 (`listings.pcisecuritystandards.org/documents/PCI-DSS-v4-0-SAQ-D-Merchant.pdf`). The current version is 4.0.1, and PCI SSC says it has "no additional or deleted requirements". We read the questionnaire, the glossary, the FAQs and the RBI texts on 25 December 2026.
+
+## How do PCI DSS and RBI's AFA rule fit together?
+
+They answer different questions. PCI DSS protects the card number, and RBI's additional factor of authentication (AFA) checks that the customer approved the payment. For a card payment, the issuer runs AFA and sends any code itself, so your OTP system is not part of it. Paragraph 29(c) of the 5 November 2026 Directions covers messages from non-bank payment system operators, which include the card networks, and from the participants in their systems. Where an OTP is a factor of authentication, the message must "refer the specific transaction" and put the OTP at the end. A fixed text like ours cannot do that. Our posts on [when a payment needs AFA](/blog/rbi-afa-guidelines-otp-2026) and [what the 2025 Directions require](/blog/rbi-authentication-directions-2025-developer-guide) cover that side.
+
+Expect your payment aggregator to ask about PCI DSS even if you never see a card number. RBI's Master Direction on Payment Aggregators (updated on 11 November 2026) makes the aggregator ensure that merchants' systems follow "security standards like PCI-DSS", and review their status at onboarding.
+
+## What should a payment app do now?
+
+1. **Let the gateway collect the card.** A hosted page or redirect shrinks your scope but does not remove it: FAQ 1332 says the merchant's web server is still in scope, because it controls the redirect.
+2. **Keep the OTP service away from payment code.** Give it its own credentials and no access to gateway secrets.
+3. **Search your logs for card numbers.** The script below does it.
+4. **Write down your answers to the three scope questions**, with the date, for your acquirer.
+
+This Node.js script reads a log file and reports any 13 to 19 digit number that passes the Luhn check used by card numbers. It prints only the last four digits.
+
+```javascript
+// find-card-numbers.mjs
+import { createReadStream } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+function passesLuhn(digits) {
+  let sum = 0;
+  for (let i = 0; i < digits.length; i++) {
+    let d = Number(digits[digits.length - 1 - i]);
+    if (i % 2 === 1) d = d * 2 > 9 ? d * 2 - 9 : d * 2;
+    sum += d;
+  }
+  return sum % 10 === 0;
+}
+
+let lineNumber = 0;
+const lines = createInterface({ input: createReadStream(process.argv[2]) });
+for await (const line of lines) {
+  lineNumber += 1;
+  // Groups of digits split by single spaces or hyphens. A time or an id can sit
+  // right next to the card number, so test every run of neighbouring groups.
+  for (const [run] of line.matchAll(/\d+(?:[ -]\d+)*/g)) {
+    const groups = run.split(/[ -]/);
+    for (let start = 0; start < groups.length; start++) {
+      let digits = '';
+      for (let end = start; end < groups.length && digits.length < 19; end++) {
+        digits += groups[end];
+        if (digits.length >= 13 && digits.length <= 19 && passesLuhn(digits)) {
+          console.log(`line ${lineNumber}: ends in ${digits.slice(-4)}`);
+        }
+        if (groups[end].length < 4) break; // only a card's last group is this short
+      }
+    }
+  }
+}
+```
+
+We ran `node find-card-numbers.mjs otp.log` on Node.js 26.4.0 with a five-line sample file. It reported the two lines that held the test number 4111 1111 1111 1111, one straight after a clock time and one followed by an expiry date. It ignored the phone numbers, the UUID and a card number with a wrong last digit. Expect some false alarms: about one in ten long numbers, such as millisecond timestamps, passes the Luhn check by chance. No match is not proof either: the script misses numbers split by dots, tabs, double spaces or URL encoding, and numbers joined to other digits.
 
 ## Frequently Asked Questions
 
-**Q: Does my SMS OTP provider need to be PCI-DSS compliant?**
+**Q: Does my SMS OTP provider need to be PCI DSS compliant?**
 
-A: Only if you send cardholder data (PAN, expiration date) through their API. If your SMS bodies contain only the OTP code, transaction amount, merchant name, and a tokenised card reference — no raw PAN — your SMS provider stays out of PCI-DSS scope. Keep SMS bodies clean and you avoid expanding your compliance boundary.
+A: Not if it never receives a full card number, cannot reach your card systems and does no PCI DSS job for you. If any of those is true, the provider is in scope and requirement 12.8 applies to how you manage it. PCI SSC's FAQ 1312 says the provider does not have to be PCI DSS compliant for you to meet 12.8.
 
-**Q: Is the OTP code itself considered "sensitive authentication data" under PCI-DSS?**
+**Q: Is an OTP sensitive authentication data under PCI DSS?**
 
-A: No. PCI-DSS defines sensitive authentication data as the full magnetic stripe data, CAV2/CVC2/CVV2, and PINs. The OTP code is an authentication credential for your application's 2FA flow — it is not cardholder authentication data in the PCI-DSS sense. OTPs are covered by RBI's AFA guidelines, not PCI-DSS.
+A: Not as we read it, if it is a sign-up or login code. PCI SSC's FAQ 1603 lists full magnetic-stripe data, card verification codes and PINs, and an SMS code is none of these. The glossary's list is open-ended, so ask your assessor about a code that approves a card payment. Treat every code as a secret anyway: store only a keyed hash, expire it in minutes, and keep it out of your logs.
 
-**Q: Can I include the last four digits of the card number in my OTP SMS?**
+**Q: Can an SMS show the last four digits of a card?**
 
-A: Yes. PCI-DSS allows display of the first six and last four digits of the PAN (truncated PAN). Including "card ending 4532" in your OTP SMS body does not bring the SMS system into PCI scope. Do not include the full 16-digit PAN, expiration date, or CVV in any SMS.
+A: Yes, if you write your own template. Four digits are not a full card number, and RBI's card direction of 27 November 2026 allows merchants to keep the last four digits and the issuer's name. Our OTP API cannot send them, because its text is fixed.
 
-**Q: How do PCI-DSS audit logs and RBI AFA audit logs differ?**
+---
 
-A: PCI-DSS requires 12 months of accessible logs focused on access to cardholder data environments. RBI AFA requires 7–10 years of authentication event logs. If you operate under both, set retention to the longer period (RBI's). Store payment-system logs and OTP-authentication logs separately — this maintains your PCI scope boundary while satisfying RBI's retention requirements.
-
-[StartMessaging](/dlt-free-otp) stays out of your PCI-DSS scope by design — we never see PAN, only the OTP request ID and delivery result. [Sign up](https://app.startmessaging.com/register) to start sending compliant OTPs at ₹0.25 per message with no DLT registration required.
+Start with the three scope questions, then run the log search on last month's OTP logs. For sign-up and login codes that carry no card data, [create a StartMessaging account](https://app.startmessaging.com/register). The price is ₹0.25 per delivered OTP. The only thing added is Razorpay's gateway fee when you top up: 2% plus GST on that fee. A one-time KYC of 1 to 2 business days comes before live sending.

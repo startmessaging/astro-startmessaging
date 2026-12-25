@@ -1,243 +1,254 @@
 ---
-title: "Passkeys in India: Does Your App Still Need SMS OTP? (2026)"
-description: "Visa Payment Passkeys are live in India. Discover what they mean for developer authentication flows and why SMS OTP remains the essential fallback path."
+title: "Passkeys in India: Does Your App Still Need SMS OTP? (2027)"
+description: "Passkeys and SMS OTP for an Indian app: what each proves, what Android, iOS and browsers support, what RBI's Directions say, and how to build both together."
 publishedAt: "2026-07-06"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: "guides"
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "passkeys india 2026"
+  - "passkeys india"
   - "passkeys vs otp india"
   - "passkey replace sms otp india"
-  - "visa payment passkey india developer"
-  - "fido2 passkey india app"
-  - "rbi alternative authentication india passkey"
-  - "passkey sms fallback india"
-  - "do i still need otp india passkeys"
-  - "passkey india fintech developer"
-  - "sms otp future india 2026"
+  - "passkey sms otp fallback"
+  - "do i still need otp with passkeys"
+  - "android credential manager passkeys"
+  - "webauthn india app"
+  - "rbi authentication passkeys india"
+  - "visa payment passkey india"
 relatedSlugs:
   - "rbi-authentication-directions-2025-developer-guide"
   - "dpdp-act-sms-otp-india-developer-compliance-guide-2027"
   - "cash-on-delivery-otp-verification-india-ecommerce-cod-fraud"
 featured: false
-image: "/blog/images/passkeys-india-sms-otp-developer-guide-2026.webp"
+summary: "A passkey signs a returning user in with no code and resists phishing, but it cannot prove a phone number and exists only after the user registers one on a supported device. An Indian app therefore keeps SMS OTP wherever the number itself must be proved, and a second way in for every account. StartMessaging supplies the SMS leg and offers no passkey service."
 ---
 
-Ravi watched the checkout funnel of his Bengaluru-based fintech application drop by 12% in a single hour. The cause was not a database deadlock or a server crash; it was a cluster of delayed SMS OTPs from local carriers that arrived long after the five-minute expiry window had closed. When Visa announced on July 2, 2026, that Visa Payment Passkey is live in India, Ravi's immediate thought was that his team could finally decommission their expensive SMS gateway integration. If every user could authenticate card transactions or log in with a quick biometric scan, the developer headache of carrier routing, DLT template approvals, and message scrubbing would disappear overnight. But as Ravi began checking user device analytics and plotting the registration flows, he faced a stark reality: passkeys cannot replace the SMS verification code yet, and building a secure application in the Indian market requires a hybrid authentication architecture.
+Yes, wherever your app must prove a mobile number, such as at sign-up. A passkey signs in a returning user who has registered one on a supported device (Android 9 or later for Android's Credential Manager), but it cannot verify a phone number. Every account also needs a second way in, by SMS OTP or another verified channel.
 
-For years, developers in the Indian startup ecosystem built user verification flows with a simple, linear checklist: accept a phone number, trigger an SMS through an API, and log the outcome in a database. If the delivery failed, you checked the logs to see the recipient number and the error code. The launch of the Visa Payment Passkey solution, built in line with the Reserve Bank of India's (RBI) September 2025 Framework on Alternative Authentication Mechanisms, is changing the technical options available. While this framework encourages adoption of secure authentication beyond traditional codes, the demographic and device constraints in India mean that the fallback window for SMS OTP is years long, not months. Developers must adapt by learning how to coordinate both options rather than trying to choose one over the other.
+This guide is for developers deciding how the two fit in one login flow. It covers what each method proves, what W3C, the FIDO Alliance, Google and Apple say the platforms support (every page read on 25 December 2026), what RBI's 2025 Directions do and do not say, and a build order with code. One fact up front: StartMessaging does not offer passkeys. We provide the SMS leg, an [OTP API](/otp-api) for Indian mobile numbers at ₹0.25 per delivered OTP, and you build the passkey side on the platform APIs described below, with your own server.
 
----
+## How does a passkey work, and what does it prove?
 
-## What Just Happened: The Arrival of Passkeys in India
+A passkey is a key pair. The private key stays with the user's authenticator, your server stores the public key, and each sign-in is a signature over a fresh challenge that only your domain can request. It proves that the person holds a credential registered earlier with you and could unlock the device. It does not prove a phone number.
 
-The landscape of digital payments in India shifted on July 2, 2026, when Visa officially launched its Visa Payment Passkey service in India, partnering with IDFC FIRST Bank as its launch ally. This is not another proprietary app or closed biometric login system. It is a implementation of FIDO2 and WebAuthn standards, specifically designed to secure card-not-present transactions. The service is already live for select cardholders at prominent consumer platforms including Myntra, Paytm, MakeMyTrip, Tata Starbucks, Reliance Digital, and EatSure, with plans to expand rapidly across the banking sector. Mastercard is also rolling out passkeys in India, signaling a coordinated industry push away from reliance on dynamic passcodes.
+The FIDO Alliance defines a passkey as "an authentication credential based on FIDO standards, that can be stored on your phone or computer, or in a hardware security key", used "with the same process that they use to unlock their device (biometrics, PIN, or pattern)" (`fidoalliance.org/passkeys`). The browser API is W3C's [Web Authentication Level 3](https://www.w3.org/TR/webauthn-3/), a W3C Recommendation dated 25 August 2026. Four statements in it explain the behaviour.
 
-To understand what this means for developers, we must clarify what a passkey actually is. Unlike a traditional password or a one-time code, which is sent over the network and can be intercepted, a passkey relies on asymmetric cryptography. When a user enrolls their device, the application triggers a FIDO2 credential creation request. The user's device generates a unique cryptographic key pair:
-1. A private key, which is stored securely in the device's hardware enclave (such as Apple's Secure Enclave or Android's keystore) and never leaves the device.
-2. A public key, which is sent to the application server and stored in the database.
+1. **Scoped to your domain.** Credentials are "each scoped to a given WebAuthn Relying Party", and "A public key credential can only be used for authentication with the same entity (as identified by RP ID) it was registered with". The RP ID is a domain, so a look-alike site cannot ask for your users' passkeys.
+2. **Your server holds only a public key.** The public key is returned to the relying party, "which then stores it in the active user account". There is no shared secret on your server for an attacker to replay.
+3. **The user unlocks it locally.** User verification can be "a touch plus pin code, password entry, or biometric recognition". FIDO adds that "Biometric information and processing continues to stay on the device and is never sent to any remote server".
+4. **Synced or device-bound.** The specification separates multi-device credentials, "commonly referred to as synced passkeys", from single-device credentials, "commonly referred to as device-bound passkeys". FIDO describes the first as synced between a user's devices "via a cloud service" and the second as those that "never leave a single device".
 
-When authenticating a payment or logging in, the server sends a cryptographic challenge. The user's device prompts them for local biometric verification—such as a fingerprint scan, Face ID, or a device PIN—to unlock the private key. The private key signs the challenge, and the device sends the signature back to the server. The server verifies the signature using the stored public key. If the signature matches, authentication succeeds. No code is transmitted, no carrier is involved, and there is no text message to wait for.
+The private key never leaves the phone only for a device-bound passkey; a synced one reaches the user's other devices through the credential provider.
 
-This technology is fundamentally different from previous attempts to bypass SMS. In the past, apps relied on custom biometric SDKs or proprietary device-binding solutions that required heavy maintenance and had poor compatibility. FIDO2 is now supported natively by major operating systems and browsers, including iOS 16+, Android 9+, Google Chrome, Apple Safari, and Microsoft Edge. This means the infrastructure to run cryptographic authentication is already sitting inside the pockets of millions of Indian consumers. The regulatory path is also clear: the RBI's September 2025 Alternative Authentication Framework explicitly created the compliance runway for banks and payment processors to replace SMS OTPs with biometrics and cryptographic keys for digital transactions, aiming to combat rising financial fraud.
+The domain scoping is why a passkey resists phishing and a typed code does not. NIST SP 800-63B says authenticators that involve "the manual entry of an authenticator output (e.g., out-of-band and OTP authenticators) SHALL NOT be considered phishing-resistant", and gives WebAuthn as "an example of a standard that provides phishing resistance through verifier name binding" (`pages.nist.gov/800-63-4/sp800-63b.html`). NIST binds US federal agencies, not Indian companies; our comparison of [SMS OTP, email magic links and TOTP](/blog/sms-otp-vs-email-magic-link-vs-totp) reads the same document for the other methods.
 
----
+| | Passkey | SMS OTP |
+|---|---|---|
+| What it proves | The user holds a credential registered earlier with your domain, and unlocked the device | The user can read an SMS sent to a phone number now |
+| What must exist first | An account, a supported device and one registration | A phone that receives SMS |
+| Proves a phone number | No | Yes |
+| Resists phishing | Yes, by domain scoping | No: a typed code can be relayed |
+| Depends on the mobile network | No | Yes |
+| Charge per use | No message is sent, so nothing per sign-in | ₹0.25 per delivered OTP on our API |
 
-## The India Coverage Gap: Why Passkeys Cannot Replace SMS OTP Yet
+If OTPs themselves are new to you, start with [what an OTP is](/blog/what-is-otp).
 
-Why can't developers delete their SMS integrations today? The primary barrier is device eligibility. FIDO2 passkeys require Android 9 or iOS 16. While India has over 750 million smartphone users, a significant share run budget smartphones purchased between 2019 and 2022 that are stuck on Android 7 or 8. These legacy operating systems lack the credential manager APIs and system-level keystores needed to store and register passkeys.
+## What do Android, iOS and browsers support today?
 
-Beyond smartphones, developers must account for approximately 150 million active feature phone users in India. These users rely on basic devices running platforms like KaiOS or simple proprietary systems that have no capability to execute WebAuthn scripts or process biometric checks. When we calculate the actual eligible population, only about 400 to 450 million devices in India can support passkeys. This leaves 300 to 350 million active mobile users completely shut out of the passkey ecosystem. For these users, SMS OTP remains the only functional method of authentication.
+Android supports passkeys from Android 9, Apple lists its passkey API from iOS 15.0 with a sample app that requires iOS 16.0, and Chrome supports passkeys on every platform Google lists. Each row quotes the vendor's own page.
 
-```
-+-------------------------------------------------------+
-|                INDIA'S MOBILE USERS (900M+)           |
-+-------------------------------------------------------+
-|  Passkey-Eligible (400M-450M)   |  Non-Eligible (450M+) |
-|  - Modern Android (9+)          |  - Older Android (7/8)|
-|  - Modern iOS (16+)             |  - Feature Phones     |
-|  - Biometric Capability         |  - No Biometrics      |
-+-------------------------------------------------------+
-```
+| Platform | What the page says | Page |
+|---|---|---|
+| The web API | WebAuthn Level 3 defines `navigator.credentials.create()` and `navigator.credentials.get()` for public key credentials, and checks such as `PublicKeyCredential.getClientCapabilities()` | W3C Recommendation, 25 August 2026 |
+| Android apps | "Credential Manager's passkeys implementation works on devices running Android 9 (API level 28) and higher." The create guide lists Digital Asset Links as a prerequisite, and a passkey is created "After the user is verified using the device's screen lock" | Android Developers, passkeys page (updated 18 November 2026) and create-passkeys guide (updated 7 December 2026) |
+| Android, where passkeys are kept | "On many devices, Credential Manager stores passkeys to Google Password Manager by default", and users can choose another provider "on Android 14 or higher" | Google Identity, supported environments (updated 19 May 2025) |
+| Chrome | Chrome supports passkeys on Android 9 or higher, on iOS and iPadOS 16 or higher, and on Windows, macOS, Linux and ChromeOS. "Chrome on all platforms supports cross-device authentication" | Same page |
+| Other browsers | Passkeys "work with a variety of popular browsers, such as Chrome, Microsoft Edge, and Safari" | Android Developers, passkeys page |
+| iOS and macOS apps | "Passkeys use iCloud Keychain public key credentials". Requests go through `ASAuthorizationPlatformPublicKeyCredentialProvider`, listed from iOS 15.0 and macOS 12.0, and `ASAuthorizationController`. The sample project "Connecting to a service with passkeys" requires iOS 16.0 | Apple Developer Documentation |
+| Passkeys in an iOS web view | "In iOS 16.4 and later, and macOS 13.3 and later", the JavaScript checks work inside `WKWebView`, for domains configured as the app's associated domains | Apple, Supporting passkeys |
+| Signing in with another device | "Cross device authentication allows a user to sign in with their device using a QR code"; W3C calls the transport `hybrid`, which supports "authentication on a desktop computer using a smartphone" | FIDO Alliance; W3C |
 
-User behavior also poses challenges. Passkey registration is not automatic; users must explicitly approve credential creation and map it to a biometric profile. While simple for tech-savvy audiences, registration interfaces can confuse users in Tier 2/3 cities or older age groups. Early pilot statistics indicate that registration rates hover around 30% to 40% of eligible users. The remaining 60% to 70% skip the setup or fail to complete it, making SMS fallback a necessity.
+The sources are W3C (linked above), Android Developers' [passkeys page](https://developer.android.com/identity/passkeys) and its create-passkeys guide, Google Identity's supported environments page (`developers.google.com/identity/passkeys/supported-environments`), Apple's [Supporting passkeys](https://developer.apple.com/documentation/authenticationservices/supporting-passkeys) article and API reference, and the FIDO Alliance page named earlier.
 
-Merchant and database coverage constraints also limit passkey utility. The current Visa launch is limited to card-not-present payment flows involving specific banks and merchants. The vast majority of daily transactions in India flow through UPI apps, net banking, insurance systems, and government portals where SMS OTP remains the standard authentication option. For general app logins, password resets, account activations, and profile updates, there is no system-level passkey network that connects all services. A startup building a SaaS platform, a logistics tracker, or a local edtech app has no centralized passkey database to query. The developer is responsible for building their own auth system, and without SMS, they cannot onboard new users.
+Two things follow. The floor on Android is the operating system version: Google's pages state Android 9 (API level 28) and name no hardware tier. And none of these pages says how many phones in India fall below those versions. We have no figure of our own, so measure it on your own users with the capability check in the build section.
 
-Beyond payments, we must separate payment authentication from app-level verification. The Visa Payment Passkey is designed to replace the 3D Secure (3DS) code sent by the bank during a card payment. It does not handle the signup flow when a user installs a shopping app, nor does it secure the verification of a delivery agent in the field. When an e-commerce platform needs to prevent cash-on-delivery abuse, as discussed in our guide on [verifying orders to prevent cash-on-delivery fraud](/blog/cash-on-delivery-otp-verification-india-ecommerce-cod-fraud), they need a direct, lightweight method to verify the user's presence. SMS OTP satisfies this requirement because it acts as a low-friction proof of phone possession that works across all device classes.
+A phone with no browser or app platform that implements these APIs cannot hold a passkey. It can still receive an SMS.
 
----
+## Where does a passkey stop and SMS OTP start?
 
-## Where Passkeys Excel: The Security and Cost Advantages
+A passkey covers repeat sign-in. SMS OTP covers the steps where no passkey can exist yet, or where the phone number itself is what you need to prove.
 
-Understanding where passkeys excel helps design the hybrid flow. The primary advantage is defense against credential theft. Traditional SMS OTPs remain vulnerable to phishing clones and SIM swap attacks, where attackers intercept codes. We have covered these vulnerabilities in our guide on [protecting against SIM swap attacks](/blog/sim-swap-otp-protection-india).
+| Step | Use | Why |
+|---|---|---|
+| Sign-up with a mobile number | SMS OTP | A passkey proves a credential, not a number |
+| Returning sign-in, passkey on this device | Passkey | No code to wait for or type, and nothing a look-alike site can collect |
+| Returning sign-in on a new device | A synced passkey, or the phone through a QR code; otherwise SMS OTP or your other method | A synced passkey follows the user's credential provider; a device-bound one does not |
+| Phone lost, or passkey deleted | SMS OTP or another verified channel, then a new passkey | Apple's page describes registering a new passkey "to recover an account"; you still need to know who is asking |
+| Changing the mobile number on the account | SMS OTP to the new number | Only a message to the number proves it |
+| Confirming a delivery at the door | SMS OTP | The check is about the phone in the customer's hand, as in [OTP checks for cash-on-delivery orders](/blog/cash-on-delivery-otp-verification-india-ecommerce-cod-fraud) |
+| A card or UPI payment | The issuer's choice | See the RBI section below |
 
-Passkeys are completely phishing-resistant because the cryptographic exchange binds directly to the domain name of the application. If a user visits a fake clone of your app, the browser will refuse to supply the passkey because the origin domain does not match the registered domain. Because the private key never leaves the secure enclave of the user's physical phone, there is no code to intercept, and compromising a carrier network does not expose the user's account.
+W3C's own sample flow has the same order. In it the user "signs in to an existing account using whatever method they have been using", or creates a new account, and only then is asked "Do you want to create a passkey for example.com?". A passkey is added to an account that something else has already verified.
 
-```
-Traditional OTP Flow (Vulnerable to Interception):
-User Request -> SMS Gateway -> Telecom Network -> SMS Intercepted -> Attacker Access
+Every fallback is also a way around the passkey. FIDO's page says that when a key is bound to one device, the relying party "would have to fall back to other methods of authentication" on each new device, and that the first sign-in there "will be inconvenient and phishable". So the SMS path stays an attack surface after you ship passkeys: a phishing page can still ask for the code, and a [SIM swap](/blog/sim-swap-otp-protection-india) can still redirect it.
 
-Passkey Flow (Phishing-Resistant):
-Server Challenge -> Browser Origin Check -> Secure Enclave Signature -> Verification
-```
+Card payments are a separate track. Visa's press release of 2 July 2026 says "Visa Payment Passkey (VPP) is live in India with IDFC FIRST Bank", for select users at merchants it names, and describes the product as "Built on FIDO's standards" (`visa.co.in` newsroom, read on 25 December 2026). That authenticates a card payment and is run by the network and the issuer. It does not sign users in to your app or verify their mobile numbers.
 
-Checkout experience is another benefit. Entering a code requires waiting for the SMS, copying it, and typing it, which adds friction on congested carrier networks. Biometric checks take under two seconds and require a single tap. Visa estimates that removing carrier delays and manual errors raises checkout success rates by 2% to 3%. For high-volume e-commerce, this translates to lakhs in recovered transaction revenue.
+## What do RBI's Directions say about passkeys and SMS OTP?
 
-Finally, passkeys provide long-term cost benefits at scale. When an application runs a cryptographic verification check using a passkey, the operation is executed locally on the user's device and checked on your server. This process incurs no transactional cost. For large banks or major e-commerce platforms that process crores of transactions monthly, every transaction shifted from SMS to passkeys eliminates carrier transit fees. While developers must invest upfront engineering resources to build the registration and storage logic, the operational cost of authenticating an enrolled user drops to zero.
+They name SMS OTP and biometrics among possible factors, do not name passkeys, do not discontinue SMS OTP, and apply to payments. The text is the Reserve Bank of India (Authentication mechanisms for digital payment transactions) Directions, 2025, RBI/2025-26/79, dated 25 September 2025, read on rbi.org.in on 25 December 2026.
 
----
+- **Scope.** "These directions apply to all domestic digital payment transactions", with compliance "by April 01, 2026".
+- **The rule.** "at least two distinct factors of authentication", and for transactions other than card present ones, at least one factor "dynamically created or proven".
+- **The factors.** A factor "may comprise, inter-alia, password, SMS based OTP, passphrase, PIN, card hardware, software token, fingerprint, or any other form of biometrics (device native or Aadhaar based)". The words passkey, WebAuthn and FIDO do not appear in the Directions.
+- **SMS OTP.** RBI's press release of the same day (2025-2026/1165) says the framework "does not call for discontinuation of SMS based OTP as an authentication factor".
 
-## The Hybrid Authentication Architecture: Passkeys as Primary, SMS OTP as Fallback
+So the Directions neither require passkeys nor rule them out. Whether a passkey serves as a factor for a payment is the issuer's decision, and we make no claim that it does. The Directions deal with payment transactions, and our [paragraph-by-paragraph guide to the Directions](/blog/rbi-authentication-directions-2025-developer-guide) explains why an app's login OTP falls outside them as we read the text.
 
-Recognizing that passkeys are highly secure but lack universal coverage, the standard architectural pattern for modern Indian applications is a hybrid, two-tier system. The logic is simple: attempt passkey authentication if the user has an enrolled device and the environment supports it; if the passkey check fails, is skipped, or is unsupported, automatically fall back to SMS OTP.
+This is informational content, not legal advice.
 
-```
-                  +-----------------------------------+
-                  |      Initiate Verification        |
-                  +-----------------------------------+
-                                    |
-                                    v
-                  +-----------------------------------+
-                  |     Is FIDO2 / WebAuthn supported?|
-                  +-----------------------------------+
-                               /         \
-                       Yes    /           \   No
-                             /             \
-                            v               v
-            +-----------------------+   +-----------------------+
-            | Is Passkey Registered?|   | Send SMS OTP via API  |
-            +-----------------------+   +-----------------------+
-                   /         \
-           Yes    /           \   No
-                 /             \
-                v               v
-    +-------------------+   +-----------------------+
-    | Prompt Biometric  |   | Send SMS OTP via API  |
-    +-------------------+   +-----------------------+
-            |
-            v
-    [Authentication Success]
-```
+## What does each one cost, and where does it break?
 
-### 1. Detecting Device and Platform Capability
+A passkey sign-in sends no message, so it has no per-use charge; an SMS OTP on our API costs ₹0.25 when it is delivered. The passkey's cost is engineering: registration and sign-in screens, a WebAuthn library on your server, the domain association files for Android and iOS, and a recovery path.
 
-Before prompting a user to use a passkey, your frontend must check if the current browser or native application environment supports WebAuthn and credential management. In a web-based React or Node.js environment, this is achieved by querying the `window.PublicKeyCredential` API:
+Say an app has 20,000 sign-ins a month, all by SMS OTP today, and every message is delivered.
+
+| Share of sign-ins on a passkey | SMS OTPs sent | Arithmetic | SMS cost a month |
+|---|---|---|---|
+| 0% | 20,000 | 20,000 × ₹0.25 | ₹5,000 |
+| 25% | 15,000 | 15,000 × ₹0.25 | ₹3,750 |
+| 50% | 10,000 | 10,000 × ₹0.25 | ₹2,500 |
+
+The shares are inputs to the arithmetic, not a forecast. A failed message is not charged, and the only thing added is Razorpay's gateway fee when you top up the wallet: 2% plus GST on the fee, or ₹118 on ₹5,000, which makes the first row about ₹5,118. The saving is ₹0.25 for each sign-in that moves, set against the work it takes to move it.
+
+**Where a passkey breaks.**
+
+- It does not exist until the user registers one, so it cannot be the first step for a new user.
+- It needs a supported platform: Android 9 or higher for Credential Manager, and the Apple and browser versions in the table above.
+- It needs your domain association in place. Apple's page says a request without an associated domain of the `webcredentials` service type "returns an error", and Android's guide lists Digital Asset Links as a prerequisite.
+- On Apple's native API, a request on a device with no passkey for your app can end in an error. Apple's page says "An error returns if there aren't any credentials on the device" and tells you to ask the user to register.
+- A new device without the synced passkey falls back to your other method.
+
+**Where SMS OTP breaks.**
+
+- A typed code can be relayed by a phishing page, and a SIM swap hands the number to someone else.
+- Delivery depends on mobile operators. Our API docs state no delivery rate and no delivery time, and there are no delivery webhooks: you poll `GET /messages/:id`.
+- Our API sends to Indian `+91` mobile numbers only.
+- Every OTP is one fixed message, "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.", with no app name in it. You cannot change the text or the sender.
+- There is no voice OTP and no automatic switch to another channel. A WhatsApp OTP is possible on our WhatsApp API, which is a separate product and a separate integration that you build; the [WhatsApp OTP developer guide](/blog/whatsapp-otp-india-developer-guide-authentication-template-sms-fallback) covers it.
+
+## How do you build passkeys and SMS OTP together?
+
+Verify the phone number with SMS OTP first, add a passkey to the verified account, and keep the code path for every case the passkey cannot cover. In order:
+
+1. **Verify the number at sign-up with SMS OTP.** Call `POST /otp/send` with the phone number, then `POST /otp/verify` with `requestId` and `otpCode`. Leave out `variables` and the platform generates the 6-digit code; a code is valid for 5 minutes, allows 3 tries and works once.
+2. **Offer a passkey straight after a verified sign-in.** Show the offer only where the capability check below passes.
+3. **At sign-in, let the server choose.** Passkey when the account has one and the client supports it, SMS OTP otherwise.
+4. **Always show "Use a code instead".** A cancelled prompt or an error should lead to the SMS path, not to a dead end.
+5. **Guard the code path.** It is the one a phisher or SIM swapper will use, so keep your resend limits (our API allows 3 OTPs to one number in 5 minutes), tell the user when a passkey is added, and ask for a fresh check before sensitive changes.
+6. **Record the method and the capability result for every sign-in.** That log is your own measure of how many of your users can use a passkey. Phone numbers and passkey records are personal data; our [DPDP Act guide for SMS OTP](/blog/dpdp-act-sms-otp-india-developer-compliance-guide-2027) covers consent and retention.
+
+The capability check uses the methods WebAuthn Level 3 defines. `getClientCapabilities()` returns "a record of capability keys to Boolean values"; the two older checks cover clients that do not have it yet.
 
 ```javascript
-// Check if the current device and browser support passkeys
-async function isPasskeySupported() {
-  if (window.PublicKeyCredential) {
-    try {
-      // Verify if the platform has a biometric authenticator (FaceID / Fingerprint)
-      const available = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
-      return !!available;
-    } catch (err) {
-      console.error("Capability check failed:", err);
-      return false;
-    }
+// passkey-support.mjs (runs in the browser)
+// Reports what this browser can do, using the checks WebAuthn Level 3 defines.
+// true or false is the browser's answer; null means the browser did not say.
+export async function passkeySupport() {
+  const PKC = globalThis.PublicKeyCredential;
+  if (!PKC) return { available: false, platform: false, autofill: false, hybrid: false };
+
+  // Level 3: one call returns a record of capability names to booleans.
+  if (typeof PKC.getClientCapabilities === 'function') {
+    const caps = await PKC.getClientCapabilities();
+    return {
+      available: caps.passkeyPlatformAuthenticator ?? null,
+      platform: caps.userVerifyingPlatformAuthenticator ?? null,
+      autofill: caps.conditionalGet ?? null,
+      hybrid: caps.hybridTransport ?? null,
+    };
   }
-  return false;
+
+  // Clients without getClientCapabilities(): the two older checks.
+  const platform = await PKC.isUserVerifyingPlatformAuthenticatorAvailable();
+  const autofill =
+    typeof PKC.isConditionalMediationAvailable === 'function' &&
+    (await PKC.isConditionalMediationAvailable());
+  return { available: platform, platform, autofill, hybrid: null };
 }
 ```
 
-On native platforms, developers should use platform-specific APIs. For Android applications, use Google's Credential Manager API, which unifies passkeys, passwords, and federated identity checks. For iOS applications, implement ASAuthorizationController to handle passkey assertions natively.
+A missing key is not a "no". The specification says: "When a capability does not exist as a key, the availability of the client feature is not known." The code returns `null` for it, and `chooseMethod` below offers a passkey only on a clear `true`, so an unknown answer falls back to the code.
 
-### 2. Implementing the Fallback Logic
-
-If the platform check returns `false` or the user is not registered, the system sends an SMS OTP. The following Node.js backend controller routes requests dynamically between the passkey verification challenge and the StartMessaging SMS API:
+Send that object to your server with the sign-in request. The server picks the method and, for the code path, makes the two calls from the [SMS OTP API reference](/docs/sms/send-sms).
 
 ```javascript
-// authController.js
-import axios from 'axios';
-import crypto from 'node:crypto';
+// sign-in.mjs: choose the method, and run the SMS OTP leg. Node.js 18 or newer, no packages.
+import { randomUUID } from 'node:crypto';
 
-export async function loginChallenge(req, res) {
-  const { userId, phoneNumber } = req.body;
-  try {
-    const credentials = await db.query('SELECT * FROM user_passkeys WHERE user_id = ?', [userId]);
-    if (credentials && credentials.length > 0) {
-      const challenge = generateWebAuthnChallenge(credentials);
-      return res.status(200).json({ method: 'passkey', challengeData: challenge });
-    }
-    // Fallback path
-    const otpCode = crypto.randomInt(100000, 1000000).toString();
-    const response = await axios.post('https://api.startmessaging.com/otp/send', {
-      phoneNumber,
-      templateId: 'YOUR_TEMPLATE_ID',
-      variables: { otp: otpCode, appName: 'YourApp' }
-    }, {
-      headers: { 'X-API-Key': process.env.STARTMESSAGING_API_KEY, 'Content-Type': 'application/json' }
-    });
-    if (response.status === 201) {
-      return res.status(200).json({ method: 'sms', message: 'OTP sent to registered number.' });
-    }
-    return res.status(500).json({ error: 'Failed to dispatch verification code.' });
-  } catch (error) {
-    console.error("Auth error:", error);
-    return res.status(500).json({ error: 'Internal server error.' });
-  }
+const API = process.env.STARTMESSAGING_BASE_URL ?? 'https://api.startmessaging.com';
+const headers = {
+  'Content-Type': 'application/json',
+  'X-API-Key': process.env.STARTMESSAGING_API_KEY,
+};
+
+// passkeyCount: how many passkeys your own database holds for this account.
+// support: the object passkeySupport() returned in the browser.
+export function chooseMethod({ passkeyCount, support }) {
+  return passkeyCount > 0 && support?.available === true ? 'passkey' : 'sms_otp';
+}
+
+export async function sendSmsOtp(phoneNumber, idempotencyKey = randomUUID()) {
+  const response = await fetch(`${API}/otp/send`, {
+    method: 'POST',
+    headers: { ...headers, 'X-Idempotency-Key': idempotencyKey },
+    body: JSON.stringify({ phoneNumber }), // no `variables`: the platform generates the 6-digit code
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error.code);
+  // requestId is for POST /otp/verify, messageId is for GET /messages/:id
+  return { requestId: result.data.requestId, messageId: result.data.messageId };
+}
+
+export async function verifySmsOtp(requestId, otpCode) {
+  const response = await fetch(`${API}/otp/verify`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ requestId, otpCode }),
+  });
+  const result = await response.json();
+  if (response.ok) return { verified: result.data.verified === true };
+  return { verified: false, code: result.error.code }; // OTP_INVALID, OTP_EXPIRED and so on
 }
 ```
 
-### 3. The Onboarding Flow
+**How this code was checked.** Both files passed `node --check` on Node.js 26.4.0 on 25 December 2026. `passkeySupport()` was run in Node.js with stand-in `PublicKeyCredential` objects for five cases (no WebAuthn, a Level 3 client, a Level 3 client that leaves keys out, an older client, and no platform authenticator); it was not run in a real browser or on a phone. `sign-in.mjs` was run against a local stub that answers in the shapes of the API reference: a wrong code returned `OTP_INVALID`, the right code `verified: true`, the same code a second time `OTP_ALREADY_VERIFIED`, and a `+1` number `VALIDATION_ERROR`. Nothing was sent to the live API, and no passkey was created or verified.
 
-To ensure high enrollment without compromising security, developers should prompt passkey registration after a successful SMS verification. The user enters their mobile number and verifies the SMS code. If the frontend detects FIDO2 capability, it displays an option to enable one-tap biometric login. If the user agrees, the device generates the key pair, saves the private key locally, and registers the public key with your backend. Future logins bypass SMS in favor of the passkey.
-
-This onboarding flow ensures that initial registration is backed by proof of phone possession. Because the user is already authenticated when enrolling their device, you maintain the cryptographic link between the phone number and the hardware credential. To maintain regulatory alignment, developers must coordinate this data collection with new privacy laws. For details on handling user consents and phone verification databases, see our guide on [compliance with the DPDP Act](/blog/dpdp-act-sms-otp-india-developer-compliance-guide-2027).
-
----
-
-## Managing Your Authentication Strategy and SMS OTP Spend in 2026
-
-With passkey adoption scaling slowly, developers must optimize their auth budgets and architecture for the current reality. Do not reduce your investment in SMS infrastructure. Since SMS OTP will handle the majority of your traffic for the next three to five years, your primary goal should be to make this fallback layer fast, reliable, and compliant.
-
-Start by monitoring your user base. Use your frontend analytics to track the operating system version and browser capabilities of your visitors. If your data shows that 70% of your active users run older Android versions or access your service via embedded web views that restrict WebAuthn APIs, prioritize SMS optimizations. You can plan your passkey integration for a later quarter when your demographic shifts.
-
-```
-Actionable Checklist for Q3/Q4 2026:
-1. Audit Device OS Distribution: Identify FIDO2 support ratios among actual active users.
-2. Review DLT Templates: Keep templates clean and compliant with current TRAI regulations.
-3. Harden Retries: Implement rate limits and failover paths to manage SMS delivery cost.
-4. Integrate API Fallbacks: Connect to a high-throughput provider like StartMessaging.
-```
-
-Ensure your SMS templates comply with DLT regulations. Templates that miss a registered PE-ID match are blocked before carrier transmission. Review the latest [DLT template approval rules](/blog/dlt-template-variables-rules-india) to ensure template updates don't lock out fallback traffic.
-
-Maintain a clear failover plan. If your primary messaging route suffers carrier congestion, your own auth handler should send fallback codes over a backup channel, such as [WhatsApp OTP with an SMS OTP backup](/blog/whatsapp-otp-india-developer-guide-authentication-template-sms-fallback). StartMessaging does not switch channels automatically, so this logic lives in your backend, and it improves delivery during network outages.
-
-StartMessaging provides an API tailored for this hybrid layout. At a transparent rate of ₹0.25 per message with no monthly maintenance fees, it allows developers to run a high-performance fallback pipeline without paying premium enterprise rates. By pairing a free, device-based passkey layer for high-end devices with StartMessaging's cost-effective API for feature phones and legacy systems, teams can minimize their total auth spend while keeping checkout rates high.
-
----
+The WebAuthn ceremonies themselves are not in this code, and our API has no passkey endpoints. The specification says a relying party "MUST behave as described in § 7 WebAuthn Relying Party Operations to obtain all the security benefits offered by this specification", so use a maintained WebAuthn library for your server language instead of writing those steps by hand.
 
 ## Frequently Asked Questions
 
-**Q: Does the Visa Payment Passkey replace SMS OTP for all Indian users?**
+**Q: Will passkeys replace SMS OTP in India?**
 
-A: No. Visa Payment Passkey secures card-not-present payment transactions on compatible systems. It does not handle general user logins, signups, or password resets. Because it requires Android 9+ or iOS 16+, it is also unavailable to millions of Indian users on older smartphones or feature phones, meaning SMS OTP remains the universal fallback.
+A: Not for the steps where no passkey can exist yet. A passkey needs an account, a supported device and one registration, and it does not prove a phone number. Sign-up, number changes, recovery and devices without a passkey still need another method, and SMS OTP works on any phone that receives SMS.
 
-**Q: Do I need to change my authentication flow after RBI's September 2025 alternative authentication framework?**
+**Q: Which Android and iOS versions support passkeys?**
 
-A: The RBI framework permits secure alternative authentication options like biometrics. It does not mandate the removal of SMS OTP. You should update your systems to support passkeys as a primary factor for eligible devices while maintaining a secure SMS path for non-eligible users. For a complete compliance review, read our guide on the [RBI 2FA authentication guidelines](/blog/rbi-authentication-directions-2025-developer-guide).
+A: Google's Android Developers page says Credential Manager's passkey support works on Android 9 (API level 28) and higher. Apple's API reference lists its passkey provider class from iOS 15.0 and macOS 12.0, and Apple's sample project requires iOS 16.0. Google's supported environments page says Chrome supports passkeys on iOS and iPadOS 16 or higher. All were read on 25 December 2026.
 
-**Q: What percentage of Indian smartphone users can use passkeys today?**
+**Q: Does RBI require passkeys or ban SMS OTP?**
 
-A: Roughly 55% to 60% of active smartphone users in India use devices that support passkeys. The remaining 40% to 45% use older operating systems or budget devices that lack passkey support. If feature phones are included, nearly half of the active mobile base in India cannot run passkeys.
+A: Neither. RBI's Authentication Directions of 25 September 2025 require two distinct factors for domestic digital payments and list SMS based OTP and biometrics among the examples; they do not mention passkeys. RBI's press release says the framework "does not call for discontinuation of SMS based OTP as an authentication factor".
 
-**Q: How do I implement passkeys with SMS OTP fallback in a Node.js app?**
+**Q: Does StartMessaging offer passkeys?**
 
-A: Query your database for registered public keys. If they exist, return a WebAuthn challenge to the client. If they do not exist, or if the client device reports that it does not support passkeys, invoke the StartMessaging API to send a verification code to the user's mobile number.
+A: No. StartMessaging provides an SMS OTP API for Indian mobile numbers and, as a separate product, a WhatsApp Business API. Passkeys are built on W3C's Web Authentication API, Android's Credential Manager and Apple's AuthenticationServices framework, with a WebAuthn library on your own server.
 
-**Q: Is SMS OTP still RBI-compliant after the new authentication framework?**
+**Q: Is a passkey more secure than an SMS OTP?**
 
-A: Yes. Carrier verification codes remain a fully compliant Additional Factor of Authentication (AFA) under RBI regulations. While the central bank encourages the adoption of cryptographic and biometric mechanisms to combat social engineering, SMS OTP is still accepted for the majority of transaction tiers.
-
-**Q: How long until passkeys replace SMS OTP in India?**
-
-A: A complete transition will take at least three to five years. This timeline is governed by the natural replacement cycle of mobile devices in India and the slow adoption of biometric registration among non-technical demographics. Until feature phones and legacy Android devices disappear, SMS OTP remains a structural necessity.
+A: Against phishing, yes: a passkey is scoped to your domain, and NIST says a manually entered code is never phishing-resistant. But an account is only as strong as its weakest way in. If SMS OTP stays as the fallback, protect that path with limits, alerts and a fresh check before sensitive changes.
 
 ---
 
-Ravi completed the implementation of the hybrid controller in his staging environment and ran a simulation. When he tested the login flow on a modern Android device, the screen prompted him for a biometric scan, authenticating the session in under two seconds. When he simulated a user logging in from a legacy device, the backend detected the limitation and dispatched a StartMessaging verification code, which arrived in under three seconds. The checkout abandonment rate dropped, and the monthly auth bill fell by 30% as enrolled users moved to the free passkey path. If you are building or scaling a digital platform in India, you can optimize your costs and secure your user base by integrating the same hybrid flow. Learn more about the [StartMessaging API features](/features) or sign up on the [developer platform](https://app.startmessaging.com/register) to claim your free testing credits today.
+Add passkeys for the sign-ins they can carry, and keep SMS OTP for sign-up, recovery and every device without a passkey. For the SMS leg, [create a StartMessaging account](https://app.startmessaging.com/register); KYC review comes after sign-up and usually takes 1 to 2 business days before live sending.

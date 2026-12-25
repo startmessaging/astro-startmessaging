@@ -1,8 +1,8 @@
 ---
-title: "Build a Complete OTP Verification Flow"
-description: "Architecture guide for a production-ready OTP verification flow: generation, delivery, verification, retry logic, expiry, rate limits and security practices."
+title: "Build a Complete OTP Verification Flow: Architecture Guide"
+description: "The complete OTP verification flow: what your server stores, how to send, check and resend a code, the limits to set, and which parts an OTP API does for you."
 publishedAt: "2026-01-25"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
@@ -16,375 +16,265 @@ keywords:
   - "phone verification architecture"
   - "otp system design"
 relatedSlugs:
+  - "how-otp-works-step-by-step"
   - "otp-security-best-practices"
   - "otp-expiry-attempt-limits"
+  - "otp-session-management-best-practices"
 featured: false
+summary: "Build an OTP verification flow around one server-side record, the pending login. It ties the phone number, the purpose and the OTP request id together. Your server sends the code, checks what the user typed against that record, and signs in the stored number. Expiry, tries and single use can be left to the OTP API."
 ---
 
+An OTP verification flow has four stages: take the phone number, send a code, collect what the user types, and check it. What holds them together is one record on your server, the pending login, with the number, the purpose and the OTP request id. The user you sign in comes from that record, never from the browser.
 
-OTP (one-time password) verification is the backbone of phone-based
-        authentication in India. While sending a single OTP is straightforward,
-        building a production-ready verification flow involves many more
-        decisions: retry logic, expiry handling, rate limiting, security
-        hardening, and smooth user experience.
+This guide is the overview for a developer designing the flow for Indian users, in any backend language. It says what each stage must do, what to store, what can go wrong, and where the detailed guide for each part is. The examples use the StartMessaging [OTP API](/otp-api), which creates the code, texts it and checks it. If you want to see one code travel from the button to the login first, read [how OTP works step by step](/blog/how-otp-works-step-by-step).
 
+## What does the whole flow look like?
 
-This guide walks through the complete architecture of an OTP
-        verification flow. It is language-agnostic — the patterns apply
-        whether you are building with 
-        [Node.js](/blog/send-otp-nodejs), 
-        [Python](/blog/send-otp-python), 
-        [PHP](/blog/send-otp-php-laravel), or any other
-        backend. We will use the 
-        [StartMessaging API](/features) as the OTP provider,
-        which handles code generation, hashing, delivery, and verification so
-        you can focus on your application logic.
+Four parties take part, and your server is in the middle of all of them. The browser or app never talks to the OTP API, because the API key would then be in the user's hands.
 
-
-## Flow Overview
-
-A complete OTP verification flow consists of four stages:
-
-
-
-- **Initiation** — The user requests verification (e.g. enters their phone number on a registration form).
-- **Generation and Delivery** — Your backend generates a code and calls the OTP API, which sends it via SMS and returns an `otpRequestId`.
-- **User Input** — The user receives the SMS and enters the code in your application.
-- **Verification** — Your backend sends the code and `otpRequestId` to the OTP API, which checks the code and enforces expiry and attempt limits.
-
-
-
-Here is how the data flows between all parties:
-
-      
-```
-User          Your Frontend       Your Backend       StartMessaging      SMS Provider
-  |                |                    |                    |                    |
-  |-- Enter phone ->|                    |                    |                    |
-  |                |-- POST /send-otp -->|                    |                    |
-  |                |                    |-- POST /otp/send -->|                    |
-  |                |                    |                    |-- Deliver SMS ----->|
-  |                |                    |<--{ otpRequestId }-|                    |
-  |                |<-- { sent: true } -|                    |                    |
-  |<-- Show OTP input --|                |                    |       |-- SMS -->User
-  |                |                    |                    |                    |
-  |-- Enter code ->|                    |                    |                    |
-  |                |-- POST /verify --->|                    |                    |
-  |                |                    |-- POST /otp/verify->|                    |
-  |                |                    |<-- { verified } ---|                    |
-  |                |<-- { verified } ---|                    |                    |
-  |<-- Success/Fail --|                  |                    |                    |
+```text
+User            App or browser        Your server             StartMessaging
+ |                    |                     |                        |
+ |-- types number --->|                     |                        |
+ |                    |-- send route ------>|                        |
+ |                    |                     |-- POST /otp/send ----->|
+ |                    |                     |<-- requestId ----------|
+ |                    |                     |  [store pending login] |
+ |                    |<-- cookie, expiry --|                        |
+ |<=========================== SMS with the code ====================|
+ |-- types code ----->|                     |                        |
+ |                    |-- verify route ---->|                        |
+ |                    |                     |-- POST /otp/verify --->|
+ |                    |                     |<-- verified, number ---|
+ |                    |                     |  [delete pending login]|
+ |                    |<-- session cookie --|                        |
 ```
 
+| Stage | Your server's job | The detailed guide |
+|---|---|---|
+| 1. Take the number | Check the format, apply your limits | [OTP rate limiting](/blog/otp-rate-limiting-guide) |
+| 2. Send the code | Call the API with an idempotency key, store the pending login | [Idempotency keys](/blog/idempotency-keys-otp) |
+| 3. Collect the code | Return the expiry time, offer a resend | [Resend timer](/blog/otp-resend-cooldown-implementation) |
+| 4. Check the code | Verify against the pending login, then start a session | [Session management after OTP](/blog/otp-session-management-best-practices) |
 
-## Step 1: Initiation
+## Stages 1 and 2: take the number and send the code
 
-When the user submits their phone number, your frontend sends it to
-        your backend. Before forwarding to the OTP API, your backend should:
+Check the number and your own limits first, because everything after this point costs money or reaches a real phone.
 
+1. **Normalise the number.** Accept what people type, such as spaces or a leading zero, and turn it into `+91` and ten digits. Refuse anything else without calling the API, which answers `400 VALIDATION_ERROR` for it.
+2. **Apply your send limits,** per number, per IP address and overall. The figures are further down.
+3. **Create an idempotency key** and call `POST /otp/send` with the number. Leave out `variables`, and the API generates a 6-digit code itself.
+4. **Store the pending login.** The API returns `data.requestId`, `data.messageId` and `data.expiresAt`, and never the code.
 
+The key matters when the call times out. You cannot tell whether the SMS went, so you repeat the request with the same key: within 24 hours the API returns the first answer again and sends nothing more. That works only if your route still has the key, so create it before the first attempt and hold on to it until you have an answer.
 
-- **Validate the phone number format.** Ensure it is a valid E.164 number (e.g. `+919876543210`). Reject invalid formats immediately without calling the API.
-- **Check rate limits.** Prevent a single phone number or IP address from requesting too many OTPs in a short period.
-- **Check for existing pending requests.** If the user already has a pending OTP, decide whether to reuse it (by returning the existing request ID) or to invalidate it and create a new one.
+This is the record to keep, in Redis or a database table, under a random id that only the user's cookie holds:
 
+| Field | Why it is there |
+|---|---|
+| `phone` | The number the code went to. This is who gets signed in |
+| `purpose` | `login`, `password_reset` and so on, so a login code cannot reset a password |
+| `requestId` | What `POST /otp/verify` needs. A resend overwrites it |
+| `messageId` | For looking up delivery with `GET /messages/:id` |
+| `expiresAt` | For the countdown on the screen |
 
+If you would rather create the code yourself, pass 4 to 6 digits as `variables.otp`. Take them from a cryptographically secure generator, such as `crypto.randomInt` in Node.js or `secrets` in Python, and never from an ordinary random function.
 
-## Step 2: Generation and Delivery
+## Stage 3: collect the code
 
-Your backend generates the code and calls the `POST /otp/send` endpoint on the
-        StartMessaging API. The split of responsibilities:
+One plain input field, a countdown and a resend button are enough, and each has one detail that is often wrong.
 
+- **The field.** Use a single text input with `inputmode="numeric"` and `autocomplete="one-time-code"`, so that phones can offer the code from the SMS. If your design needs six boxes, make sure pasting the whole code still works. Our guide to [OTP autofill](/blog/otp-autofill-android-ios-sms-retriever) covers Android, iOS and the web.
+- **The countdown.** Count down to `data.expiresAt`, which the send response gives you. It is 5 minutes after the send. The timer is only a display, and the API decides whether a code has expired.
+- **The resend button.** Keep it visible and disabled for 30 to 60 seconds, with the seconds shown. Enforce the wait on the server as well, since a button does not stop a script.
+- **The submit button.** Disable it while a request is running, so a double tap does not spend two tries.
 
+Tell the user what the message looks like. Every OTP we send reads "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." It has no app name in it, so a line such as "The SMS comes from Start Messaging" on your screen prevents confusion.
 
-- **Code generation (your backend)** — Generate a cryptographically random 4-6 digit code, for example `crypto.randomInt(100000, 1000000)` in Node.js, and pass it as `variables.otp` along with `phoneNumber`.
-- **SMS delivery (StartMessaging)** — The code is sent via SMS with automatic provider fallback if the primary carrier fails.
-- **Code checking (StartMessaging)** — `POST /otp/verify` checks the user's input against the code you sent, so you do not need to store the code yourself.
-- **Expiry and attempt limits (StartMessaging)** — When you verify through `POST /otp/verify`, StartMessaging enforces the code's expiry and the maximum number of verification attempts.
+## Stage 4: check the code and sign in the right user
 
+Look up the pending login from the cookie, verify the typed code against its `requestId`, and sign in the number stored there. A phone number sent by the browser at this point must be ignored. If you trust it, anyone can verify a code on their own phone and post somebody else's number beside it.
 
+Three functions are the core of the flow: start, resend and finish. They work with any store that has `get`, `set` and `delete`, and `redisStore` gives an ioredis client those three methods.
 
-Your backend receives a `201` response with `data.otpRequestId` and
-        `data.messageId` (the top-level `requestId` is only a trace ID for the
-        HTTP call). Store the `otpRequestId` and the send time in your session or
-        database, associated with the user or phone number. Use the `messageId`
-        with `GET /messages/:id` if you want to track delivery.
+```javascript
+// otp-flow.mjs: what your send, resend and verify routes call. Node.js 18 or newer, no packages.
+import { randomBytes, randomUUID } from 'node:crypto';
 
+const API = process.env.STARTMESSAGING_BASE_URL ?? 'https://api.startmessaging.com';
 
-Always include an 
-        [idempotency key](/blog/idempotency-keys-otp) in
-        your send request. This prevents duplicate SMS delivery if a network
-        retry causes the request to be processed twice.
+async function call(path, body, headers = {}) {
+  const res = await fetch(`${API}${path}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-API-Key': process.env.STARTMESSAGING_API_KEY, // on the server only
+      ...headers,
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const { data, error } = await res.json();
+  return res.ok ? { data } : { code: error.code, attemptsLeft: error.details?.attemptsLeft };
+}
 
+/**
+ * Sends a code. `pending` is any store with get, set and delete: a Map here, redisStore() in production.
+ * After a timeout, call it again with the same `key`, and no second SMS goes out.
+ */
+export async function startOtp(pending, phone, purpose, key = randomUUID()) {
+  const pendingId = randomBytes(32).toString('base64url'); // goes into an HttpOnly cookie
+  return sendFor(pending, pendingId, { phone, purpose }, key);
+}
 
-## Step 3: User Input
+/** Resend: a new code for the same pending login. Overwriting `requestId` retires the old code. */
+export async function resendOtp(pending, pendingId, key = randomUUID()) {
+  const login = await pending.get(pendingId);
+  if (!login) return { ok: false, code: 'START_AGAIN' };
+  return sendFor(pending, pendingId, login, key);
+}
 
-Your frontend shows an OTP input screen. The user checks their SMS and
-        types in the 6-digit code. Key UX considerations at this stage:
+async function sendFor(pending, pendingId, { phone, purpose }, key) {
+  // No `variables`: the API generates the code from its own secure source.
+  const sent = await call('/otp/send', { phoneNumber: phone }, { 'X-Idempotency-Key': key });
+  if (sent.code) return { ok: false, code: sent.code };
 
+  const { requestId, messageId, expiresAt } = sent.data;
+  await pending.set(pendingId, { phone, purpose, requestId, messageId, expiresAt });
+  return { ok: true, pendingId, expiresAt };
+}
 
+/** Checks a code. The browser sends the cookie and the code, and never a phone number. */
+export async function finishOtp(pending, pendingId, purpose, otpCode) {
+  const login = await pending.get(pendingId);
+  if (!login || login.purpose !== purpose) return { ok: false, code: 'START_AGAIN' };
 
-- Show a countdown timer indicating how much time remains before the code expires.
-- Provide a "Resend" button that is initially disabled and becomes active after a cooldown period (typically 30 to 60 seconds).
-- Use an input field with `inputMode="numeric"`  and `autocomplete="one-time-code"` to help mobile browsers auto-fill the OTP from SMS.
-- Show clear feedback when the user has entered all 6 digits. Some applications auto-submit at this point.
+  // The API counts the try and enforces the 5 minutes, the 3 tries and the single use.
+  const checked = await call('/otp/verify', { requestId: login.requestId, otpCode });
+  if (checked.code) return { ok: false, code: checked.code, attemptsLeft: checked.attemptsLeft };
 
+  await pending.delete(pendingId);
+  if (checked.data.phoneNumber !== login.phone) return { ok: false, code: 'START_AGAIN' };
+  return { ok: true, phone: login.phone }; // create the session for this number
+}
 
-
-## Step 4: Verification
-
-When the user submits the code, your frontend sends it to your backend.
-        Your backend looks up the stored `otpRequestId` and calls
-        `POST /otp/verify` with `{ requestId: otpRequestId, otpCode }`.
-
-
-Possible outcomes:
-
-      <div>
-        <table>
-          <thead>
-            <tr>
-              <th>Outcome</th>
-              <th>API Response</th>
-              <th>Your Action</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>Correct code</td>
-              <td>
-                `verified: true`
-              </td>
-              <td>
-                Mark the phone as verified. Proceed with login, registration, or
-                the protected action.
-              </td>
-            </tr>
-            <tr>
-              <td>Wrong code, attempts remaining</td>
-              <td>Not verified</td>
-              <td>
-                Show an error and let them try again.
-              </td>
-            </tr>
-            <tr>
-              <td>Wrong code, no attempts left</td>
-              <td>Error (attempt limit reached)</td>
-              <td>
-                The OTP is invalidated. The user must request a new one.
-              </td>
-            </tr>
-            <tr>
-              <td>Expired OTP</td>
-              <td>Error (OTP expired)</td>
-              <td>
-                Prompt the user to request a new OTP.
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-
-## Retry and Resend Logic
-
-There are two distinct retry concepts in an OTP flow, and it is
-        important not to confuse them:
-
-### Verification retries (wrong code)
-
-When the user enters the wrong code, they should be allowed to try
-        again up to the attempt limit. StartMessaging enforces this limit on
-        `/otp/verify`; once it is exhausted, the OTP is invalidated and the user
-        must request a new one. Your frontend should make it clear when a new
-        code is needed.
-
-### Resend (new OTP)
-
-If the user does not receive the SMS, they may request a new OTP.
-        Implement the following safeguards:
-
-
-
-- **Cooldown period:** Enforce a minimum wait time (30-60 seconds) between resend requests. This prevents abuse and gives the SMS time to arrive.
-- **Maximum resends:** Cap the number of OTPs that can be sent to a single phone number in a given time window (e.g. 5 OTPs per phone number per hour).
-- **Invalidate previous OTP:** When a new OTP is sent, the previous one should be considered invalid. Only the most recent request ID should be accepted for verification.
-- **New idempotency key:** Each resend must use a new idempotency key since it is intentionally a new OTP request.
-
-
-
-## Expiry Handling
-
-OTP codes must expire after a fixed duration. When you verify through
-        `/otp/verify`, StartMessaging enforces expiry for you. The send
-        response does not include an expiry timestamp.
-
-
-Handle expiry on both sides:
-
-
-
-- **Frontend:** If you show a timer, base it on the send time your backend records and treat it as a guide. Always offer a "Request new OTP" button once the resend cooldown has passed.
-- **Backend:** Treat the `/otp/verify` result as the source of truth. The API rejects expired codes regardless of what your frontend shows.
-
-
-
-## Rate Limiting
-
-Rate limiting is critical for preventing both financial abuse (someone
-        draining your wallet) and user harassment (someone spamming a phone
-        number). Implement rate limits at multiple levels:
-
-      <div>
-        <table>
-          <thead>
-            <tr>
-              <th>Level</th>
-              <th>Limit</th>
-              <th>Purpose</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>Per phone number</td>
-              <td>5 OTPs per hour</td>
-              <td>Prevent harassment and wallet drain for one number</td>
-            </tr>
-            <tr>
-              <td>Per IP address</td>
-              <td>10 OTPs per hour</td>
-              <td>Prevent automated abuse from a single source</td>
-            </tr>
-            <tr>
-              <td>Per user account</td>
-              <td>20 OTPs per day</td>
-              <td>Prevent compromised accounts from draining credit</td>
-            </tr>
-            <tr>
-              <td>Global</td>
-              <td>Based on your expected volume</td>
-              <td>Catch anomalies and prevent runaway spending</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-
-Implement these limits in your backend before calling the
-        StartMessaging API. Use Redis or your database for tracking. StartMessaging
-        also enforces 3 OTPs per number every 5 minutes and 20 requests per
-        second per account, returning `429 Too Many Requests` when exceeded.
-
-
-## Security Considerations
-
-
-- **Never expose OTP codes in your API responses.** Your backend can keep the `otpRequestId` server-side and should never send the code itself to the frontend. StartMessaging never echoes the code back in API responses — it reaches the user only via SMS.
-- **Never log OTP codes.** Your backend generates the code, passes it in `variables.otp`, and can discard it right away. Verification goes through `/otp/verify`, so there is no reason to store or log the plaintext code.
-- **Use HTTPS everywhere.** All communication between your frontend, backend, and the StartMessaging API must be over TLS.
-- **Rely on attempt limits.** StartMessaging limits verification attempts per OTP on `/otp/verify`, so an attacker cannot brute-force a 6-digit code. Add your own lockouts for users who fail repeatedly across many OTPs.
-- **Prevent enumeration attacks.** Do not return different error messages for "phone number not found" versus "OTP expired." Use generic error messages on your frontend.
-- **Bind OTP to purpose.** An OTP generated for login should not be valid for password reset. If your application has multiple OTP use cases, use separate request flows for each.
-- **Implement session binding.** Store the `otpRequestId` in a server-side session or signed token, not in a client-side cookie that can be tampered with.
-
-
-
-## OTP Request State Machine
-
-An OTP request transitions through a clear set of states. Thinking of
-        it as a state machine helps you handle every edge case:
-
-      
-```
-CREATED ──── SMS sent successfully ────> PENDING
-   |                                        |
-   |── SMS delivery failed ──> FAILED       |── User enters correct code ──> VERIFIED
-                                            |
-                                            |── User enters wrong code (attempts > 0) ──> PENDING (decremented)
-                                            |
-                                            |── User enters wrong code (attempts = 0) ──> EXHAUSTED
-                                            |
-                                            |── Time expires ──> EXPIRED
+/** The same three methods on an ioredis client. A pending login disappears after 15 minutes. */
+export const redisStore = (redis) => ({
+  get: async (id) => JSON.parse((await redis.get(`login:${id}`)) ?? 'null'),
+  set: (id, login) => redis.set(`login:${id}`, JSON.stringify(login), 'EX', 15 * 60),
+  delete: (id) => redis.del(`login:${id}`),
+});
 ```
 
+We ran it on 25 December 2026 on Node.js 26.4.0, once with a `Map` and once with `redisStore` on ioredis 6.2.0 and a local Valkey 9.1.2 server. The API was a local stand-in that follows the reference, and nothing was sent to the live API.
 
-Terminal states are **VERIFIED**, 
-        **EXHAUSTED**, **EXPIRED**, and 
-        **FAILED**. Once in a terminal state, the request cannot
-        transition further. The user must start a new request.
+- A login code offered for a password reset was refused.
+- After a resend, the first code no longer signed anyone in, and the second did.
+- When the answer to a send was lost and the call was repeated with the same `key`, one SMS went out.
+- The right code submitted twice at the same moment signed in once.
 
+Each function makes one attempt and throws if no answer comes, so your route decides whether to repeat it. The routes and the error handling are in the tutorials for [Node.js](/blog/send-otp-nodejs), [Python](/blog/send-otp-python) and [PHP](/blog/send-otp-php-laravel).
 
-## Frontend UX Patterns
+Each answer from `POST /otp/verify` leads to one of three screens:
 
-Good UX is essential for OTP flows. A frustrating verification
-        experience drives users away. Here are the key patterns:
+| Answer | What happened | What to do |
+|---|---|---|
+| `200`, `verified: true` | The code is right | Delete the pending login, start a new session |
+| `400 OTP_INVALID` | Wrong code, `attemptsLeft` says how many tries remain | Let the user try again |
+| `400 VALIDATION_ERROR` | The code was not 4 to 6 digits | Let the user try again |
+| `400 OTP_ATTEMPTS_EXCEEDED` | All 3 tries are used | Offer a new code |
+| `410 OTP_EXPIRED` | More than 5 minutes have passed | Offer a new code |
+| `409 OTP_ALREADY_VERIFIED` | This code was used before | Offer a new code. Never sign anyone in on this answer |
+| No answer, a timeout | You cannot tell whether the code was accepted | Repeat once. If the answer is `409`, send a new code |
 
-### Phone number input
+**If you check codes yourself,** the order is fixed: count the try first, in one atomic step that also refuses an expired, used or exhausted code, and only then compare. If your code reads the count, compares and then adds one, guesses sent together all read the same count and all get through. The [OTP database schema](/blog/otp-database-schema-best-practices) guide has a single SQL statement that does it.
 
+## What are the states, and what ends each one?
 
-- Pre-fill the country code for Indian numbers (`+91`).
-- Validate the number format in real time. Show an error before the user submits if the format is invalid.
-- Disable the submit button while a request is in flight to prevent double sends.
+A request is open until one of three things ends it, and an ended request never opens again. The user needs a new one.
 
+```text
+POST /otp/send
+   |-- 400 OTP_SEND_FAILED --> nothing to verify, nothing charged
+   |
+   v
+ OPEN (5 minutes, 3 tries)
+   |-- wrong code, tries left --> OPEN, one try fewer
+   |-- right code -------------> VERIFIED
+   |-- third wrong code -------> EXHAUSTED
+   |-- 5 minutes pass ---------> EXPIRED
+```
 
-### OTP code input
+The SMS has a status of its own. `sent` means the operator has the message, and it later becomes `delivered` or `failed`. There are no delivery webhooks on the SMS API, so read the status from `GET /messages/:id` when a user says nothing arrived.
 
+Two actions look alike in the code and must be kept apart:
 
-- Use a 6-box input where each box accepts one digit. Auto-advance focus to the next box as the user types.
-- Set `inputMode="numeric"` and  `autocomplete="one-time-code"` for native OTP auto-fill on Android and iOS.
-- Support paste so users can paste the full code at once.
-- Show a countdown timer for expiry. Format it as "4:32 remaining" not "272 seconds."
+- **A retry** repeats the same request after a timeout. It uses the same idempotency key and must not produce a second SMS. In the module, call the same function again with the same `key`.
+- **A resend** is the user asking for a new code. It uses a new key, creates a new request, and replaces the `requestId` in the pending login. That is `resendOtp`. If your resend button calls `startOtp` instead, it makes a second pending login and the first code still works. Tell the user that only the latest code counts.
 
+The API docs do not say that a new send cancels the earlier code, so the overwrite in `resendOtp` is what retires it. How long codes should live, how many tries to allow and how to lengthen the wait after repeated failures are covered in [OTP expiry and attempt limits](/blog/otp-expiry-attempt-limits).
 
-### Error states
+## Which limits and security rules does the flow need?
 
+Limit sends on three counters, because each one alone is easy to get around. These starting values are the ones our rate limiting guide builds and explains.
 
-- Wrong code: "Incorrect code. Please try again."
-- Expired: "This code has expired. Please request a new one." with a resend button.
-- Max attempts: "Too many incorrect attempts. Please request a new code." with a resend button.
-- Rate limited: "Too many requests. Please wait a few minutes before trying again."
+| Counter | Starting value | What it stops |
+|---|---|---|
+| Per phone number | 1 send in 30 seconds, 3 in 5 minutes, 5 an hour, 10 a day | Flooding one person's phone |
+| Per IP address | 20 sends in 10 minutes | A script that walks through numbers |
+| Whole application | 3 to 5 times your busiest minute, with an alert | An attack spread thin |
 
+Check them before a first send and before a resend. The limit per number has a side effect: a stranger can use up a number's sends and keep its owner from getting a code, so put a bot check in front of the send for callers you do not know.
 
+Four more rules belong in the first version, not a later one:
 
-## Implementing with StartMessaging
+1. **Keep codes out of logs.** If the API creates the code, your server never has it until the user types it. Do not log the body of the verify request.
+2. **Answer the same way for every number.** If the send route says "no such account", it tells a stranger who your users are.
+3. **Count wrong codes across requests.** Every new code brings 3 new tries. A [lockout](/blog/otp-failed-attempt-lockout-strategies) that spans codes stops someone who keeps asking for more.
+4. **Decide what an OTP is not enough for.** A SIM swap sends the code to the wrong person. Changing the phone number or moving money needs a second check.
 
-The [StartMessaging OTP API](/otp-api) handles the delivery side of the
-        complexity described in this guide. Here is what the API manages for you:
+The reasoning, the sources and an audit list are in [OTP security best practices](/blog/otp-security-best-practices).
 
+## What does the API handle, and what do you build?
 
+The API owns the code, and you own the user. This split is from our [API reference](/docs/sms/send-sms) and Auth API guide.
 
-- **Code verification** — `/otp/verify` checks the user's input against the code you sent in `variables.otp`.
-- **SMS delivery with fallback** — automatic retry via backup SMS providers on delivery failure.
-- **Expiry and attempt limits** — `/otp/verify` rejects expired codes and invalidates the OTP after too many wrong attempts.
-- **Delivery status** — poll `GET /messages/:id` with the `messageId` to see queued, sent, delivered or failed.
-- **Abuse limits** — 3 OTPs per number every 5 minutes and 20 requests per second per account (`429` when exceeded).
-- ** [Idempotency](/blog/idempotency-keys-otp) **  — duplicate send requests return the original response.
-- ** [DLT compliance](/dlt-free-otp) **  — all Indian telecom regulatory requirements handled.
+| Part | StartMessaging | You |
+|---|---|---|
+| The code | Generates 6 digits, keeps only a keyed hash, never returns it | Nothing, unless you send your own |
+| The rules | 5 minutes, 3 tries, single use, all fixed | Show the time and the tries left |
+| Repeat sends | Same `X-Idempotency-Key`, same answer for 24 hours | Create one key per OTP |
+| Send limits | A fourth OTP to one number in 5 minutes answers `400 RATE_LIMIT_EXCEEDED` | The resend timer, hourly and daily caps, limits per IP |
+| Request rate | More than 200 requests in 10 seconds answers `429` with `Retry-After` | Slow down when you see it |
+| Delivery | A status you can poll | Polling, and the fallback you offer |
+| The user | Returns the number that was verified | The pending login, the session, the account |
 
+The two limit answers share the same error code, so check the HTTP status too. A `400` is about one user, who has to wait. A `429` is about your whole server.
 
+A delivered OTP costs [₹0.25](/pricing), a failed one is not charged, and verifying is free. You need [no DLT registration](/dlt-free-otp) of your own. Before live sending, an account needs a verified mobile number and a one-time KYC, which usually takes 1 to 2 business days.
 
-What you need to implement on your side:
+## Frequently Asked Questions
 
+**Q: What are the steps in an OTP verification flow?**
 
+A: The user gives a phone number, your server asks the OTP service to send a code and stores the request id, the user types the code, and your server checks it against that request id. If it is right, the server starts a session for the stored number.
 
-- Secure code generation (4-6 digits from a cryptographic random source).
-- Phone number validation before calling the API.
-- Rate limiting at the application level (per phone, per IP, per user).
-- Session management to bind `otpRequestId` to the user securely.
-- Frontend UX (input, countdown, error handling).
-- Post-verification action (mark phone as verified, issue session token, etc.).
+**Q: Do I have to generate the OTP myself?**
 
+A: Not with StartMessaging. Leave out `variables` and the API generates a 6-digit code, texts it and checks it later. You can send your own 4 to 6 digit code instead, from a cryptographically secure generator, and either verify it through the API or check it yourself.
 
+**Q: Where should the OTP request id be stored?**
 
-For language-specific implementation details, see our tutorials for 
-        [Node.js](/blog/send-otp-nodejs), 
-        [Python](/blog/send-otp-python), and 
-        [PHP/Laravel](/blog/send-otp-php-laravel).
+A: On your server, in a pending login record that also holds the phone number and the purpose. Give the browser only a random id for that record, in an HttpOnly cookie. Overwrite the request id on every resend.
 
+**Q: Can a mobile app verify an OTP without a backend?**
 
-## FAQ
+A: No. The API key would have to be inside the app, where anyone can extract it and spend your balance, and the app could simply claim that the check passed. The send and the check both belong on your server.
 
+**Q: What should happen when the OTP does not arrive?**
 
-StartMessaging provides a complete OTP API at 
-        [Rs 0.25 per OTP](/pricing) with no monthly
-        commitments. [See use cases](/use-cases) or get started
-        with the [API documentation](/otp-api).
+A: Offer a resend after 30 to 60 seconds, and look up the message with `GET /messages/:id`. If it failed, or the second code does not arrive either, offer another route such as email. A failed message is not charged.
 
+---
+
+Build the pending login first, then the two routes, then the limits. To try the flow with real codes, [create a StartMessaging account](https://app.startmessaging.com/register).

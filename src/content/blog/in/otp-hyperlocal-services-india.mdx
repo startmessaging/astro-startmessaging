@@ -1,100 +1,201 @@
 ---
-title: "OTP for Hyperlocal Service Apps in India (Salons, Plumbers, Tutors)"
-description: "Why hyperlocal service marketplaces — beauty, home services, tuition, repair — use phone OTP for booking confirmation, provider verification, and call masking."
+title: "OTP for Hyperlocal Service Apps in India: Approving the Bill"
+description: "Hyperlocal app OTP in India: how start and finish codes work for home services, why the finish code should approve one exact bill, Node.js code and the cost."
 publishedAt: "2026-05-12"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: use-cases
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "hyperlocal app otp india"
-  - "salon booking otp"
+  - "hyperlocal app otp"
   - "home services otp"
+  - "job completion otp"
+  - "salon booking otp"
   - "tutor app phone verification"
-  - "urban company otp"
-  - "hyperlocal sms api india"
   - "service provider verification otp"
   - "on-demand services otp"
-  - "home services india phone"
   - "hyperlocal marketplace otp"
 relatedSlugs:
   - "otp-food-delivery-logistics"
+  - "otp-salon-spa-booking-india"
   - "otp-real-estate-india"
-  - "otp-verification-flow"
+  - "otp-ecommerce-india"
 featured: false
+summary: "In a home-services app the finish code releases the professional's pay, so tie it to one exact bill. Fix the total, send the code to the number on the job, and cancel the code if the total changes. A start code needs no SMS. At 10,000 jobs a month, SMS codes cost ₹1,375 when used only where the app cannot do the job."
 ---
 
+A hyperlocal app OTP at the end of a job releases money for work a stranger has just done in someone's home. So it should approve one exact bill, not "the job". Fix the total, send the code to the number on the job, and cancel that code if the total changes. Each delivered SMS costs ₹0.25.
 
-Hyperlocal services — salons, plumbers, electricians, tuitions,
-        beauty at home, home cleaning — live on trust. The customer
-        invites a stranger into their home; the provider visits an unknown
-        address. Phone OTP is the cheapest trust anchor on both sides.
+This page is for teams building apps for plumbers, electricians, cleaners, tutors and beauty at home. It covers the start and finish codes, what to do when the customer is in another city, tested Node.js code, and the cost. The examples use the StartMessaging [OTP API](/otp-api). For work done at a shop counter, read [OTP for salon and spa booking](/blog/otp-salon-spa-booking-india).
 
+## Which home-service moments need an SMS code?
 
-## Why OTP for Hyperlocal
+Three do, and the one at the end of the job only for some customers. A home visit differs from a parcel: it lasts an hour or three, and the price can change on the way.
 
+| Moment | Code | SMS needed? |
+|---|---|---|
+| First booking from a new number | OTP to that number | Yes |
+| The professional arrives | A start code shown in the customer's app, typed into the professional's app | No |
+| Extra work or parts are added | The customer approves the new total | No, a tap in the app |
+| The job ends | The customer approves the final bill | Only if they are not signed in to your app |
+| The professional signs in on a new phone, or changes a payout account | OTP to the registered number | Yes |
 
-- Verifies both customer and provider identity.
-- Confirms intent at booking, reducing no-shows.
-- Powers the "job completion" OTP so the platform can release payment.
-- Anchors the call masking system that protects both parties' numbers.
+The start code stays off SMS for a reason. Every OTP we send is one fixed message: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." A start code exists to be told to the person at the door, so show it in your own app, beside the professional's name and photo: "Tell this code to the electrician when they arrive".
 
+The SMS is in English and names no app, so your page has to give the reason, in the customer's language.
 
+## Why tie the finish code to the bill?
 
-## Booking Confirmation Flow
+Because the bill is what people argue about later. A visit booked at ₹800 becomes ₹1,800 when a pump needs replacing. If the code means only "job complete", nobody can show that the customer agreed to the second figure.
 
+Three rules fix it.
 
-- Customer searches and picks a slot.
-- Phone OTP confirms it's a real customer.
-- Booking is created and provider is notified.
-- One-hour reminder SMS to both parties before the slot.
-- Provider checks in at the address.
+1. **The total comes first.** The professional taps "Work finished", your server fixes the total, and only then does a code go out. Without a final bill there is no code to ask for halfway through the work.
+2. **A change cancels the code.** Adding a part or an hour makes the open code useless, and the customer sees the new total before the next one.
+3. **The customer types it on their own page,** under the total and the list of work. The SMS says not to share it, so the professional should never need to hear it. A customer without the app opens that page from a link you send at booking by email or WhatsApp, because the SMS cannot carry one.
 
+India's Consumer Protection (E-Commerce) Rules, 2020 point the same way. [Rule 4(9)](https://egazette.gov.in/WriteReadData/2020/220661.pdf), read on 25 December 2026, lets an e-commerce entity record a consumer's consent to buy a good or service only where it is "expressed through an explicit and affirmative action", and not automatically or by a pre-ticked box. We read work added during a visit as a purchase of that kind. This is informational content, not legal advice.
 
+The customer is alone in a room with someone waiting to be paid, so give them a way out that needs no code: "Work not finished" and "Report a problem" buttons on the same page. Say there that approving the bill does not end their right to complain.
 
-## Provider Onboarding
+## Node.js code: one code, one bill
 
-Providers need a stronger gate: phone OTP plus a document upload
-        plus a background check. OTP comes first because it's the
-        cheapest filter — an unverified phone number means the
-        provider isn't serious.
+The module below keeps the approver's number and the bill on your server. The professional's app can send only a job id, so it can neither redirect the code to another phone nor choose the amount.
 
+```javascript
+// job-bill.js: "type": "module" in package.json, no packages. Tested on Node.js 26.4.
+import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 
-## Job Completion OTP
+const API = process.env.STARTMESSAGING_API_URL ?? 'https://api.startmessaging.com';
 
-At the end of the visit, the customer reads out a 4-digit code (or
-        the provider scans a QR) to confirm the job was completed. This
-        is the trigger for releasing the customer's payment to the
-        provider. The OTP message:
+export const db = new DatabaseSync(process.env.JOBS_DB ?? ':memory:');
+db.exec(`CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY,
+  approver_number TEXT NOT NULL,   -- chosen by the customer at booking
+  bill_paise INTEGER NOT NULL,
+  request_id TEXT,                 -- the code that is out now, if any
+  approved_at TEXT
+)`);
 
-      
+async function post(path, body, extraHeaders = {}) {
+  const response = await fetch(`${API}${path}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-API-Key': process.env.STARTMESSAGING_API_KEY,
+      ...extraHeaders,
+    },
+    body: JSON.stringify(body),
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error.code);
+  return result.data;
+}
+
+const openJob = (jobId) => {
+  const job = db.prepare('SELECT * FROM jobs WHERE id = ? AND approved_at IS NULL').get(jobId);
+  if (!job) throw new Error('NO_OPEN_JOB');
+  return job;
+};
+
+// Adding a part or an hour changes the bill, and cancels any code that is out.
+export function changeBill(jobId, billPaise) {
+  if (!Number.isSafeInteger(billPaise) || billPaise <= 0) throw new Error('BAD_BILL');
+  openJob(jobId);
+  db.prepare('UPDATE jobs SET bill_paise = ?, request_id = NULL WHERE id = ? AND approved_at IS NULL')
+    .run(billPaise, jobId);
+}
+
+// The professional taps "Work finished". Their app sends the job id and nothing else.
+export async function askApproval(jobId) {
+  const job = openJob(jobId);
+  const data = await post(
+    '/otp/send',
+    { phoneNumber: job.approver_number },
+    { 'X-Idempotency-Key': randomUUID() },
+  );
+  const saved = db
+    .prepare('UPDATE jobs SET request_id = ? WHERE id = ? AND bill_paise = ? AND approved_at IS NULL')
+    .run(data.requestId, jobId, job.bill_paise);
+  if (saved.changes === 0) throw new Error('BILL_CHANGED');
+  return { billPaise: job.bill_paise, expiresAt: data.expiresAt, messageId: data.messageId };
+}
+
+// The customer types the code. shownPaise is the total their page displayed.
+export async function approveBill(jobId, shownPaise, otpCode) {
+  const job = openJob(jobId);
+  if (!job.request_id) throw new Error('NO_OPEN_CODE');
+  if (job.bill_paise !== shownPaise) throw new Error('BILL_CHANGED');
+  await post('/otp/verify', { requestId: job.request_id, otpCode: String(otpCode) });
+  // It fails if the bill moved, or a newer code was sent, while this one was being checked.
+  const done = db
+    .prepare('UPDATE jobs SET approved_at = ? WHERE id = ? AND request_id = ? AND approved_at IS NULL')
+    .run(new Date().toISOString(), jobId, job.request_id);
+  if (done.changes === 0) throw new Error('BILL_CHANGED');
+  return { jobId, payPaise: job.bill_paise };
+}
 ```
-Job complete? Share code {#var#} with your provider to confirm.
-Do not share before the work is done. - YourApp
-```
 
+We ran it on 25 December 2026 against a local stand-in for the two endpoints, not against the live API. A code sent for ₹800 stopped working once the bill became ₹1,800. The new code typed on a page still showing ₹800 was refused with `BILL_CHANGED`, and so was an approval where the bill changed while the code was being checked. Twenty approvals sent together were accepted once. We also added a payouts table keyed by job id: a code typed after the waiting rule had paid did not pay again.
 
-## OTP and Call Masking
+Four things are left to you. Let only the assigned professional change the bill, and let only that professional or the customer's bill page ask for a code. Accept `approveBill` from the customer's session or bill link, never from the professional's app. Make the job id the primary key of your payouts table, because the waiting rule below also pays and a late code must not pay twice. And disable "Work finished" until the reply arrives, because a second tap sends a second code, and a fourth in 5 minutes is refused with `400 RATE_LIMIT_EXCEEDED`. The API counts the tries itself: a code allows 3 and lasts 5 minutes.
 
-Hyperlocal apps usually mask both phone numbers behind a virtual
-        number so neither party sees the other's real number. OTP
-        verification establishes the "real" number on file
-        even though the masked number is the only one ever displayed.
+## What if the person who booked is not at home?
 
+Ask at booking who will be there and who approves the bill, and save both numbers. A daughter in Bengaluru who books a plumber for her parents in Lucknow would otherwise get a code for work she cannot see.
 
-## Integration Tips
+- **The person at home** gets the start code. The booker can pass it on, since it came from your app and not from the SMS.
+- **The person who pays** approves the bill. Send them photos and the list of work with the total.
+- **Changing the approver** is for the customer's own account, with a code to the current number first. The professional must never be able to do it, or they could approve their own bill.
 
+**If nobody approves,** have a rule ready. The customer may have left, or the phone may be dead. Let the professional upload photos and close the visit, tell the customer through the app or by email, and release the pay after a wait you publish, such as 24 hours, unless a problem is reported. Start the wait when the customer is told the total, and start it again if the total changes, or a bill raised in the last minute would be paid unseen. A worker's pay should not depend on whether someone looks at their phone.
 
-- Use the same StartMessaging account for booking, provider, and completion OTPs — one wallet, one bill.
-- Set [OTP expiry](/blog/otp-expiry-attempt-limits) to 30 minutes for booking confirmations (users often pause mid-flow).
-- Use [idempotency keys](/blog/idempotency-keys-otp) so a flaky network doesn't double-bill.
-- Send a localised template — many hyperlocal users prefer regional languages.  [See our Unicode guide](/blog/unicode-regional-language-sms-india) .
+## What do phone codes not prove here?
 
+They do not show who is at the door, or that the work is good. An OTP at sign-up shows that a professional holds a SIM. Identity, address and background checks are separate, and so is a selfie at the start of a shift if you worry about lent accounts. The [food delivery guide](/blog/otp-food-delivery-logistics) covers lent accounts among riders.
 
+If you mask phone numbers between the two sides, verify both real numbers first, because a masked call to a wrong number fails without anyone knowing why.
 
-## FAQ
+## What does it cost at 10,000 jobs a month?
 
-See our 
-        [food delivery and logistics OTP guide](/blog/otp-food-delivery-logistics) 
-        for related patterns.
+₹1,375 with SMS only where it is needed, against ₹5,875 with a code by SMS at every step. The volumes are assumptions: 3,000 new customers a month, and one job in five booked by phone or web without the app.
 
+| Code | Every step by SMS | SMS only where needed |
+|---|---|---|
+| First booking, new number | 3,000 | 3,000 |
+| Start of the job | 10,000 | 0, shown in the app |
+| Final bill | 10,000 | 2,000 |
+| Professional's new phone or payout change | 500 | 500 |
+| **Codes a month** | **23,500** | **5,500** |
+| **Cost at ₹0.25** | **₹5,875** | **₹1,375** |
+
+Only delivered codes are charged, and verifying is free. Razorpay's fee, 2% plus GST on that fee or about ₹24 on ₹1,000, is added when you top up the prepaid wallet; nothing else is added at checkout. The [pricing page](/pricing) has the current figures.
+
+## In what order should you build it?
+
+1. Finish KYC and mobile verification on the StartMessaging account. Approval usually takes 1 to 2 business days, and the API answers `403` until then.
+2. Put the start code and the bill approval inside your own app.
+3. Add the SMS code for approvers without the app, using the module above.
+4. Publish the rule for bills nobody approves, for customers and professionals alike.
+5. Add a code before any change to a professional's payout account.
+
+Then track bills changed after "Work finished", visits closed by the waiting rule, disputes per 1,000 jobs, and codes that end `failed` in `GET /messages/:id`.
+
+## Frequently Asked Questions
+
+**Q: Can the OTP SMS say "Share this code when the job is done"?**
+
+A: No. The self-serve OTP API sends one fixed message, which tells people not to share the code. Show a shareable start code in your own app, and have the customer type the finish code on their own page. Your own wording on your own DLT header and template is available on request.
+
+**Q: How long should a job completion OTP stay valid?**
+
+A: Ours lasts 5 minutes, which is enough if you send it when the work ends. Do not send it at booking or on arrival. If the customer needs longer, let them ask for a new code from the bill page.
+
+**Q: Should the professional ask the customer for the OTP?**
+
+A: Only for a start code from your app, which has your own wording. A finish code releases money, so the customer should type it on a page that shows the total.
+
+---
+
+Tie the finish code to the bill first, because the payout rests on that total. [Create a StartMessaging account](https://app.startmessaging.com/register) to begin the KYC.

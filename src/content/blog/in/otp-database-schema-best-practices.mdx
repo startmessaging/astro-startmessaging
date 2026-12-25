@@ -1,91 +1,405 @@
 ---
-title: "OTP Database Schema: Best Practices (2026)"
-description: "Database schema patterns for OTP metadata: required columns, indexes, retention and purge jobs, hashing, audit trails, and the columns you should never store."
+title: "OTP Database Schema: Table Design and Best Practices (2027)"
+description: "OTP database schema for PostgreSQL: the table, constraints and indexes, an atomic verify query tested with 50 parallel guesses, HMAC hashing and row cleanup."
 publishedAt: "2026-05-18"
-updatedAt: "2026-11-29"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "otp database schema"
-  - "store otp database"
+  - "otp database"
+  - "otp table schema"
+  - "otp database design"
+  - "store otp in database"
   - "otp table design"
-  - "sql otp storage"
-  - "otp data model"
+  - "otp table postgresql"
+  - "otp verify query"
 relatedSlugs:
   - "otp-redis-vs-sql-storage"
-  - "should-you-hash-otp-in-database"
-  - "otp-security-best-practices"
-  - "otp-data-privacy-india"
+  - "otp-expiry-attempt-limits"
+  - "otp-verification-flow"
+  - "otp-resend-cooldown-implementation"
 featured: false
-summary: "An OTP table should store request metadata, never the plaintext code: request ID, user ID, phone hash, purpose, IP, device ID, status, attempts and timestamps. Index by phone hash and created time for rate limits. Keep login records 90 days hot and 7 years cold, and never store raw phone numbers or API keys."
+summary: "Store each OTP as one row: request id, phone, purpose, an HMAC-SHA-256 hash of the code, attempts, and created, expiry, verified and revoked timestamps. Verify with a single UPDATE that checks expiry, attempts and single use, so parallel guesses cannot pass the limit. If your provider verifies codes, keep only its request id."
 ---
 
+An OTP database schema needs a random request id, the phone number, a purpose, a hash of the code, an attempt counter and four timestamps: created, expires, verified, revoked. Two rules do the real work: store a keyed hash, never the code, and enforce expiry, the attempt limit and single use inside the database's verify statement.
 
-A leaked OTP table should reveal nothing usable.
+This is for a backend developer deciding how to store OTPs. You get a PostgreSQL table to copy, the send, resend and verify queries, and what happened when 50 parallel guesses hit them. Allow about an hour. You need PostgreSQL (every SQL statement here ran on 16.14), a server that can compute HMAC-SHA-256 (Node.js in the examples) and a 32-byte secret kept outside the database. If a managed [OTP API](/otp-api) both sends and verifies your codes, you may not need the table at all; the last section compares the two designs.
 
-An OTP table should store request metadata, never the plaintext code: request ID, user ID, phone hash, purpose, IP, device ID, status, attempt count and timestamps. Never store raw phone numbers or API keys. The schema below satisfies audit, fraud and [DPDP](/blog/dpdp-act-sms-otp-india-developer-compliance-guide-2027) requirements when you use a managed OTP provider.
+## What columns does an OTP table need?
 
+Ten columns, six check constraints and three indexes. This is the whole schema, and it was run on PostgreSQL 16.14 before being pasted here.
 
-## Principles
-
-
-- Never store the plaintext OTP.
-- Bind OTP requests to your own user/session ID.
-- Index for the queries you actually run.
-- TTL or partition to control retention.
-
-
-
-## What Should an OTP Table Contain?
-      
-```
-CREATE TABLE otp_requests (
-  id            uuid PRIMARY KEY,
-  request_id    text NOT NULL,           -- from provider
-  user_id       uuid,
-  phone_hash    bytea NOT NULL,          -- sha256 of phone for indexing without PII leak
-  purpose       text NOT NULL,           -- 'login' | 'kyc' | 'order'
-  ip            inet,
-  device_id     text,
-  status        text NOT NULL,           -- 'sent' | 'verified' | 'expired' | 'failed'
-  attempts      smallint NOT NULL DEFAULT 0,
+```sql
+CREATE TABLE otp_codes (
+  id            uuid        PRIMARY KEY,
+  phone         text        NOT NULL,
+  purpose       text        NOT NULL,
+  code_hash     bytea       NOT NULL,
+  attempts      smallint    NOT NULL DEFAULT 0,
+  max_attempts  smallint    NOT NULL DEFAULT 3,
   created_at    timestamptz NOT NULL DEFAULT now(),
+  expires_at    timestamptz NOT NULL,
   verified_at   timestamptz,
-  expires_at    timestamptz NOT NULL
+  revoked_at    timestamptz,
+
+  CONSTRAINT otp_phone_e164     CHECK (phone ~ '^\+[1-9][0-9]{7,14}$'),
+  CONSTRAINT otp_purpose_known  CHECK (purpose IN ('login', 'signup', 'password_reset')),
+  CONSTRAINT otp_hash_32_bytes  CHECK (octet_length(code_hash) = 32),
+  CONSTRAINT otp_attempts_range CHECK (attempts BETWEEN 0 AND max_attempts),
+  CONSTRAINT otp_expiry_later   CHECK (expires_at > created_at),
+  CONSTRAINT otp_one_end_state  CHECK (verified_at IS NULL OR revoked_at IS NULL)
 );
+
+-- At most one open code per phone and purpose.
+CREATE UNIQUE INDEX otp_one_open_code
+    ON otp_codes (phone, purpose)
+ WHERE verified_at IS NULL AND revoked_at IS NULL;
+
+-- Counting recent sends to one number.
+CREATE INDEX otp_phone_recent ON otp_codes (phone, created_at DESC);
+
+-- The cleanup job.
+CREATE INDEX otp_expires_at ON otp_codes (expires_at);
 ```
 
+Each column is there for one job.
 
-## Indexes
+| Column | Why it exists |
+|---|---|
+| `id` | The request id you give the client and keep against the session. A random UUID created by the application, because it is also part of the hash input. |
+| `phone` | The number the code went to, in E.164 form such as `+919876543210`. The check constraint refuses every other spelling, so one number cannot hold two open codes under two formats. |
+| `purpose` | What the code unlocks. A login code must not confirm a password reset. |
+| `code_hash` | HMAC-SHA-256 of the code, exactly 32 bytes. The code itself is never written. |
+| `attempts`, `max_attempts` | Tries used and tries allowed. With the limit in the row, a password-reset code can allow fewer tries than a login code, and the verify statement compares two columns. |
+| `created_at` | When the code was issued. It drives the resend cooldown and the count of sends per number. |
+| `expires_at` | An absolute deadline in `timestamptz`, compared with the database clock and never with an app server's. |
+| `verified_at` | Set once, by the successful try. This is what makes a code single use. |
+| `revoked_at` | Set when a resend replaces the code or the SMS could not be sent. |
 
+There is no `status` column and no `is_expired` flag, on purpose. Expired means `expires_at <= now()` and locked means `attempts >= max_attempts`; both are worked out at the moment of the check. A stored flag is right only if some job flipped it in time.
 
-- `(phone_hash, created_at desc)` — [rate-limit](/blog/otp-rate-limiting-guide) queries.
-- `(user_id, purpose, created_at desc)` — audit queries.
-- `(request_id)` — provider correlation.
+The index that matters most is `otp_one_open_code`. It is a partial unique index, and PostgreSQL enforces uniqueness only "among the rows that satisfy the index predicate" ([PostgreSQL documentation on partial indexes](https://www.postgresql.org/docs/current/indexes-partial.html)), so one phone and purpose can hold at most one unverified, unrevoked code whatever the application does. The predicate cannot mention expiry, because `now()` is not allowed there (PostgreSQL answers `functions in index predicate must be marked IMMUTABLE`), so the send transaction retires expired leftovers itself. `otp_phone_recent` serves the send count, `otp_expires_at` serves cleanup, and verification uses the primary key.
 
+The defaults of 5 minutes and 3 tries sit inside the published ceilings. [NIST SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html) (revision 4, section 3.1.3.2) treats an out-of-band code as invalid unless it is used within 10 minutes, accepts it "only once" and requires at least six decimal digits. [OWASP ASVS 5.0](https://github.com/OWASP/ASVS/blob/v5.0.0/5.0/en/0x15-V6-Authentication.md) sets the same 10-minute maximum (6.5.5), single use (6.5.1) and codes "bound to the original authentication request" (6.6.2), which is the job of `id` and `purpose`. All three sources were read on 24 December 2026. Choosing values inside those ceilings is covered in [OTP expiry and attempt limits](/blog/otp-expiry-attempt-limits).
 
+## How should a 6-digit OTP be hashed before it is stored?
 
-## How Long Should You Keep OTP Records?
+Use HMAC-SHA-256 with a 32-byte secret that lives outside the database, and put the row id into the message. It takes a few lines of Node.js and no package.
 
+```javascript
+import { createHmac, randomInt, randomUUID } from 'node:crypto';
 
-- Login OTP: 90 days hot, 7 years cold.
-- Financial OTP: 7+ years per RBI / [SEBI](/blog/sebi-2fa-trading-apps-india).
-- Drop user data on account-deletion under DPDP right-to-erasure.
+// 32 random bytes, base64. Lives in the app's secret store, never in the database.
+const key = Buffer.from(process.env.OTP_HMAC_KEY, 'base64');
 
+export function hashCode(id, code) {
+  // The row id is part of the message, so equal codes in two rows give different hashes.
+  return createHmac('sha256', key).update(`${id}:${code}`).digest(); // 32-byte Buffer -> bytea
+}
 
+export function newOtp() {
+  const id = randomUUID();
+  const code = randomInt(0, 1_000_000).toString().padStart(6, '0'); // keeps leading zeros
+  return { id, code, codeHash: hashCode(id, code) };
+}
+```
 
-## Columns You Should Never Store
+`newOtp()` returns the code to send and the 32 bytes to store. The code is never passed to the database, not even as a query parameter, so it cannot end up in a PostgreSQL log.
 
+A 6-digit code has 1,000,000 possible values, about 19.93 bits. That is too small for an unkeyed hash to protect, and the working shows why.
 
-- Plaintext OTP code.
-- Raw phone number (use hash + last-4 if needed for support).
-- API key.
+| What the table stores | What a stolen copy of the table gives | Your cost per check |
+|---|---|---|
+| The code | Every open code, at once | None |
+| SHA-256 of the code, salted or not | Every open code, after 1,000,000 hashes per row | Negligible |
+| bcrypt or Argon2 at 100 ms a hash | Each open code, after up to 100,000 core-seconds of work | 100 ms of CPU |
+| HMAC-SHA-256, key kept elsewhere | Nothing that can be tested without the key | About 12 microseconds |
 
+1. **Plain SHA-256.** On an Apple M1 Pro laptop, one core of Node.js 26.4.0 computed 1,000,000 salted SHA-256 hashes of six-digit codes in 0.87 to 0.95 seconds over three runs. A salt does not help: the attacker repeats the million for each row.
+2. **A slow password hash.** Say it is tuned to 100 ms a hash, an assumption for the arithmetic. The whole space costs 1,000,000 × 0.1 s = 100,000 core-seconds, about 27.8 core-hours. That sounds safe for a 5-minute code until you divide: 100,000 ÷ 300 seconds is 334 cores to try every value before the code expires, and a few hundred cores for five minutes can be rented. You pay the same 100 ms on every send and every try, so 100 tries a second keeps 10 cores busy hashing.
+3. **HMAC with a server secret.** Without the key a guess cannot be tested at all, so a copy of the table is useless alone. One HMAC took about 12 microseconds in the same test (1,000,000 in 11.7 to 12.2 seconds).
 
+HMAC loses when the key and the table are stolen together: the attacker is back to a million fast hashes per row. Someone who can read the key off the app server can usually also read codes in memory as they are generated, and no storage hash prevents that. If the combined theft is in your threat model, HMAC the code and store a slow hash of the result; OWASP's Password Storage Cheat Sheet (read on 24 December 2026) calls such a secret a pepper.
 
-## FAQ
+Two details in the function matter. The row id is in the message because equal codes would otherwise give equal hashes: an attacker who can read the table, through SQL injection for example, requests a code on their own phone and then knows the code of every row with the same hash. With 10,000 open rows, each code they request matches some other row with a probability of about 10,000 ÷ 1,000,000, which is 1%. And the comparison in SQL is between two HMAC outputs the attacker cannot choose without the key, so its timing tells them nothing; if you compare in application code, use a constant-time function such as `crypto.timingSafeEqual`.
 
-See [should you hash OTPs?](/blog/should-you-hash-otp-in-database) 
-        for the cryptographic side.
+The hash only protects a stolen table. What stops guessing through your own API is the counter: 3 tries out of 1,000,000 is a 0.0003% chance per code. The case for hashing at all, including how codes leak through backups, replicas and logs, is in [should you hash OTPs in your database](/blog/should-you-hash-otp-in-database). That post reaches the same answer from timings of its own: bcrypt at cost 10 took 80 ms a hash on its test laptop, which is 267 cores to try every value inside 5 minutes, against 334 for the round 100 ms assumed here. Either way a slow hash only raises the price of trying 1,000,000 values, while a key held outside the database leaves nothing to try.
 
+## How do you send, resend and verify safely under concurrency?
+
+Send in a two-statement transaction that leans on the unique index, and verify with one `UPDATE` whose `WHERE` clause carries every rule. The database decides and the application reads the result. These queries are the storage half of a complete [OTP verification flow](/blog/otp-verification-flow).
+
+### Send and resend
+
+The same transaction handles the first send, a resend, the cooldown and a double tap.
+
+```sql
+BEGIN;
+
+-- 1. Retire the open code for this phone and purpose, unless it is under 30 seconds old.
+--    $1 phone, $2 purpose
+UPDATE otp_codes
+   SET revoked_at = now()
+ WHERE phone = $1
+   AND purpose = $2
+   AND verified_at IS NULL
+   AND revoked_at IS NULL
+   AND created_at <= now() - interval '30 seconds';
+
+-- 2. Insert the new code. If an open code is still there, nothing is inserted.
+--    $1 id, $2 phone, $3 purpose, $4 hash
+INSERT INTO otp_codes (id, phone, purpose, code_hash, expires_at)
+VALUES ($1, $2, $3, $4, now() + interval '5 minutes')
+ON CONFLICT (phone, purpose) WHERE verified_at IS NULL AND revoked_at IS NULL
+DO NOTHING
+RETURNING id, expires_at;
+
+COMMIT;
+```
+
+One row back means the code is stored: commit, then send the SMS. No row back means an open code younger than 30 seconds exists, or a parallel request just won, so tell the user to wait. Fired 20 times in parallel for one number, the transaction inserted 1 row and returned nothing 19 times, with no errors.
+
+Send the SMS after `COMMIT`, never inside the transaction, or a slow gateway holds your row locks. If the send fails, set `revoked_at` on that id and the user can ask again at once.
+
+A cooldown is not a send cap. Thirty seconds allows 120 codes an hour, each with 3 tries: 360 guesses an hour and 8,640 a day against one number, about a 0.86% chance of a hit per day. NIST's text is blunt: "Generating a new authentication secret SHALL NOT reset the failed authentication count." So count sends before step 1 and refuse above your cap.
+
+```sql
+SELECT count(*) AS sends_last_hour
+  FROM otp_codes
+ WHERE phone = $1
+   AND created_at > now() - interval '1 hour';
+```
+
+With a cap of 5 an hour the same arithmetic gives 15 guesses an hour and 360 a day, about 0.036%.
+
+### Verify in one statement
+
+The application computes the HMAC of what the user typed and sends it with the id.
+
+```sql
+-- $1 id from the client, $2 HMAC of the submitted code
+UPDATE otp_codes
+   SET attempts    = attempts + 1,
+       verified_at = CASE WHEN code_hash = $2 THEN now() END
+ WHERE id = $1
+   AND verified_at IS NULL
+   AND revoked_at IS NULL
+   AND expires_at > now()
+   AND attempts < max_attempts
+RETURNING verified_at IS NOT NULL AS verified,
+          max_attempts - attempts  AS attempts_left,
+          phone,
+          purpose;
+```
+
+There are three results. One row with `verified` true: check that `phone` and `purpose` are the ones this session asked for, then create the session. One row with `verified` false: a wrong code, and `attempts_left` says how many tries remain. No row: the code cannot be used, because the id is unknown or the code is expired, used, replaced or locked. For the error message, a plain read says which.
+
+```sql
+SELECT verified_at IS NOT NULL  AS already_used,
+       revoked_at IS NOT NULL   AS replaced,
+       expires_at <= now()      AS expired,
+       attempts >= max_attempts AS locked
+  FROM otp_codes
+ WHERE id = $1;
+```
+
+This is safe under PostgreSQL's default READ COMMITTED level. When two statements target one row, the second waits for the first, and then, in the manual's words, "the search condition of the command (the WHERE clause) is re-evaluated to see if the updated version of the row still matches the search condition" (PostgreSQL 16 manual, section 13.2.1, read on 24 December 2026). The second request therefore sees the raised counter or the filled `verified_at`. Under REPEATABLE READ the loser gets `could not serialize access due to concurrent update` instead and has to retry.
+
+### When the comparison has to happen in your code
+
+If you store a slow hash, the application must read it before comparing, so hold a row lock across the two steps.
+
+```sql
+BEGIN;
+
+SELECT code_hash, attempts, max_attempts,
+       expires_at > now() AS in_time,
+       verified_at IS NOT NULL OR revoked_at IS NOT NULL AS closed
+  FROM otp_codes
+ WHERE id = $1
+   FOR UPDATE;
+
+-- Application: stop if there is no row, if closed, if not in_time,
+-- or if attempts >= max_attempts. Otherwise compare, then:
+
+UPDATE otp_codes
+   SET attempts    = attempts + 1,
+       verified_at = CASE WHEN $2 THEN now() END   -- $2 is true when the code matched
+ WHERE id = $1;
+
+COMMIT;
+```
+
+Commit on a wrong code too. If the wrong-code path throws and the transaction rolls back, the attempt is erased and the limit never bites.
+
+### What 50 parallel guesses did
+
+Each test released its `psql` sessions at the same instant by making them sleep until a shared timestamp, on PostgreSQL 16.14 on one laptop.
+
+| Verify version | Fired together | Guesses that reached the comparison | `attempts` afterwards |
+|---|---|---|---|
+| Read the row, check in the app, then update, no lock | 50 wrong codes | 13, 16, 23 and 42 in four runs | 3 |
+| Single `UPDATE` | 50 wrong codes | 3 | 3 |
+| `SELECT ... FOR UPDATE` | 50 wrong codes | 3 | 3 |
+| Single `UPDATE` | 20 correct codes | 1 verified, 19 got no row | 1 |
+
+The first row is the read-then-write bug, and the counter hides it: it reads 3 while up to 42 guesses were compared. Rerun the test against your own endpoint when you [load test the OTP path](/blog/load-testing-otp-endpoints-k6-locust).
+
+## How do you clean up expired rows, and when is Redis the better store?
+
+PostgreSQL never deletes a row for you, so a scheduled `DELETE` does it; Redis removes a key by itself when its TTL runs out, which makes it the better store when the open code is the only thing you keep.
+
+```sql
+DELETE FROM otp_codes
+ WHERE id IN (
+       SELECT id
+         FROM otp_codes
+        WHERE expires_at < now() - interval '24 hours'
+        ORDER BY expires_at
+        LIMIT 5000
+          FOR UPDATE SKIP LOCKED
+ );
+```
+
+Run it every few minutes from your job scheduler. Three things about it are deliberate:
+
+1. **Rows stay 24 hours past expiry.** The send count needs the last hour, and support needs to answer "I never got the code" the same day. Keep rows at least as long as your longest rate-limit window.
+2. **Batches of 5,000 with `SKIP LOCKED`.** Each run stays short, and two overlapping runs do not wait on each other. In the test, two runs in a row each reported `DELETE 5000`.
+3. **It is housekeeping, not security.** An expired row is already dead, because the verify statement checks `expires_at`.
+
+In Redis, one command stores a code with its expiry.
+
+```bash
+redis-cli SET otp:login:+919876543210 98ed10e6-4314-4802-b64a-c63d06db6bef:801fe41b590f9bc97e2fc4c820e33c96e355136155e41cdd63a3eed52024367e EX 300 NX
+```
+
+`EX 300` expires the key after 300 seconds, and `NX` means "Only set the key if it does not already exist", so the command returns nil while a code is open for that number and purpose (Redis `SET` documentation, read on 24 December 2026). The key is named after the purpose and the number, and the value holds the request id and the hash. Verification needs the read, the count and the delete as one step, which in Redis usually means a Lua script, and a counter made with a separate `INCR` has no expiry until you give it one.
+
+| Question | PostgreSQL table | Redis key with a TTL |
+|---|---|---|
+| Expiry | Your `WHERE` clause, plus a cleanup job | The key disappears by itself |
+| One open code per number | Partial unique index | `NX` on a key named after the purpose and number |
+| Atomic verify | One `UPDATE` | A Lua script |
+| After a restart or failover | Rows are still there | Depends on persistence and replication settings |
+| Send history for caps and audit | Same table, plain SQL | A second store |
+
+Pick SQL when PostgreSQL is already your datastore, when send caps and audit should query the same place, or when losing open codes in a [failover](/blog/multi-region-failover-otp-api) is not acceptable. Pick Redis when it is already in your stack and you want nothing to clean up. The fuller comparison, with the hybrid of both, is in [Redis vs SQL for OTP storage](/blog/otp-redis-vs-sql-storage).
+
+## Problems you will hit
+
+Most OTP storage bugs are one of these eight.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| A script gets far more than 3 guesses | Verify reads the row, checks in the app, then updates, with no lock | The single `UPDATE`, or `SELECT ... FOR UPDATE` |
+| `attempts` never rises | The wrong-code path throws inside the transaction, and the rollback undoes the increment | Commit first, then return the error |
+| One code opens two sessions | "Already used" is checked in the app before the write | Keep `verified_at IS NULL` in the `WHERE`; only the request that gets a row back creates a session |
+| The old code still works after a resend | Nothing closes the earlier row | The partial unique index and the revoke step |
+| Codes expire hours early or late | A `timestamp` column, or expiry compared with an app server's clock | `timestamptz`, and `now()` in SQL |
+| About 1 code in 10 is rejected | The code passed through an integer, so `012345` became `12345`; 100,000 of the 1,000,000 codes start with 0 | Treat the code as a string end to end and pad it on generation |
+| One number holds two open codes | It was stored as `9876543210` once and `+919876543210` once | Normalise to E.164 before every query; the check constraint rejects the rest |
+| The cleanup job gets slower every week | No index on `expires_at`, or one unbounded `DELETE` | `otp_expires_at` and batches |
+
+## What changes in production in India?
+
+Four things need a decision before launch: how long the phone number stays, where the audit trail lives, how the HMAC key rotates, and which session a verified code belongs to.
+
+**Phone numbers and the DPDP Act.** A phone number is personal data. Section 6(1) of the Digital Personal Data Protection Act, 2023 limits consent to "such personal data as is necessary for such specified purpose", and section 8(7) requires erasure once it is "reasonable to assume that the specified purpose is no longer being served", unless another law requires retention (both from a published copy of the Act, read on 24 December 2026; the official site refused the request). Both sections come into force on 13 May 2027, eighteen months after notification G.S.R. 843(E) of 13 November 2025. For `otp_codes` the purpose ends when the code is verified or expires, so the 24-hour cleanup is also your erasure step, and the table should not grow columns that verification does not need. This is informational content, not legal advice.
+
+**Hashing a number does not anonymise it.** A common schema stores `sha256(phone)` and treats the table as free of personal data. A 10-digit mobile number has at most 10,000,000,000 values. At the 0.9 microseconds per hash measured above, one laptop core tries them all in 9,000 seconds, which is 2.5 hours. Where a table must match numbers without holding them, use HMAC with a server key there too.
+
+**The audit trail.** Keep it in a second, append-only table that outlives the code rows and holds no code, no code hash and no raw number.
+
+```sql
+CREATE TABLE otp_events (
+  id          bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  otp_id      uuid        NOT NULL,
+  event       text        NOT NULL,
+  phone_hmac  bytea       NOT NULL,
+  ip          inet,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+
+  CONSTRAINT otp_event_known CHECK (event IN
+    ('sent', 'send_failed', 'verify_failed', 'verified', 'locked', 'revoked'))
+);
+
+CREATE INDEX otp_events_phone ON otp_events (phone_hmac, created_at DESC);
+```
+
+Write one row for each send, failed try, success, lock and revoke. There is no foreign key to `otp_codes`, because those rows are gone after a day. How long events stay is a compliance decision: rule 6 of the DPDP Rules, 2025 lists keeping logs for one year among its minimum security safeguards, a duty that comes into force on 13 May 2027 (read on 24 December 2026 from a published copy of the rules; check the gazette text), and regulated businesses may have longer sector rules.
+
+**Key rotation.** Codes live 5 minutes, so rotation is cheap. Sign new codes with the new key and, for the next 5 minutes or more, send the hash under each key and compare with `code_hash = ANY($2)`.
+
+**Session binding.** Keep the request `id` in the server-side pending session and verify that id, not whichever one the client posts. [OTP session management](/blog/otp-session-management-best-practices) covers the phases before and after verification.
+
+## When do you not need an OTP table at all?
+
+When the service that sends the code also generates and checks it, your storage shrinks to one value: the request id. With StartMessaging you leave `variables` out of `POST /otp/send`, the platform generates a 6-digit code and never returns it, and you check what the user typed with `POST /otp/verify`. Each code is valid for 5 minutes, allows 3 tries and works once. Verifying is free, and a delivered OTP costs ₹0.25.
+
+```bash
+curl -X POST https://api.startmessaging.com/otp/send \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -H "X-Idempotency-Key: $(uuidgen)" \
+  -d '{
+    "phoneNumber": "+919876543210"
+  }'
+```
+
+The `201` response carries `data.requestId`, `data.expiresAt` and `data.attemptsLeft`. Store `data.requestId` against the pending session, then verify with it.
+
+```bash
+curl -X POST https://api.startmessaging.com/otp/verify \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -d '{
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "otpCode": "482913"
+  }'
+```
+
+A correct code returns `data.verified` as true along with `data.phoneNumber`; compare that number with the one the session claims before you log anyone in. A wrong code returns `400 OTP_INVALID` with `error.details.attemptsLeft`; a code that is out of tries, expired or already used returns `400 OTP_ATTEMPTS_EXCEEDED`, `410 OTP_EXPIRED` or `409 OTP_ALREADY_VERIFIED`. Every field and limit is in the [SMS OTP API reference](/docs/sms/send-sms).
+
+| Question | Your own table | Platform verify |
+|---|---|---|
+| Who generates the code | Your server, from a secure random source | StartMessaging, when `variables` is left out |
+| Who stores it | You, as `code_hash` | The platform; the API never returns the code |
+| Who counts attempts | Your verify statement | The platform: 3 tries, then `OTP_ATTEMPTS_EXCEEDED` |
+| Who enforces expiry and single use | Your `WHERE` clause | The platform: 5 minutes, once |
+| What you store | The ten columns above | `requestId` and the phone number, against the session |
+| What you can tune | Everything | Nothing: 5 minutes and 3 tries are fixed |
+| What a verify costs | A database write | An HTTPS call, no charge |
+| Still your job | All of it | Resend timer, your own send cap, session binding, audit trail |
+
+Keep your own table if you need a different expiry or attempt limit, if you also send codes by email or WhatsApp and want one verification path, if your users are outside India (the SMS API accepts Indian mobile numbers only), or if login must not depend on a third-party call at verify time. The two also mix: send your own code as `variables.otp` and check it yourself with the table above.
+
+The platform refuses a fourth OTP to one number inside 5 minutes, which still allows 36 codes an hour, so keep a resend timer of 30 to 60 seconds and an hourly cap per account on your side. An account needs a one-time KYC and mobile verification before it can send.
+
+## Frequently Asked Questions
+
+**Q: Should an OTP be stored in the database as plain text?**
+
+A: No. Store a keyed hash, HMAC-SHA-256 with a secret held outside the database, and compare hashes at verification. A plain code can be read from a backup, a replica or a query log during the minutes it is valid, and a plain SHA-256 of a 6-digit code falls to trying all 1,000,000 values, which took under a second in our test.
+
+**Q: Should OTPs go in the users table or a separate table?**
+
+A: A separate table. A code belongs to one request, not to the user: one person can have a login code and a password-reset code open together, and a signup code exists before any user row does. Columns such as `users.otp` and `users.otp_expiry` also cannot hold an attempt counter per code or a history of sends.
+
+**Q: What data type should an OTP column be in PostgreSQL?**
+
+A: Use `bytea` for the 32-byte hash, with a check on its length. Never use an integer for a code: 100,000 of the 1,000,000 six-digit codes start with zero, and an integer drops it. Timestamps should be `timestamptz` and the id a `uuid`.
+
+**Q: How long should OTP rows be kept?**
+
+A: A code row only has to outlive its expiry by your longest rate-limit window, so a day is comfortable, after which a scheduled `DELETE` removes it. Events needed for audit go to a separate table with no code and no raw number, kept for as long as your compliance rules ask.
+
+**Q: Does this schema work for authenticator-app (TOTP) codes?**
+
+A: No. TOTP codes (RFC 6238) are computed from a long-lived secret that the server must read back, so that secret is stored encrypted, not hashed, on the user's MFA record. This schema is for random codes sent out of band by SMS, WhatsApp or email.
+
+---
+
+Create the table and run the parallel-guess test against your own verify endpoint before you connect it to SMS. If you would rather store only a request id, [create a StartMessaging account](https://app.startmessaging.com/register) and call `POST /otp/verify`.

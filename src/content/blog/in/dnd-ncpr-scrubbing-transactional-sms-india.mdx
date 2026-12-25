@@ -1,291 +1,201 @@
 ---
-title: "DND & NCPR Scrubbing in India: Does Your OTP or Transactional SMS Need It?"
-description: "Master DND NCPR scrubbing transactional SMS India rules. Learn how TRAI categorizes OTPs, Service Implicit, and Service Explicit SMS to prevent delivery blocks."
+title: "DND and NCPR Scrubbing in India: How SMS Filtering Works in 2027"
+description: "DND scrubbing in India for developers: the preference and consent checks operators run before an SMS is delivered, every BLOCK code, and what OTPs must pass."
 publishedAt: "2026-08-13"
+updatedAt: "2026-12-25"
 category: "compliance"
 country: "in"
 author: "StartMessaging Team"
 keywords:
+  - "dnd scrubbing"
   - "dnd ncpr scrubbing transactional sms india"
-  - "service implicit vs service explicit sms india"
-  - "trai dnd scrubbing rules for otp"
+  - "dnd filter software india"
+  - "how dnd filtering works for bulk messaging"
   - "ncpr preference scrubbing dlt india"
-  - "transactional sms blocked dnd filter"
-  - "service implicit sms template trai"
-  - "dnd override for authentication otp india"
-  - "tcccpr sms classification guide developers"
+  - "trai dnd scrubbing rules for otp"
+  - "service implicit vs service explicit sms india"
+  - "block promo dnd preference"
 relatedSlugs:
   - "what-is-dnd-sms"
   - "trai-sms-rules-india"
-  - "promotional-vs-transactional-sms-india-decision-guide"
+  - "transactional-vs-promotional-sms-india"
   - "dlt-template-approval-guide"
-image: "/blog/images/dnd-ncpr-scrubbing-transactional-sms-india.webp"
 featured: false
+summary: "DND scrubbing compares each target number with India's preference and consent registers before a commercial SMS is delivered. No preference, time band or day stops a service or transactional message, OTPs included. Consent is a separate check: it carries a promotion past a blocked category, and one kind of service message needs it. FULLY BLOCK is now BLOCK PROMO."
 ---
 
-During a high-volume Diwali sale event, Vikram, lead backend architect at a Delhi-based quick-commerce platform, noticed a disturbing trend in his Grafana dashboards. While login OTPs were reaching users within 3 seconds, over 45% of order status notifications and delivery driver dispatch alerts were failing to deliver to customers on Bharti Airtel and Vodafone Idea. The customer support inbox was flooded with complaints from buyers who had placed orders but received no confirmation text. When Vikram analyzed carrier gateway logs, he discovered that carrier switches were dropping these transactional updates due to National Customer Preference Register (NCPR) scrubbing filters. His team had misclassified their delivery update templates under the wrong TRAI category during [DLT registration](/blog/what-is-dlt-registration-india)—selecting "Service Explicit" instead of "Service Implicit"—forcing telecom gateways to treat critical order updates as preference-scrubbed commercial messages. Understanding the nuances of **dnd ncpr scrubbing transactional sms india** rules is critical for developers who want to avoid silent message drops.
+DND scrubbing is the check Indian operators run before a commercial SMS is delivered: each target number is compared with the preference register and the consent register, along with the message's category, the time band and the day. No preference stops a service or transactional message, such as a login OTP or an order update; consent is a separate check.
 
-Under the Telecom Regulatory Authority of India ([TRAI](/blog/trai-sms-rules-india)) TCCCPR framework, commercial SMS is categorized into strict regulatory buckets: Service Implicit, Service Explicit, Promotional, and Transactional (Banking OTPs). Each category follows distinct DND (Do Not Disturb) scrubbing rules at the telecom operator level. Misunderstanding these classifications leads to delayed authentication codes, blocked order updates, and customer churn. This guide provides an in-depth breakdown of TRAI's NCPR scrubbing engine, explains why certain transactional messages bypass DND filters while others get scrubbed, offers a developer checklist for template registration, and demonstrates how to ensure uninterrupted delivery.
+Consent works in two places: explicit digital consent recorded for your header carries a promotion past a blocked category, and the service message of regulation 2(bh)(ii) cannot be sent without it. The rules are in [TRAI's consolidated TCCCPR text](https://www.trai.gov.in/sites/default/files/2026-11/CR_10112026.pdf), which includes the Third Amendment of 18 September 2026 and was read on 24 December 2026.
 
----
+[What DND is](/blog/what-is-dnd-sms) covers the phone user's side. This post is the developer's account: the four checks in Schedule I, every preference code in Schedule II, and what each message category has to pass, with the clause beside each statement. If the only SMS you send is a login code through an [OTP API](/otp-api) on a provider's registered header, none of this is yours to run.
 
-## Understanding DND and the National Customer Preference Register (NCPR)
+> This is informational content, not legal advice.
 
-The National Customer Preference Register (NCPR)—formerly known as the Do Not Disturb ([DND](/blog/what-is-dnd-sms)) registry—is a centralized database maintained by telecom service providers (TSPs) under TRAI oversight. It records consumer preferences regarding unsolicited commercial communications (UCC).
+## How does DND scrubbing work?
 
-Indian mobile subscribers can register their numbers on the NCPR portal or via SMS to `1909` to block commercial communications. Subscribers choose between two registration modes:
+Scrubbing is a comparison run on the operators' shared ledger, not in your code. Regulation 2(be) defines it as the "process of comparing target list of telephone number(s) provided by the Sender" with the numbers "in DL-Preference and DL-Consent to check whether commercial communication(s) can be sent to the Recipient as per his registered preference(s) or as per consent".
 
-1. **Fully Blocked (DND Category 0):** Blocks all commercial, promotional, and marketing communications across all industry sectors.
-2. **Partially Blocked (Categories 1–8):** Blocks marketing messages from specific industries (such as Banking/Insurance, Real Estate, Education, Health, or Consumer Goods) while allowing communications from non-selected sectors.
+Three names need translating. DL-Preference is the Preference Register of regulation 2(as), the ledger that holds every subscriber's choices. DL-Consent is the Consent Register, which holds the consents that senders have recorded. NCPR, the National Customer Preference Register, belongs to the 2010 regulations: Schedule VI lists "Migrate NCPR data to DL-Preferences" among the migration tasks, so "NCPR scrubbing" and "DND scrubbing" name the same check on the newer ledger.
 
-```
-┌───────────────────────────────────────────────────────────────────────────────────┐
-│                      NCPR (DND) Subscriber Preference Map                         │
-├───────────────────────┬───────────────────────────────────────────────────────────┤
-│ Fully Blocked (Cat 0) │ Blocks ALL promotional traffic                            │
-├───────────────────────┼───────────────────────────────────────────────────────────┤
-│ Partially Blocked     │ Cat 1: Banking & Financial Services                       │
-│                       │ Cat 2: Real Estate & Housing                              │
-│                       │ Cat 3: Education & Learning                               │
-│                       │ Cat 4: Health & Wellness                                  │
-│                       │ Cat 5: Consumer Goods & Telecom                           │
-│                       │ Cat 6: Tourism & Leisure                                  │
-│                       │ Cat 7: Food & Beverages                                   │
-│                       │ Cat 8: IT, Software & Entertainment                       │
-└───────────────────────┴───────────────────────────────────────────────────────────┘
-```
+Your place in the chain is the sender, which operator portals call a Principal Entity. You register a header and a content template through [DLT registration](/blog/what-is-dlt-registration-india), and the provider behind your [SMS API](/blog/what-is-sms-api), a registered telemarketer, submits your messages. The check is done by a scrubber, "an entity registered with the access provider(s) and authorised by the relevant regulations to perform the function of scrubbing" (regulation 2(bd)).
 
-### The Architectural Problem for Developers
+Schedule I, item 6 sets the order. First the message must use a registered content template, and its content is "categorized and compared" with the recipient's preferences or the purpose of the consent (item 6(1)). Then the target list is scrubbed, and item 6(2) names four verifications.
 
-When your backend dispatches an [SMS API](/blog/what-is-sms-api) payload, the network operator routes the message through an automated NCPR scrubbing engine before passing it to the destination cell tower.
+| Check | What is compared | Register | Clause |
+|---|---|---|---|
+| Preference | The target number and the category of content, against the categories the recipient has blocked | DL-Preference | Schedule I, item 6(2)(a) |
+| Consent | The target number and the category of content, against consent the recipient gave this sender | DL-Consent | Item 6(2)(b) |
+| Time band | The target number and the time band of delivery, against the recipient's time bands | DL-Preference | Item 6(2)(c) |
+| Day | The target number and the day of delivery, against the recipient's day types | DL-Preference | Item 6(2)(d) |
 
-If your message is classified as promotional or requires explicit preference matching, the scrubbing engine queries the NCPR database in real time. If the recipient's mobile number is registered on DND for that category, the carrier switch drops the message immediately.
-
-For developers building transactional systems—such as account verification, password resets, payment confirmation, or two-factor authentication—a dropped message represents a broken user experience. Therefore, understanding which message types bypass DND scrubbing is essential.
-
----
-
-## TRAI SMS Classifications: Implicit vs. Explicit vs. Promotional
-
-TRAI’s Telecom Commercial Communications Customer Preference Regulations (TCCCPR) divide all commercial SMS traffic into four distinct categories. Each category carries specific DND scrubbing rules, delivery time windows, and sender ID constraints.
+Item 6(2)(e) gives the result. A number stays on the list on a positive match in (a) or (b), "as consent given by the recipient to the sender(s) shall override choice of preference(s)", and a "positive match of verifications in 2(c) or 2(d)". The flow below puts that next to the category rules of Schedule II, which the next two sections cover.
 
 ```
-[Outgoing Application SMS] ──> [Carrier DLT Gateway]
-                                       │
-        ┌──────────────────────────────┼──────────────────────────────┐
-        ▼                              ▼                              ▼
-[Service Implicit / OTP]     [Service Explicit]            [Promotional]
-• DND Scrubbing: EXEMPT      • DND Scrubbing: APPLIED      • DND Scrubbing: STRICT
-• Delivery: 24x7             • Delivery: 24x7              • Delivery: 10 AM - 9 PM
-• Header: Numeric / Alpha    • Header: Numeric / Alpha     • Header: 6-Digit Numeric
+your backend
+    |
+SMS API provider (registered telemarketer)
+    |
+operator's DLT platform: registered header and content template   Schedule I, item 6(1)
+    |
+category of the template
+    |
+    +-- transactional, service or government
+    |       no category, mode, time band or day preference blocks it   Schedule II notes
+    |       service under 2(bh)(ii) also needs explicit consent on record
+    |
+    +-- promotional
+            (a) category preference   OR   (b) consent given to this sender
+            (c) time band and (d) day
+            pass: delivered        fail: dropped before delivery
 ```
 
-### 1. Service Implicit (Includes Authentication OTPs)
+You never see the registers. Schedule I, item 4(4)(c) has the scrubber protect them by generating "virtual identities and tokens for each number", and a note to regulation 12 says that, unless specifically permitted, the data should not be accessible in clear text even to a person performing a delegated function such as scrubbing. [Vi's DLT FAQ](https://www.vilpower.in/faq/), read on 24 December 2026, describes the bulk version: a telemarketer uploads the target list as a CSV with the header and template, the scrubbed file "is valid till 23:59:59", and the report gives a success percentage and counts, not the numbers that failed.
 
-Service Implicit messages are communications triggered directly by a customer's action or ongoing relationship with a business, where the customer expects a prompt confirmation or alert.
+A preference change reaches the check quickly. Schedule II, item 5 has operators record it on the ledger within 15 minutes and make it available "in real time" for new lists, while messages "which have already been scrubbed and have validity may be delivered". Regulation 7 sets the outer limit: no delivery against a subscriber's preference after twenty-four hours.
 
-*   **Examples:** One-Time Passwords (OTPs), login verification codes, booking confirmations, flight status updates, bank debit/credit alerts, delivery driver dispatch notifications, and password reset links.
-*   **DND / NCPR Scrubbing Rules:** **FULLY EXEMPT (DND Override).** Service Implicit messages bypass DND filters completely. They are delivered to all valid mobile numbers regardless of whether the recipient is registered on DND.
-*   **Delivery Window:** 24x7 immediate delivery.
-*   **Header Format:** 6-character alphabetic header (e.g., `STARTM` or `INSTAB`).
+## Which preference codes does the scrubber read?
 
-### 2. Service Explicit
+The scrubber reads four lists in Schedule II: category of content, mode, time band and day type. The codes are what a subscriber sends to 1909, and each list carries a note that keeps transactional and service messages out of its reach.
 
-Service Explicit messages are non-critical informational or value-added communications sent to existing customers who have provided explicit opt-in consent to receive marketing updates, promotional digests, or product recommendations from that specific brand.
+| Schedule II list | Codes | What the subscriber blocks | What the note says |
+|---|---|---|---|
+| Category of content, item 1(1) | `BLOCK PROMO` (50 on the IVR); `BLOCK 1` to `BLOCK 8` | All promotional communication, or one sector: 1 banking, insurance, financial products and credit cards; 2 real estate; 3 education; 4 health; 5 consumer goods and automobiles; 6 communication, broadcasting, entertainment and IT; 7 tourism and leisure; 8 food and beverages | Note 3: `BLOCK PROMO` "shall not block transaction and service type of Commercial Communications and Government Communications" |
+| Mode, item 2(1) | `BLOCK 10`; `BLOCK 11` to `BLOCK 15` | All modes, or one: 11 voice call; 12 SMS; 13 auto-dialler call with a recorded announcement; 14 auto-dialler call connected to a live agent; 15 robo-calls | Note 3: `BLOCK 10` blocks all modes "except transactional type and service type" |
+| Time band, item 3(1) | `BLOCK 20`; `BLOCK 21` to `BLOCK 29` | All bands, or one: 21 is 00:00 to 06:00; 22 is 06:00 to 08:00; 23 is 08:00 to 10:00; 24 is 10:00 to 12:00; 25 is 12:00 to 14:00; 26 is 14:00 to 16:00; 27 is 16:00 to 18:00; 28 is 18:00 to 21:00; 29 is 21:00 to 24:00 | Note 4: transactional and service types "shall not be blocked during any time band" |
+| Day type, item 4(1) | `BLOCK 30`; `BLOCK 31` to `BLOCK 38` | All days, or one: 31 to 37 are Monday to Sunday; 38 is public and national holidays | Note 4: transactional and service types "shall not be blocked during any day type" |
 
-*   **Examples:** Special discount notifications sent to existing loyalty members, seasonal product recommendations, account upgrade offers, or survey requests.
-*   **DND / NCPR Scrubbing Rules:** **SCRUBBED AGAINST NCPR PREFERENCES.** Even though the user is an existing customer, the carrier switch scrubs the recipient number against their NCPR preferences. If the recipient has opted into DND for that industry category, the message is blocked unless valid consent is logged in the DLT Consent Ledger.
-*   **Delivery Window:** 24x7 delivery permitted for opted-in numbers.
-*   **Header Format:** 6-character alphabetic header.
+Two parts of this table need a closer look.
 
-### 3. Promotional
+**`FULLY BLOCK` is gone.** Regulation 20 of the [Third Amendment](https://www.trai.gov.in/sites/default/files/2026-09/Regulation_18092026.pdf) rewrote item 1: the all-categories option is `BLOCK PROMO`, and Note 4 says every preference registered under `FULLY BLOCK` "shall be migrated to BLOCK PROMO category within fifteen days" of the amendment's commencement. An earlier version of this post listed a Fully Blocked category 0 and put telecom, tourism, food and IT at sectors 5 to 8; the Schedule reads as in the table. The definition of "Fully blocked" is still printed at regulation 2(z) of the consolidated text, but Schedule II has no option left that registers it.
 
-Promotional messages contain unsolicited marketing offers, discount coupons, sales pitches, or brand awareness campaigns sent to prospective leads or bulk target lists.
+**The promotional window is a default, not a sending rule.** Note 1 to the time band list says bands (i), (ii), (iii) and (ix), which are codes 21, 22, 23 and 29, are "default OFF for all customers", including those who never registered a preference, unless the customer switches them on. That leaves 10:00 to 21:00, and the scrubber applies it per recipient in check (c).
 
-*   **Examples:** "Get 30% off on footwear this weekend!", "Apply for a personal loan at 8.9% interest."
-*   **DND / NCPR Scrubbing Rules:** **STRICTLY SCRUBBED.** Blocked for all numbers registered on DND/NCPR.
-*   **Delivery Window:** Restricted strictly to 10:00 AM – 9:00 PM IST. Messages sent outside this window are queued or rejected by TSPs.
-*   **Header Format:** 6-digit numeric headers (e.g., `654321`), prefixed with operator location codes.
+## What does each message category have to pass?
 
-### 4. Transactional (Banking & Financial Institutions Only)
+The category of the registered template decides which checks can stop a message: only a promotional one is held to the preference lists, and consent is the way past the category list. The first column uses the regulation's words; the second is the label DLT portals commonly show.
 
-Under TRAI terminology, the "Transactional" category is reserved exclusively for regulated financial entities (banks, RBI-registered NBFCs, payment gateways, and SEBI-registered brokers) sending OTPs and core banking transaction alerts.
-
-*   **DND / NCPR Scrubbing Rules:** **FULLY EXEMPT.** Delivered 24x7 to all numbers with highest network priority.
-
----
-
-## Detailed Matrix: DND Scrubbing Rules by Message Category
-
-The following table summarizes the operational differences developers must consider when choosing a DLT template category:
-
-| Category Parameter | Service Implicit (OTP) | Service Explicit | Promotional | Transactional (Financial) |
+| Category in the regulation | Portal label | Preference, time band, day | Consent | Clause |
 |---|---|---|---|---|
-| **Primary Purpose** | User-triggered authentication & transaction alerts | Opt-in promotional & engagement updates | Cold marketing & bulk promotional offers | Bank OTPs & financial transaction alerts |
-| **DND Scrubbing** | **Exempt (Delivered to DND)** | **Scrubbed against NCPR** | **Strictly Scrubbed (Blocked)** | **Exempt (Delivered to DND)** |
-| **Consent Required** | Implicit (user action) | Explicit (logged consent) | Not applicable | Implicit / Regulatory mandate |
-| **Delivery Time** | 24 hours / 7 days | 24 hours / 7 days | 10:00 AM – 9:00 PM IST | 24 hours / 7 days |
-| **Network Priority** | Ultra-high (Real-time) | Medium | Low | Ultra-high (Real-time) |
-| **Header Type** | 6-character Alpha (`STARTM`) | 6-character Alpha | 6-digit Numeric | 6-character Alpha |
-| **Scrubbing Failure Rate** | ~0% (Network drops only) | 30%–60% (DND dependant) | 40%–70% (DND dependant) | ~0% |
+| Promotional | Promotional | Dropped where the recipient blocked the sector, the mode, the band or the day | Explicit digital consent on record delivers it "irrespective of their preferences registered, under the applicable category" | Regulation 2(au), Explanation |
+| Service, inferred consent: delivery information, periodic balance alerts, warranty and safety notices, "OTPs for authentication, such as app login, password reset, two-factor authentication" | Service Implicit | Not blocked | None needed: such messages "do not require Explicit Consent" | 2(bh)(i) |
+| Service, explicit consent: a message that facilitates a commercial transaction involving an ongoing purchase | Service Explicit | Not blocked in the regulation's text; operator practice differs, as described below | Explicit consent, valid seven days or until revoked, renewable by the customer seven days at a time | 2(bh)(ii) and its provisos |
+| Transactional: sent within thirty minutes of a customer-initiated transaction, "such as OTP from banks, non-bank-entities like e-commerce", transaction alerts, refund information | Transactional | Not blocked | None needed | 2(bt) |
+| Government, sent through the DLT platform | Government | Cannot be blocked: the register has no option for it | None | 2(za), Explanation |
 
----
+Two readings follow from the table.
 
-## Why Transactional SMS Gets Blocked by DND Filters (Common Developer Mistakes)
+**Login OTPs are service messages.** The Third Amendment deleted the words "apps login" from the transactional definition and wrote authentication OTPs into 2(bh)(i). A code that confirms a payment within thirty minutes of the transaction is still transactional. Scrubbing treats the two alike; a reader sees the difference only as the suffix on the [sender ID](/blog/sms-sender-id-india-otp-guide).
 
-When developers complain that legitimate transactional messages or OTPs are getting dropped by Indian telecom carriers, the root cause almost always traces back to DLT configuration errors.
+**For "Service Explicit", the regulation's text and operator practice differ.** An earlier version of this post said flatly that these messages are scrubbed against preferences. The regulation's text does not say that: no preference option in Schedule II blocks a service message, and what the 2(bh)(ii) kind needs is explicit consent on the consent register, which lapses after seven days unless the customer renews it.
 
-```
-┌───────────────────────────────────────────────────────────────────────────────────┐
-│                       Common Traps Causing DND Drops                              │
-├───────────────────────────────────────────────────────────────────────────────────┤
-│ 1. Selecting "Service Explicit" during DLT template creation                      │
-│ 2. Inserting promotional words ("DISCOUNT", "OFFER", "FREE") in Implicit SMS      │
-│ 3. Mixing marketing URLs or referral links into OTP notification bodies           │
-│ 4. Using a promotional numeric header for authentication traffic                   │
-└───────────────────────────────────────────────────────────────────────────────────┘
-```
+The explanatory memorandum and the operators treat these messages as promotional. Paragraph 22 of the Third Amendment's memorandum says service messages based on explicit consent "are essentially promotional commercial communications" and "will be treated as promotional commercial communications based on explicit consent of the customers". Vi's DLT FAQ, read on 24 December 2026, says "Service (explicit consent) and Promotional messages are subject to preference and consents of a subscriber". One SMS vendor's help page (`msg91.com/help/dlt-registration-in-india/dlt-template-scrubbing-filtering-rules`, read on 24 December 2026) reports that the Service Explicit category is being phased out and its templates moved to Promotional; that is vendor-reported.
 
-### Mistake 1: Selecting "Service Explicit" During Template Approval
+So plan for the stricter treatment. A template under that label may be checked against preferences on your operator's portal, and if the text is an offer it is promotional whatever the label says. Either way it gets through on consent recorded for your header, or on a preference the recipient has not blocked.
 
-When registering SMS templates on carrier DLT portals (such as Jio Trueconnect or Airtel DLT), portal interfaces present category selection radio buttons.
+## Where does scrubbing go wrong for a legitimate sender?
 
-In Vikram’s case at Instabuy, the backend engineer who created the delivery update template selected "Service Explicit" because they assumed delivery updates were an "added service." As a result:
+For a sender that follows the rules, scrubbing goes wrong in four places: offer text in a non-promotional template, consent that is missing or lapsed, the clock, and a list scrubbed before a preference changed.
 
-*   The DLT portal assigned a Service Explicit Template ID.
-*   Every time the API fired an order status update, carrier SMSCs ran full NCPR preference scrubbing.
-*   The 45% of customers registered on DND never received their delivery notifications.
+**Offer text in a service or transactional template.** The category belongs to the template, and regulation 2(au) says that if promotional content is mixed with a transactional or service message, "such Message shall be treated as a Promotional Message". Take a made-up message: "Your order has shipped. Use code SAVE20 on your next order." All of it is promotional. Registered honestly, it is dropped for recipients who blocked the sector and outside their time bands. Registered as a service template, it is a wrong-category registration. Under a Third Amendment proviso that starts ninety days after Gazette publication (about 17 December 2026 counted from the notification date, possibly later), regulation 25(4)(d)(ii) has the operator blacklist a template when a complaint arose from "registration of content template in wrong category", and five such templates in ninety days suspend the sender's services for one month or until every template is reverified, whichever is later.
 
-**The Fix:** Always register authentication OTPs, account alerts, shipping updates, and payment confirmations under **Service Implicit**.
+Schedule I also gives operators a content verification function "to identify the content type and category of messages to be delivered or already delivered via an automated tool or utility software" (item 4(5)(a)). The regulation does not say how that tool works. This post used to describe keyword filters that reclassify single messages at the gateway; no TRAI document we read supports that.
 
-### Mistake 2: Embedding Promotional Keywords in Implicit Templates
-
-TRAI employs automated natural language processing (NLP) scrubbers at operator gateways. Even if a template is registered under Service Implicit, if the message body contains promotional trigger terms (such as `"use code SALE50 to get 50% OFF on your next order"`), carrier AI filters flag the payload as a category mismatch.
-
-When a category mismatch occurs, the operator switch re-classifies the individual message as Promotional, subjecting it to instant DND scrubbing and dropping it for DND-registered users.
-
-### Mistake 3: Appending Marketing Links to Verification Codes
-
-Combining a security OTP with a promotional link (e.g., `"Your OTP is 482910. Also download our app for 100 free coins: https://example.com/app"`) violates TRAI's content purity guidelines. 
-
-Carrier DLT filters recognize short links and promo codes as commercial upsells, causing the entire message to fail NCPR scrubbing.
-
----
-
-## Developer Audit Checklist for DND & NCPR Compliance
-
-Follow this systematic checklist to audit your application's SMS templates and delivery routing:
-
-### 1. Audit Template Category Classifications
-
-Review all template IDs registered in your DLT portal account. Verify that every template handling the following use cases is explicitly marked as **Service Implicit**:
-
-*   Account registration & login OTPs
-*   Password reset verification codes
-*   Order placement & payment receipts
-*   Delivery driver assignment & status alerts
-*   Security login alerts & MFA prompts
-
-### 2. Isolate Marketing Traffic from Authentication Streams
-
-Never send promotional campaigns and authentication OTPs using the same Sender ID or API account.
-
-*   Use a dedicated alphabetic header (e.g., `INSTAB`) exclusively for **Service Implicit** traffic.
-*   Use a separate numeric header or promotional gateway route for promotional blasts.
-
-### 3. Implement DLT Template Validation in CI/CD
+A lint in your own pipeline catches the obvious cases before a template is submitted or a message is rendered. This one is a plain keyword list in TypeScript: it is your pre-check, not what operators run.
 
 ```typescript
-// Script to validate SMS payload against strict Service Implicit guidelines
-interface SMSPayload {
-  recipient: string;
-  templateId: string;
-  category: "SERVICE_IMPLICIT" | "SERVICE_EXPLICIT" | "PROMOTIONAL";
+type Category = "SERVICE" | "TRANSACTIONAL" | "PROMOTIONAL";
+
+interface SmsPayload {
+  category: Category;
   messageBody: string;
 }
 
-const PROMOTIONAL_KEYWORDS = ["DISCOUNT", "OFFER", "CASHBACK", "BUY 1 GET 1", "FLAT", "SALE"];
+const OFFER_WORDS = ["DISCOUNT", "OFFER", "CASHBACK", "COUPON", "SALE", "% OFF", "USE CODE"];
 
-function validateImplicitPayload(payload: SMSPayload): { valid: boolean; error?: string } {
-  if (payload.category === "SERVICE_IMPLICIT") {
-    const uppercaseBody = payload.messageBody.toUpperCase();
-    for (const keyword of PROMOTIONAL_KEYWORDS) {
-      if (uppercaseBody.includes(keyword)) {
-        return {
-          valid: false,
-          error: `Category Mismatch: Implicit SMS contains promotional keyword '${keyword}'. Message risks DND scrubbing drop.`,
-        };
-      }
-    }
-  }
-  return { valid: true };
+function lintCategory(payload: SmsPayload): { ok: boolean; reason?: string } {
+  if (payload.category === "PROMOTIONAL") return { ok: true };
+  const body = payload.messageBody.toUpperCase();
+  const hit = OFFER_WORDS.find((word) => body.includes(word));
+  return hit
+    ? { ok: false, reason: `Offer text "${hit}" in a ${payload.category} template makes the message promotional` }
+    : { ok: true };
 }
 
-// Example Execution
-const sampleOTP: SMSPayload = {
-  recipient: "+919876543210",
-  templateId: "1707161900000011223",
-  category: "SERVICE_IMPLICIT",
-  messageBody: "Your Instabuy verification code is 593021. Valid for 5 minutes. Do not share.",
-};
-
-console.log(validateImplicitPayload(sampleOTP)); // { valid: true }
+console.log(lintCategory({ category: "SERVICE", messageBody: "Your order has shipped. Use code SAVE20 on your next order." }));
+console.log(lintCategory({ category: "SERVICE", messageBody: "Your OTP is 593021. Do not share this code with anyone." }));
 ```
 
-Running automated checks like the example above prevents developers from accidentally introducing promotional phrases into critical verification code streams during code commits.
+Run as `node lint.ts` on Node 26, which executes TypeScript files directly, the first call returns `ok: false` with the reason `Offer text "USE CODE" in a SERVICE template makes the message promotional` and the second returns `ok: true`. Treat a hit as a prompt to move the line into a separate promotional template, not as a verdict: substring matching flags "wholesale" too.
 
----
+**Consent that is missing, lapsed or revoked.** Check (b) needs a record on the consent register for your header. For the explicit-consent service message, that record is valid for seven days. A recipient can revoke through 1909 or through the opt-out every promotional message must carry; Schedule II, item 7 gives the operator one business day to remove the number from your consent records, and Schedule I, item 4(2) lets you seek that customer's consent again only after ninety days. [DLT consent registration](/blog/dlt-consent-registration-india-sms) covers how the record gets there.
 
-## How StartMessaging Bypasses DND Scrubbing Friction
+**The clock.** A promotion submitted at 21:30 fails check (c) for every recipient who has not switched band 29 on, and one sent on a Sunday fails check (d) for a recipient who sent `BLOCK 37`. Schedule campaigns inside 10:00 to 21:00 and expect per-recipient drops beyond that.
 
-Managing DLT category classifications, monitoring NCPR scrubbing rules, and debugging carrier drops requires constant regulatory vigilance.
+**A list scrubbed before the preference changed.** A recipient who sends `BLOCK PROMO` at noon can still receive a campaign whose list was scrubbed that morning, because already-scrubbed messages with validity may be delivered. Regulation 7's twenty-four hours is the limit, and on Vi's portal a scrubbed file is valid only until the end of the day.
 
-StartMessaging simplifies Indian SMS delivery by providing a dedicated, pre-compliant authentication API engineered specifically for Service Implicit traffic.
+What a miss costs depends on who missed. Regulation 27(1) makes the originating operator pay ₹1,000 per valid complaint where spam "originated due to failure of the OAP to carry out scrubbing in accordance with the preference and consent of the customer". The sender's exposure is the complaint route above: blacklisted templates, then suspension.
 
-```
-┌───────────────────────────────────────────────────────────────────────────────────┐
-│                    StartMessaging DLT-Free OTP Architecture                       │
-├───────────────────────────────────────────────────────────────────────────────────┤
-│ [Your Application] ──> [StartMessaging OTP API]                                  │
-│                             │                                                     │
-│                             ▼                                                     │
-│                [Pre-Approved Enterprise Header]                                   │
-│                [Guaranteed Service Implicit Category]                             │
-│                             │                                                     │
-│                             ▼                                                     │
-│                [Carrier Network: DND Override] ──> [100% Delivery to Handset]    │
-└───────────────────────────────────────────────────────────────────────────────────┘
-```
+The DLT platform has an error code for each kind of failure: BSNL's published sheet lists `PREFERENCE_NOT_MATCHED` (650) and `CONSENT_FAILED` (660) next to the header and template codes. Reading those is the subject of [the scrubbing runbook](/blog/trai-message-scrubbing-india).
 
-*   **Guaranteed DND Override:** All OTPs dispatched through StartMessaging are transmitted over pre-verified Service Implicit channels, ensuring 100% bypass of DND/NCPR filters.
-*   **Zero Category Misconfiguration:** You never have to worry about selecting the wrong template category on carrier portals or managing DLT approval queues.
-*   **Ultra-Low Latency Routing:** Direct carrier bindings deliver authentication codes within 2–5 seconds nationwide.
-*   **Transparent Flat Pricing:** Pay just ₹0.25 per OTP with no hidden DLT fees or monthly commitments.
+## What should you do, by what you send?
 
----
+Find your row: what you register decides what scrubbing does to your traffic.
+
+| If you send | What scrubbing does | What to do |
+|---|---|---|
+| Login or payment OTPs on your own header | No preference, time band or day blocks them | Register login codes as service and payment codes as transactional; keep every sentence free of offers |
+| Order, delivery and account alerts | The same, while the text stays non-promotional | One template per message type; run a category lint in CI |
+| Offers to customers who agreed to them | Delivered on recorded explicit consent even where the sector is blocked | Record the consent on the consent register for your header; carry the opt-out; send between 10:00 and 21:00 |
+| Offers to a list with no recorded consent | Numbers with a blocked sector, mode, band or day are dropped | Expect the drop; do not relabel the template as service |
+| OTPs through a provider's registered header | The header, the template and the scrubbing belong to the registered sender | Nothing to register; protect your API key and send only to users who asked for a code |
+
+The last row is how the StartMessaging OTP API works. An OTP goes out as one approved message on our registered header, so you do not register a template, choose a category or deal with scrubbing. The API sends OTPs only, with fixed text and sender name, at ₹0.25 per OTP charged when the operator confirms delivery, after a one-time KYC. Under the regulation an OTP is a service or a transactional message depending on what the code confirms, and no DND preference blocks either.
+
+Our terms of use say other SMS types, and sending on your own DLT header and templates, are available on request; on that route the first four rows apply to you. The [TRAI SMS rules](/blog/trai-sms-rules-india) reference lists the rest of a registered sender's duties.
 
 ## Frequently Asked Questions
 
+**Q: What is DND scrubbing in bulk SMS?**
+
+A: It is the pre-delivery check that compares each number on a sender's target list with the preference and consent registers, defined in regulation 2(be) of TRAI's TCCCPR. An authorised scrubber on the operators' DLT platform runs it. Numbers that fail are dropped before delivery, and the sender sees counts, not the registers.
+
 **Q: Does DND scrubbing block OTP messages in India?**
 
-A: No. Properly configured OTP messages registered under TRAI's **Service Implicit** or **Transactional** categories are fully exempt from DND and NCPR scrubbing. They are delivered 24x7 to all valid mobile numbers regardless of subscriber DND status.
+A: No. An authentication OTP is a service message and a transaction OTP is transactional, and Schedule II says `BLOCK PROMO` "shall not block transaction and service type" communication, with the same exception for time bands and days. An OTP that fails to arrive on a DND number has failed for another reason, such as a template mismatch.
 
-**Q: Why was my transactional SMS blocked by DND filters?**
+**Q: Is there DND filter software I can run on my own list?**
 
-A: Transactional SMS is blocked by DND filters if the message template was registered under the "Service Explicit" category by mistake, if the message body contains promotional keywords (such as "DISCOUNT" or "OFFER"), or if it includes marketing links.
+A: Not against the real registers. The preference and consent data sit on the operators' ledgers, the scrubber works with tokens in place of numbers, and Vi's DLT FAQ says the databases are not accessible to telemarketers. For registered traffic the filter is the DLT scrubbing step itself; what you control is the template's category and the consent you record.
 
-**Q: Can I send Service Implicit SMS during the night (after 9:00 PM)?**
+**Q: Can I send service or transactional SMS after 9 pm?**
 
-A: Yes. Service Implicit communications (such as login OTPs, order updates, and security alerts) are permitted 24 hours a day, 7 days a week. Only Promotional SMS is restricted to the 10:00 AM – 9:00 PM IST window.
+A: Yes. Schedule II keeps the bands before 10:00 and after 21:00 off by default for promotional communication, and its notes say transactional and service types "shall not be blocked during any time band" or day type. A promotional SMS outside 10:00 to 21:00 is dropped unless the recipient switched that band on.
 
-**Q: What is the difference between Service Implicit and Service Explicit SMS in India?**
+**Q: What replaced the Fully Blocked DND category?**
 
-A: Service Implicit SMS contains essential transactional information expected by the user (like OTPs or delivery alerts) and bypasses DND filters. Service Explicit SMS contains opt-in promotional or value-added updates sent to existing customers and is scrubbed against recipient DND/NCPR preferences.
-
-**Q: How can I send OTPs in India without managing DLT template categories?**
-
-A: You can use StartMessaging's DLT-free OTP API. StartMessaging routes your authentication traffic through pre-approved enterprise Service Implicit headers, bypassing DND scrubbing automatically at a flat rate of ₹0.25 per OTP.
+A: `BLOCK PROMO`. The Third Amendment of 18 September 2026 rewrote Schedule II so the all-categories option blocks promotional communication only, and existing `FULLY BLOCK` registrations are migrated to it within fifteen days of the amendment's commencement. Sector codes 1 to 8, modes 11 to 15, time bands 21 to 29 and days 31 to 38 remain.
 
 ---
 
-After re-categorizing their delivery update templates from Service Explicit to Service Implicit and cleaning out promotional phrases from their notification bodies, Vikram's team eliminated NCPR scrubbing drops completely. Delivery rates for Instabuy's shipping alerts jumped from 55% to 98.6% overnight. To prevent regulatory misconfigurations and guarantee zero DND friction for your authentication flows, integrate [StartMessaging's OTP API](https://app.startmessaging.com/register) today — send your first 100 OTPs free at ₹0.25 per message with complete DND override support.
+With your own header the decision is made per template: keep it purely service or transactional and no preference stops it, or register it as promotional and record consent. If a login code is all you send, skip the registration: [create an account](https://app.startmessaging.com/register), finish the one-time KYC and send OTPs on our registered header.

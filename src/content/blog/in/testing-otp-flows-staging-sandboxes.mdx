@@ -1,84 +1,302 @@
 ---
 title: "Testing OTP Flows in Staging Without Burning Budget or Users"
-description: "Strategies for testing OTP flows in staging without burning budget or real users: integration tests, DLT-aligned staging, fake numbers, and safe load tests."
+description: "Test OTP flows in staging and CI safely: real SMS only to phones your team owns, a stub for every other number, no API key in CI and one real check a week."
 publishedAt: "2026-04-15"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "test OTP SMS integration"
-  - "staging SMS API"
-  - "mock OTP provider"
-  - "SMS integration testing"
-  - "OTP E2E test"
+  - "test otp in staging"
+  - "otp testing"
+  - "staging sms api"
+  - "otp e2e test"
+  - "otp testing in ci"
+  - "sms integration testing"
+  - "mock otp provider"
   - "fake phone number testing"
-  - "DLT SMS testing environment"
-  - "TRAI SMS OTP sandbox"
-  - "SMS template testing India"
-  - "transactional SMS QA"
-  - "OTP SMS API India test"
 relatedSlugs:
+  - "test-otp-locally-without-sms-cost"
+  - "sms-api-key-rotation-developers"
+  - "load-testing-otp-endpoints-k6-locust"
   - "send-otp-nodejs"
-  - "idempotency-keys-otp"
-  - "prevent-otp-fraud"
 featured: false
+summary: "Give each environment one rule. CI has no API key and talks to a stub. Staging sends real SMS only to a short list of phones your team holds, and every other number goes to the stub. Production alone has the production key. Then run one scripted send to your own phone each week, which costs ₹0.25."
 ---
 
+To test OTP flows in staging without texting strangers, send real SMS only to a short list of phones your team holds and route every other number to a stub. Keep the API key out of CI completely. Only production has the production key. One scripted send a week to your own phone checks the real path, for ₹0.25.
 
-Code samples in 
-        [Node](/blog/send-otp-nodejs)
-        , 
-        [Python](/blog/send-otp-python)
-        , and 
-        [PHP](/blog/send-otp-php-laravel) 
-        assume you want a working send. This article covers **testing** 
-        that integration—CI, staging, and QA—without repeating those tutorials or
-        our security guides word for word.
+This tutorial is for a team with a shared staging server and a build pipeline on an [OTP API](/otp-api). You will add a small gate in front of the send call, a CI job that cannot send an SMS, and a script that tests one real OTP from start to end. It takes about an hour. The gate and the tests need Node.js 18 or newer, and the script needs 20.6 or newer. The stub itself, a local server that answers like the API and sends nothing, comes from our guide to [testing OTP locally](/blog/test-otp-locally-without-sms-cost). Copy three files from there first: `otp-stub.mjs`, `otp-client.mjs` and `otp.test.mjs`.
 
+## Which environment may send a real SMS?
 
-## Why OTP Testing Is Hard
+Decide it once, in a table, because most accidents come from an environment that was never given a rule.
 
-SMS costs money, carriers add latency, and hitting real phone numbers at
-        high frequency looks like abuse. You need a disciplined split: fast
-        feedback in development, realistic paths before release, and guardrails
-        so automated tests never become 
-        [SMS pumping](/blog/prevent-otp-fraud)
-        .
+| Environment | API address | API key | Who gets a real SMS |
+|---|---|---|---|
+| Laptop | Stub | None | Nobody |
+| CI | Stub | None | Nobody |
+| Staging | Real for listed phones, stub for the rest | A key of its own | Phones your team holds |
+| Production | Real | The production key | Your users |
 
+Staging is the dangerous one. It has a real key, it runs unfinished code, and its database often holds copied data. If somebody loads real phone numbers into it and a job sends a code to each, real people get real messages. Two habits prevent that: never copy production phone numbers into staging, and put the gate below in front of every send.
 
-## Environment Separation
+Do not invent numbers either. Any `+91` number you make up may belong to somebody, which is one more reason that unknown numbers go to the stub.
 
-Use separate API keys per environment. Never share production keys with
-        staging databases. If your provider supports distinct projects or keys,
-        map them 1:1 to dev, staging, and prod so a staging bug cannot debit
-        production wallet balance.
+## Step 1: put a gate in front of every send
 
+The gate is one file that looks at the environment and the phone number and picks the real API or the stub. Your routes call it and never call the API themselves.
 
-## Mocks vs Real Provider Paths
+```javascript
+// otp-gate.mjs: decides for each phone number whether an OTP is real. Node.js 18 or newer, no packages.
+import { randomUUID } from 'node:crypto';
 
-A **mock** implements the same interface your app uses but
-        skips the network—ideal for unit tests and most CI runs. A 
-        **staging send** hits the real API with test numbers to
-        validate headers, templates, and HTTP error shapes. Schedule the latter
-        weekly or on release candidates, not on every pull request.
+const env = process.env.APP_ENV; // production, staging or test
+const real = { name: 'real', url: process.env.STARTMESSAGING_BASE_URL, key: process.env.STARTMESSAGING_API_KEY };
+const stub = { name: 'stub', url: process.env.OTP_STUB_URL, key: 'sm_live_stub' };
 
+// Phones the team holds, for example +919812345678,+919823456789
+const ownPhones = new Set((process.env.OTP_REAL_PHONES ?? '').split(',').map((p) => p.trim()).filter(Boolean));
+const REAL_SENDS_A_DAY = 50; // staging only
+const realSends = new Map(); // day -> count
 
-Keep idempotency tests using the patterns from 
-        [idempotency keys for OTP](/blog/idempotency-keys-otp)
-        —they are about correctness, not SMS content.
+// Wrong settings stop the app when it starts, not when someone logs in.
+if (!['production', 'staging', 'test'].includes(env)) throw new Error('APP_ENV must be production, staging or test');
+if (env === 'production' && stub.url) throw new Error('OTP_STUB_URL must not be set in production');
+if (env === 'test' && (real.url || real.key)) throw new Error('A test run must not have the real API address or key');
+if (env !== 'test' && !(real.url && real.key)) throw new Error('STARTMESSAGING_BASE_URL and STARTMESSAGING_API_KEY are not set');
+if (env !== 'production' && !stub.url) throw new Error('OTP_STUB_URL is not set');
 
+function chooseTarget(phone) {
+  if (env === 'production') return real;
+  if (env === 'test' || !ownPhones.has(phone)) return stub;
+  const today = new Date().toISOString().slice(0, 10);
+  const used = realSends.get(today) ?? 0;
+  if (used >= REAL_SENDS_A_DAY) throw new Error('The daily limit for real OTPs in staging is used up');
+  realSends.set(today, used + 1);
+  return real;
+}
 
-## Load Testing Without SMS Pumping
+async function post(target, path, body, headers = {}) {
+  const res = await fetch(`${target.url}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-API-Key': target.key, ...headers },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const json = await res.json();
+  if (!res.ok) throw Object.assign(new Error(json.error.code), { status: res.status, details: json.error.details });
+  return json.data;
+}
 
-Load tests should stress *your servers*, not every downstream SMS.
-        Simulate the SMS gateway with a stub that records concurrency and latency
-        distributions, then run a smaller canary test against real SMS to
-        validate credentials and quotas.
+/** Keep the whole result with the pending login: `sentBy` says who has to check the code. */
+export async function sendOtp(phone) {
+  const target = chooseTarget(phone);
+  const data = await post(target, '/otp/send', { phoneNumber: phone }, { 'X-Idempotency-Key': randomUUID() });
+  return { sentBy: target.name, requestId: data.requestId, messageId: data.messageId, expiresAt: data.expiresAt };
+}
 
+export function verifyOtp({ sentBy, requestId }, otpCode) {
+  return post(sentBy === 'real' ? real : stub, '/otp/verify', { requestId, otpCode });
+}
+```
 
-## FAQ
+Three things in it need a word.
 
-The FAQ above addresses CI and abuse prevention; align internal runbooks
-        with your actual dashboard and API key rotation policy.
+- **Bad settings stop the app at start.** A stub address in production would mean that no user gets a code, and a real key in a test run is how test suites end up texting people. Both are refused before the first request.
+- **The result says who sent the code.** A request made on the stub does not exist on the real API, which answers `404 NOT_FOUND` for it. So keep `sentBy` beside `requestId` in the pending login, and verify in the same place.
+- **Real sends have a daily cap.** A scheduled job stuck in a loop against your own phone would be held to 3 in 5 minutes by the API, which is still 864 a day, or ₹216. A cap of 50 makes the worst day 50 × ₹0.25 = ₹12.50.
 
+The count sits in memory, so it starts again when the server restarts and each server has its own. That is fine for staging. It is not a production rate limit; for that, use the [rate limiting guide](/blog/otp-rate-limiting-guide).
+
+Set staging up like this, with `otp-stub.mjs` running beside the app:
+
+```bash
+# staging
+APP_ENV=staging
+STARTMESSAGING_BASE_URL=https://api.startmessaging.com
+STARTMESSAGING_API_KEY=sm_live_your_staging_key
+OTP_STUB_URL=http://127.0.0.1:4010
+OTP_REAL_PHONES=+919812345678,+919823456789
+```
+
+### How do testers read a code from the stub?
+
+From the stub's log, or from its helper address, `/_stub/code?phone=%2B919000000101`. If testers cannot reach the server, add a page inside your staging admin area that calls the helper. Keep that page behind your staff login and off the public internet, because anyone who can read codes can sign in to any staging account.
+
+Avoid the common shortcut of a master code such as `123456` that works for everyone in staging. It lives in your login code, so one wrong setting takes it to production, where it opens every account.
+
+## Step 2: run the OTP tests in CI without a key
+
+A CI job needs the stub and nothing else. With no real key in the job, a mistake ends in an error and not in an SMS: the real API answers `401 UNAUTHORIZED` to a request with no valid key.
+
+This test uses the gate and the stub together:
+
+```javascript
+// gate.test.mjs: in a test run nothing is real, whoever the number belongs to.
+import assert from 'node:assert/strict';
+import { after, test } from 'node:test';
+import { stub } from './otp-stub.mjs';
+import { sendOtp, verifyOtp } from './otp-gate.mjs';
+
+after(() => stub.close());
+
+test('a login works end to end and never leaves the machine', async () => {
+  const phone = '+919812345678';
+  const login = await sendOtp(phone);
+  assert.equal(login.sentBy, 'stub');
+  const res = await fetch(`${process.env.OTP_STUB_URL}/_stub/code?phone=${encodeURIComponent(phone)}`);
+  const { code } = await res.json();
+  assert.equal((await verifyOtp(login, code)).phoneNumber, phone);
+});
+```
+
+And this is the GitHub Actions job that runs it:
+
+```yaml
+# .github/workflows/otp-tests.yml
+name: OTP tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  otp:
+    runs-on: ubuntu-latest
+    env:
+      APP_ENV: test
+      OTP_STUB_URL: http://127.0.0.1:4010
+      # No real API key here, on purpose. Do not add one.
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: No real API key in the repository
+        run: |
+          if git grep -lE 'sm_live_[0-9a-zA-Z]{20,}'; then
+            echo "These files hold something that looks like a real key."
+            exit 1
+          fi
+      - run: node --test gate.test.mjs
+      - name: The API's rules, with the tests from the local guide
+        run: node --test otp.test.mjs
+        env:
+          STARTMESSAGING_BASE_URL: http://127.0.0.1:4010
+          STARTMESSAGING_API_KEY: sm_live_stub
+```
+
+The two test files run as separate steps because they need opposite settings. The gate refuses to load in a test run when `STARTMESSAGING_BASE_URL` or `STARTMESSAGING_API_KEY` is set, and the client from the local guide refuses to load without an address. The second step points that client at the stub. Its key, `sm_live_stub`, is a made-up value: the stub takes any key.
+
+The check for a leaked key looks for `sm_live_` followed by 20 or more letters and digits. A placeholder such as `sm_live_your_api_key_here` does not match. It prints the file name only, so the key does not end up in the build log. It looks at the files as they are now, not at older commits, so if a key was ever committed, replace it. The steps are in our guide to [rotating SMS API keys](/blog/sms-api-key-rotation-developers).
+
+If your repository takes pull requests from forks, note what GitHub says about them: "secrets are not passed to the runner when a workflow is triggered from a forked repository" ([GitHub documentation](https://docs.github.com/en/actions/security-for-github-actions/security-guides/using-secrets-in-github-actions), read on 25 December 2026). A test that needs a real key fails for every outside contributor. This one passes, because it needs none.
+
+The second step covers the cases that login code gets wrong most often: a code used twice, three wrong codes, an expired code, a fourth send, a lost answer and a failed message. Tests for your own login routes go through the gate, so add those files by name to the first `node --test` command.
+
+## Step 3: check one real OTP on a schedule
+
+The stub cannot tell you that your key works, that your wallet has money or that an SMS reaches a phone. One real send can. This script sends its own code, waits for delivery, verifies the code and fails loudly if any step does.
+
+```javascript
+// canary.mjs: one real OTP to a phone you hold, checked from start to end. Costs ₹0.25 when delivered.
+// Usage (Node.js 20.6 or newer, for --env-file): node --env-file=.env.canary canary.mjs
+import { randomInt, randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+const { STARTMESSAGING_BASE_URL: api, STARTMESSAGING_API_KEY: key, CANARY_PHONE: phoneNumber } = process.env;
+
+async function call(method, path, body, headers = {}) {
+  const res = await fetch(`${api}${path}`, {
+    method,
+    headers: { 'Content-Type': 'application/json', 'X-API-Key': key, ...headers },
+    body: body && JSON.stringify(body),
+    signal: AbortSignal.timeout(15_000),
+  });
+  const json = await res.json();
+  if (!res.ok) throw new Error(`${method} ${path}: HTTP ${res.status} ${json.error.code}`);
+  return json.data;
+}
+
+// Our own code, so the script knows it and nobody has to read the phone.
+const otp = String(randomInt(0, 1_000_000)).padStart(6, '0');
+const { requestId, messageId } = await call(
+  'POST',
+  '/otp/send',
+  { phoneNumber, variables: { otp } },
+  { 'X-Idempotency-Key': randomUUID() },
+);
+
+let message;
+const giveUpAt = Date.now() + 120_000;
+do {
+  await sleep(3_000);
+  message = await call('GET', `/messages/${messageId}`);
+} while (!['delivered', 'failed'].includes(message.status) && Date.now() < giveUpAt);
+
+if (message.status !== 'delivered') {
+  throw new Error(`message ${messageId} is ${message.status}: ${message.failureReason ?? 'no reason given'}`);
+}
+const { verified } = await call('POST', '/otp/verify', { requestId, otpCode: otp });
+const seconds = (Date.parse(message.deliveredAt) - Date.parse(message.createdAt)) / 1000;
+console.log(`delivered after ${seconds.toFixed(1)} s, verified: ${verified}`);
+```
+
+The script knows the code because it chose it. `POST /otp/send` accepts your own 4 to 6 digit code as `variables.otp`, and `POST /otp/verify` checks it like any other. That way the whole path is tested and nobody has to read the phone.
+
+Run it before each release and once a week from a scheduler:
+
+- **Cost.** One delivered OTP a week is 52 × ₹0.25 = ₹13 a year.
+- **Phone.** Use a team phone that stays switched on. A phone that is off gives a failure that is not your fault.
+- **Key.** Keep the key for this job in a protected environment. GitHub says of environment secrets that they "are only available to workflow jobs that use the environment" (GitHub documentation on environments, read on 25 December 2026), so the ordinary test job cannot read it.
+- **Alert.** The script exits with an error when the message is not delivered in 2 minutes or the code does not verify. Send that to the people who are on call.
+
+One late message is not an outage. Look at a run of failures, or at your real delivery figures, before you wake anybody up. Our post on [OTP monitoring and SLOs](/blog/otp-monitoring-slos-error-budgets) covers which figures those are.
+
+## Should staging have its own API key?
+
+Yes. With its own key, you can replace the staging key without touching production, and a key that leaks from staging is not the one your users depend on.
+
+Know what a separate key does not do. Our docs describe one wallet that you top up, and no spending limit for a single key, so do not count on a second key to protect the balance. The daily cap in the gate does that job. The [API reference](/docs/sms/send-sms) also says that a request "from an IP outside the key's allow list" gets `401`, so give the staging key an allow list with your staging server's address if that address is fixed. The key is then useless on a laptop.
+
+## What was run, and what is left to do by hand?
+
+Everything here ran on 25 December 2026 against stubs, and nothing was sent to the real API.
+
+| What we ran | Result |
+|---|---|
+| Both test steps of the workflow, on Node.js 26.4.0, 24.22.0 and 18.20.8 | Passed: one gate test, then the six tests from the local guide |
+| The gate with six combinations of settings | Refused five wrong ones, accepted a correct production one |
+| The gate as staging, with a second stub playing the real API | A listed phone went to the real side, an unlisted one to the stub, and the 51st real send was refused |
+| The canary, against a stub, on Node.js 26.4.0 | `delivered after 3.0 s, verified: true`, and an error for a message that failed |
+| The workflow file | Checked with actionlint 1.7.12, and each of its three commands run by hand. The key check failed, as it should, when we committed a made-up key. Not run on GitHub |
+
+Some things still need a person with a phone before a release:
+
+1. Does the code field offer the code from the SMS, on one Android phone and one iPhone?
+2. Does the screen tell the user what the message looks like? The SMS has no app name in it: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging."
+3. Does Resend unlock after the wait, and does the first code stop working once the second is sent?
+4. Does a wrong code show how many tries are left?
+
+Load testing is a separate job with rules of its own; see [load testing OTP endpoints](/blog/load-testing-otp-endpoints-k6-locust).
+
+## Frequently Asked Questions
+
+**Q: How do I test OTP in a staging environment?**
+
+A: Send real SMS only to a list of phones your team holds, and route every other number to a stub that answers like the API. Testers read the stub's codes from its log. Your login code runs the same way in both cases.
+
+**Q: Can I use fake phone numbers for OTP testing?**
+
+A: Only against a stub. A made-up `+91` number may belong to a real person, who would then get your test code, and you would pay ₹0.25 for the delivery.
+
+**Q: Should CI run tests against the real OTP API?**
+
+A: No. Run them against a stub, with no API key in the job. Real sends are slow, cost money and stop at 3 per number in 5 minutes. Keep one real send for a separate scheduled job.
+
+**Q: Does StartMessaging have a staging environment or a sandbox?**
+
+A: Our docs describe one API address and no test mode. Any accepted send goes to a real phone. That is why the gate and the stub sit on your side.
+
+---
+
+Put the gate in first, then take the key out of CI, then schedule the weekly check. If staging needs a key of its own, open the API Keys page in your [StartMessaging account](https://app.startmessaging.com/register).

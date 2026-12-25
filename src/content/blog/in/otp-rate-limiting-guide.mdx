@@ -1,399 +1,321 @@
 ---
-title: "How to Rate Limit OTP Requests Properly"
-description: "Rate limiting strategies for OTP APIs: per-phone, per-IP and per-device limits, sliding windows, and Redis patterns that stop SMS pumping and brute force."
+title: "How to Rate Limit OTP Requests: Per-Number, Per-IP and Global"
+description: "OTP rate limiting in practice: per-number, per-IP and global limits, an atomic Redis sliding window in Node.js, resend cooldowns and what our API enforces."
 publishedAt: "2026-01-24"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "OTP rate limiting"
-  - "rate limit SMS"
-  - "SMS pumping prevention"
-  - "OTP abuse prevention"
+  - "otp rate limiting"
+  - "rate limit sms"
+  - "sms pumping prevention"
+  - "otp abuse prevention"
   - "sliding window rate limit"
-  - "OTP API rate limit"
-  - "India SMS rate limit"
-  - "throttle OTP requests"
+  - "otp api rate limit"
+  - "india sms rate limit"
+  - "throttle otp requests"
 relatedSlugs:
   - "prevent-otp-fraud"
   - "otp-security-best-practices"
+  - "otp-rate-limit-error-fix"
+  - "otp-resend-cooldown-implementation"
 featured: false
+summary: "Limit OTP sends on three counters at once: the phone number, the caller's IP address and your whole app. Start at 3 per number in 5 minutes, 20 per IP in 10 minutes and a global ceiling of 3 to 5 times your peak, check them in one atomic Redis script, and answer 429 with Retry-After."
 ---
 
+OTP rate limiting means counting send requests on three keys at once, the phone number, the IP address and your whole application, and refusing a send when any counter is full. Start with 3 sends per number in 5 minutes, 20 per IP address in 10 minutes and a global ceiling of 3 to 5 times your busiest minute.
 
-Rate limiting is the first line of defence against OTP abuse. Without it, your OTP system is
-        an open target for SMS pumping attacks, brute-force verification attempts, and runaway costs.
-        This guide covers every rate limiting strategy you need, with implementation patterns you can
-        deploy today.
+This guide is for the developer who owns the route that calls an [OTP API](/otp-api). It gives the thresholds with the reasoning behind each, a sliding-window limiter in Redis that parallel requests cannot race, the response your own endpoint should return, and a table of what the StartMessaging API already enforces, so you can see which limits are still yours to build.
 
+## Why OTP endpoints need rate limits
 
-## Why Rate Limiting Matters
+Every OTP request spends money and reaches a real phone, so a send route with no limit can be used to drain your SMS balance, flood a stranger with messages or guess a code. Most API calls cost you almost nothing. A delivered OTP on StartMessaging costs ₹0.25, which is small per message and large when a script decides how many you send.
 
-OTP endpoints are unique among API surfaces because every request has a tangible cost: an SMS
-        message that you pay for. Unlike a database query that costs fractions of a paisa, each OTP
-        send can cost Rs 0.15 to Rs 0.50 depending on your provider. An attacker who can trigger
-        unlimited sends can drain your SMS budget in minutes.
+Say your send route has no limit of its own and a script calls it with a new number each time. The API accepts 200 send requests in 10 seconds, so the script can push 20 a second: 72,000 in an hour, and 72,000 × ₹0.25 = ₹18,000 if every one is delivered. The API's per-number cap never fires, because no number is asked for twice. The wallet is prepaid, so the loss stops at your balance, but so do your real users' logins: an empty wallet answers `400 INSUFFICIENT_BALANCE`.
 
+The [OWASP API Security Top 10](https://owasp.org/API-Security/editions/2023/en/0xa4-unrestricted-resource-consumption/) (read on 24 December 2026) gives this attack as Scenario #1 in the examples for unrestricted resource consumption, API4:2023: a password-reset SMS billed at $0.05 a call, about ₹4.64 at the FBIL reference rate of ₹92.8311 per US dollar for 24 December 2026, a script that requests it tens of thousands of times, and a company that loses "thousands of dollars in a matter of minutes".
 
-Beyond cost, unlimited OTP requests create security risks. An attacker can flood a phone
-        number with messages (a form of harassment), attempt to brute-force verification codes, or
-        use your system as a relay for 
-        [SMS pumping fraud](/blog/prevent-otp-fraud).
+Three different problems hide behind "too many OTPs", and each needs its own counter:
 
+- **Cost.** A script that rotates numbers, often called [SMS pumping](/blog/sms-pumping-fraud-india-otp-detection-prevention), is stopped by per-IP and global limits. A per-number limit never sees it.
+- **Harassment.** Many codes to one person's phone is stopped by the per-number limit.
+- **Guessing.** Many wrong codes against one login is stopped on the verify side, by the limit on tries per code. That is the subject of our guide to [OTP expiry and attempt limits](/blog/otp-expiry-attempt-limits).
 
-Rate limiting addresses all three concerns: it caps your cost exposure, prevents user
-        harassment, and blocks brute-force attacks before they can succeed.
+## Which limits to set per number, per IP and globally
 
+Set all three layers, because each one fails alone: limit by phone number and an attacker rotates numbers; limit by IP address and they rotate proxies; a global ceiling catches the attack that slips under both.
 
-## What Happens Without Rate Limiting
+### Per phone number
 
-Consider a real scenario. A fintech startup launches an OTP-based login system without rate
-        limiting. Within the first week, they notice:
+The per-number limit is the essential one. No real user needs more than a handful of codes in a short time.
 
+| Window | Max sends | Why |
+|---|---|---|
+| 30 seconds | 1 | The resend wait. It absorbs rapid taps and gives the first SMS time to arrive |
+| 5 minutes | 3 | One send and two resends in a session. The StartMessaging API enforces the same figure, so the user meets your countdown and not a refused request |
+| 1 hour | 5 | Covers a second session with room to spare |
+| 24 hours | 10 | A daily cap stops slow, sustained abuse of one number |
 
+The longer windows matter more than they look. Three sends every 5 minutes is still 36 an hour and 864 a day to one number, or ₹216 if all are delivered. A daily cap of 10 brings that to 10 × ₹0.25 = ₹2.50. A user who has not received a code after 10 sends in a day has a delivery problem that no limit will solve.
 
-- **12,000 OTP messages sent in one hour** to phone numbers across multiple countries, none of which belong to real users.
-- **SMS bill of Rs 3,600** for a single hour of abuse (at Rs 0.30 per message).
-- **Provider throttling:** Their SMS provider detects the spike and temporarily suspends their account, blocking legitimate users from receiving OTPs.
-- **Customer complaints:** Real users who happen to receive multiple OTP messages during the attack report the app as spam.
+### Per IP address and per device
 
+The per-IP limit catches a client that walks through many phone numbers from one machine. Its thresholds have to be higher than the per-number ones, because offices, campuses and mobile operators put many people behind one public address.
 
+| Window | Max sends | Notes |
+|---|---|---|
+| 1 minute | 5 | Lets a small office send at the same moment |
+| 10 minutes | 20 | Roomy for a shared address, tight enough to block bulk abuse |
+| 1 hour | 50 | A hard cap on one source |
 
-This is not hypothetical. SMS pumping is one of the most common attacks against OTP systems,
-        particularly in markets like India where SMS delivery is reliable and inexpensive. Without
-        rate limiting, you are paying attackers to abuse your infrastructure.
+If real users on shared networks are refused, raise the per-IP thresholds and put a CAPTCHA in front of the send, so the looser limit does not invite abuse.
 
+Count the right address. Behind a load balancer or a CDN the socket address belongs to the proxy, and every user would share one counter. Express reads the socket address unless its `trust proxy` setting says how many proxies to trust (Express "behind proxies" guide, read on 24 December 2026). Never take the address from a header the client can set freely.
 
-## Rate Limiting Strategies
+In a mobile app or a signed-in flow, add the same counter keyed on a device or session identifier that your server issued. It follows a client that changes IP address. A script can throw the identifier away, so it supplements the per-IP limit and does not replace it.
 
-Effective OTP rate limiting requires multiple layers. No single dimension of limiting is
-        sufficient, because attackers adapt: if you limit by phone number, they rotate numbers; if
-        you limit by IP, they use proxies. Layer your defences.
+### A global ceiling
 
+A global limit is a circuit breaker for your budget: it fires when a coordinated attack spreads over many addresses and many numbers and stays under every individual limit.
 
-## Per Phone Number Limiting
+- Work out your baseline. If your application sends 100 OTPs in its busiest minute, set the ceiling at 300 to 500 a minute, which is 3 to 5 times the peak.
+- Alert your engineering or security team the moment it fires. A global limit that trips silently only hides the attack.
+- Answer `503 Service Unavailable` at this level, not `429`. The caller did nothing wrong; your service is protecting itself.
+- Keep it below the provider's own rate. The StartMessaging API accepts 200 send requests in 10 seconds, which is 1,200 a minute, before it answers `429`.
 
-The most essential rate limit is per phone number. No legitimate user needs to receive more
-        than a handful of OTP messages within a short window.
+For planned bursts such as a sale going live, do not raise the ceiling: put sends on a queue with a concurrency cap, as in our guide to [queue-based OTP delivery](/blog/queue-based-otp-delivery-bullmq-redis-india).
 
+## Sliding window implementation in Redis
 
-Recommended thresholds:
+Use a sliding window, and make the check and the write one atomic step. A fixed window that resets on the clock lets a client spend a full allowance at the end of one window and another at the start of the next: 3 sends at 4:59 and 3 more at 5:00 is 6 codes in two seconds under a rule of "3 in 5 minutes". A sliding window always looks back over the last 5 minutes from the moment of the request.
 
-      <div>
-        <table>
-          <thead>
-            <tr>
-              <th>Window</th>
-              <th>Max OTP Sends</th>
-              <th>Rationale</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>1 minute</td>
-              <td>1</td>
-              <td>Prevents rapid-fire sends; enforces resend cooldown</td>
-            </tr>
-            <tr>
-              <td>10 minutes</td>
-              <td>3</td>
-              <td>Allows for 1 initial send + 2 resends within a session</td>
-            </tr>
-            <tr>
-              <td>1 hour</td>
-              <td>5</td>
-              <td>Covers multiple sessions or retries with generous headroom</td>
-            </tr>
-            <tr>
-              <td>24 hours</td>
-              <td>10</td>
-              <td>Daily cap prevents sustained abuse against a single number</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+A Redis sorted set holds one window. Each allowed request is a member whose score is its timestamp. To decide a new request, remove the members older than the window, count the rest, and add the new one only if there is room.
 
-These thresholds cover the vast majority of legitimate use cases. A user who fails to receive
-        their OTP after 10 attempts in a day has a delivery problem that rate limiting will not
-        solve.
+Those steps must not be separate commands from your application. If a route counts first and writes afterwards, ten parallel requests all read a count of zero and all pass. Redis runs a Lua script as a single unit (its scripting documentation, read on 24 December 2026, says "Redis guarantees the script's atomic execution"), so the limiter below checks every counter and records the request in one script.
 
+```javascript
+// rate-limit.js: Node.js 18 or newer, ioredis.
+import { randomUUID } from 'node:crypto';
+import { Redis } from 'ioredis';
 
-## Per IP Address Limiting
+export const redis = new Redis(process.env.REDIS_URL ?? 'redis://127.0.0.1:6379');
 
-Per-IP limiting catches attackers who rotate through phone numbers from a single machine or
-        botnet node. The thresholds should be higher than per-phone limits because multiple
-        legitimate users may share an IP (e.g., behind a corporate NAT or mobile carrier gateway).
+// KEYS: one sorted set per limit.
+// ARGV: the time now in ms, a unique member, then a window (ms) and a maximum per key.
+// Either every counter has room and the request is recorded in all of them,
+// or at least one is full and nothing is recorded.
+const SLIDING_WINDOW = `
+  local now = tonumber(ARGV[1])
+  local wait, blocked = 0, 0
+  for i, key in ipairs(KEYS) do
+    local window = tonumber(ARGV[1 + i * 2])
+    local max = tonumber(ARGV[2 + i * 2])
+    redis.call('ZREMRANGEBYSCORE', key, 0, now - window)
+    local count = redis.call('ZCARD', key)
+    if count >= max then
+      -- the entry that has to age out before one more request fits
+      local entry = redis.call('ZRANGE', key, count - max, count - max, 'WITHSCORES')
+      local thisWait = tonumber(entry[2]) + window - now
+      if thisWait > wait then wait, blocked = thisWait, i end
+    end
+  end
+  if blocked > 0 then return { wait, blocked } end
+  for i, key in ipairs(KEYS) do
+    redis.call('ZADD', key, now, ARGV[2])
+    redis.call('PEXPIRE', key, ARGV[1 + i * 2])
+  end
+  return { 0, 0 }`;
 
-
-Recommended thresholds:
-
-      <div>
-        <table>
-          <thead>
-            <tr>
-              <th>Window</th>
-              <th>Max OTP Sends</th>
-              <th>Notes</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>1 minute</td>
-              <td>5</td>
-              <td>Allows a small office to send OTPs simultaneously</td>
-            </tr>
-            <tr>
-              <td>10 minutes</td>
-              <td>20</td>
-              <td>Generous for shared IPs but blocks bulk abuse</td>
-            </tr>
-            <tr>
-              <td>1 hour</td>
-              <td>50</td>
-              <td>Hard cap on hourly volume from a single source</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-
-Be cautious with IP-based limiting on mobile networks. Indian telecom carriers frequently
-        assign the same public IP to thousands of users via CGNAT. If you see legitimate users being
-        blocked, increase the per-IP thresholds or add carrier IP range exceptions.
-
-
-## Sliding Window Implementation
-
-The sliding window algorithm is the preferred approach for OTP rate limiting. Unlike fixed
-        windows (which reset on clock boundaries), sliding windows provide consistent behaviour
-        regardless of when the request arrives.
-
-
-A Redis sorted set is the ideal data structure. Each OTP request is stored as a member with
-        its timestamp as the score. To check the rate limit, remove expired entries, count remaining
-        ones, and either allow or deny the new request.
-
-      
-```typescript
-import Redis from 'ioredis';
-
-const redis = new Redis();
-
-interface RateLimitResult {
-  allowed: boolean;
-  remaining: number;
-  retryAfterMs: number | null;
-}
-
-async function checkRateLimit(
-  key: string,
-  windowMs: number,
-  maxRequests: number
-): Promise<RateLimitResult> {
-  const now = Date.now();
-  const windowStart = now - windowMs;
-
-  // Atomic pipeline: clean expired, count, add if allowed
-  const pipeline = redis.pipeline();
-  pipeline.zremrangebyscore(key, 0, windowStart);
-  pipeline.zcard(key);
-  const results = await pipeline.exec();
-
-  const currentCount = results?.[1]?.[1] as number;
-
-  if (currentCount >= maxRequests) {
-    // Find the oldest entry to calculate retry-after
-    const oldest = await redis.zrange(key, 0, 0, 'WITHSCORES');
-    const oldestTimestamp = oldest.length >= 2 ? parseInt(oldest[1]) : now;
-    const retryAfterMs = oldestTimestamp + windowMs - now;
-
-    return {
-      allowed: false,
-      remaining: 0,
-      retryAfterMs: Math.max(retryAfterMs, 0),
-    };
-  }
-
-  // Add the current request
-  await redis.zadd(key, now, `${now}:${Math.random()}`);
-  await redis.expire(key, Math.ceil(windowMs / 1000));
-
-  return {
-    allowed: true,
-    remaining: maxRequests - currentCount - 1,
-    retryAfterMs: null,
-  };
-}
-
-// Usage for OTP send endpoint
-async function handleOtpSend(phoneNumber: string, clientIp: string) {
-  // Check per-phone limit (3 per 10 minutes)
-  const phoneLimit = await checkRateLimit(
-    `ratelimit:otp:phone:${phoneNumber}`,
-    10 * 60 * 1000,
-    3
+/**
+ * limits: [{ name, key, windowMs, max }, ...]
+ * Resolves to { allowed: true }, or to { allowed: false, retryAfterMs, limit }
+ * where `limit` is the name of the counter with the longest wait.
+ */
+export async function takeSlot(limits) {
+  const keys = limits.map((limit) => limit.key);
+  const pairs = limits.flatMap((limit) => [limit.windowMs, limit.max]);
+  const [waitMs, blocked] = await redis.eval(
+    SLIDING_WINDOW,
+    keys.length,
+    ...keys,
+    Date.now(),
+    randomUUID(),
+    ...pairs,
   );
-  if (!phoneLimit.allowed) {
-    throw new Error('Too many OTP requests for this number. Try again later.');
-  }
-
-  // Check per-IP limit (20 per 10 minutes)
-  const ipLimit = await checkRateLimit(
-    `ratelimit:otp:ip:${clientIp}`,
-    10 * 60 * 1000,
-    20
-  );
-  if (!ipLimit.allowed) {
-    throw new Error('Too many requests from this IP. Try again later.');
-  }
-
-  // Proceed with OTP generation and send
+  if (blocked === 0) return { allowed: true };
+  return { allowed: false, retryAfterMs: waitMs, limit: limits[blocked - 1].name };
 }
 ```
 
+Checking all the counters in one script fixes a second, quieter bug. If the per-number counter is charged first and the per-IP check then refuses, the number has lost a slot for a send that never happened. Here nothing is recorded unless every counter has room.
 
-## Global Rate Limits
+Your send route passes its limits in and acts on the answer. This one uses the four per-number rows from the table above, the 10-minute per-IP row and a global ceiling of 400 a minute; add the other two per-IP rows the same way. It then calls the StartMessaging API, which generates the code when `variables` is left out.
 
-Global rate limits protect your overall system and budget. Set a ceiling on the total number
-        of OTP sends per minute across your entire application. This acts as a circuit breaker: if a
-        coordinated attack hits from multiple IPs targeting multiple phone numbers, the global limit
-        will trigger even if per-phone and per-IP limits are not individually exceeded.
+```javascript
+// server.js: your own send route. Express 5.
+import { randomUUID } from 'node:crypto';
+import express from 'express';
+import { takeSlot } from './rate-limit.js';
 
+const API = process.env.STARTMESSAGING_API_URL ?? 'https://api.startmessaging.com';
+const MINUTE = 60_000;
 
-Recommended approach:
+const app = express();
+app.use(express.json());
+// Behind a load balancer, tell Express how many proxies to trust,
+// or req.ip is the balancer's address for every user.
+app.set('trust proxy', Number(process.env.TRUSTED_PROXIES ?? 0));
 
-
-
-- Calculate your baseline: if your application sends 100 OTPs per minute at peak, set a global limit of 300-500 per minute (3-5x headroom for growth).
-- When the global limit is hit, send an alert to your engineering or security team immediately.
-- Consider returning a 503 Service Unavailable rather than a 429 Too Many Requests at the global level, so clients know the issue is temporary.
-
-
-
-## Resend Cooldowns
-
-Resend cooldowns are a specialised form of rate limiting applied to the "resend
-        OTP" action. When a user clicks the resend button, enforce a minimum waiting period
-        before allowing a new OTP to be generated.
-
-
-A progressive cooldown schedule works well:
-
-
-
-- First resend: 30-second cooldown
-- Second resend: 60-second cooldown
-- Third resend: 120-second cooldown
-- Fourth resend and beyond: 300-second cooldown (5 minutes)
-
-
-
-Display the countdown timer in your UI so users know when they can retry. This reduces
-        support tickets from users who repeatedly tap the resend button and also limits your SMS
-        spend.
-
-      
-```typescript
-// Progressive cooldown calculation
-function getResendCooldownMs(resendCount: number): number {
-  const cooldowns = [0, 30000, 60000, 120000, 300000];
-  const index = Math.min(resendCount, cooldowns.length - 1);
-  return cooldowns[index];
-}
-
-// Check cooldown before allowing resend
-async function canResend(otpRequestId: string): Promise<{
-  allowed: boolean;
-  waitMs: number;
-}> {
-  const request = await db.otpRequests.findOne(otpRequestId);
-  const cooldownMs = getResendCooldownMs(request.resendCount);
-  const elapsed = Date.now() - request.lastSentAt.getTime();
-
-  if (elapsed < cooldownMs) {
-    return { allowed: false, waitMs: cooldownMs - elapsed };
+app.post('/auth/otp/send', async (req, res) => {
+  const phone = String(req.body?.phone ?? '');
+  if (!/^\+91\d{10}$/.test(phone)) {
+    return res.status(400).json({ code: 'PHONE_INVALID' });
   }
 
-  return { allowed: true, waitMs: 0 };
-}
-```
+  const slot = await takeSlot([
+    { name: 'number', key: `otp:number:30s:${phone}`, windowMs: MINUTE / 2, max: 1 },
+    { name: 'number', key: `otp:number:5m:${phone}`, windowMs: 5 * MINUTE, max: 3 },
+    { name: 'number', key: `otp:number:1h:${phone}`, windowMs: 60 * MINUTE, max: 5 },
+    { name: 'number', key: `otp:number:24h:${phone}`, windowMs: 24 * 60 * MINUTE, max: 10 },
+    { name: 'ip', key: `otp:ip:10m:${req.ip}`, windowMs: 10 * MINUTE, max: 20 },
+    { name: 'global', key: 'otp:global:1m', windowMs: MINUTE, max: 400 },
+  ]);
 
+  if (!slot.allowed) {
+    const seconds = Math.ceil(slot.retryAfterMs / 1000);
+    console.warn('OTP send refused by the %s limit for %d s', slot.limit, seconds);
+    res.set('Retry-After', String(seconds));
+    // The global ceiling is our problem, not the caller's: answer 503 and alert.
+    const status = slot.limit === 'global' ? 503 : 429;
+    return res.status(status).json({ code: 'TOO_MANY_OTP_REQUESTS', retryAfter: seconds });
+  }
 
-## Responding to Rate-Limited Requests
-
-How you respond to rate-limited requests matters for both security and user experience.
-
-
-For API responses, follow these conventions:
-
-
-
-- Return HTTP `429 Too Many Requests` with a `Retry-After` header indicating how many seconds the client should wait.
-- Include `X-RateLimit-Remaining` and `X-RateLimit-Reset` headers so well-behaved clients can self-throttle.
-- Do not reveal which specific limit was hit (per-phone vs per-IP). A generic "Rate limit exceeded" message prevents attackers from probing your thresholds.
-
-
-      
-```
-// Express/NestJS rate limit response
-if (!rateLimitResult.allowed) {
-  res.set('Retry-After', Math.ceil(rateLimitResult.retryAfterMs / 1000));
-  res.set('X-RateLimit-Remaining', '0');
-  return res.status(429).json({
-    success: false,
-    error: 'Too many requests. Please try again later.',
+  // Every counter had room. Send one OTP; the API generates the code.
+  const response = await fetch(`${API}/otp/send`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-API-Key': process.env.STARTMESSAGING_API_KEY,
+      'X-Idempotency-Key': randomUUID(),
+    },
+    body: JSON.stringify({ phoneNumber: phone }),
+    signal: AbortSignal.timeout(15_000),
   });
-}
+  const result = await response.json();
+
+  if (response.ok) {
+    // Keep data.requestId on the server, against this login attempt, for POST /otp/verify.
+    return res.status(201).json({ code: 'OTP_SENT', expiresAt: result.data.expiresAt });
+  }
+  if (response.status === 400 && result.error?.code === 'RATE_LIMIT_EXCEEDED') {
+    // The API's own cap (3 OTPs to one number in 5 minutes) fired first.
+    res.set('Retry-After', '300');
+    return res.status(429).json({ code: 'TOO_MANY_OTP_REQUESTS', retryAfter: 300 });
+  }
+  if (response.status === 429) {
+    // Our servers called the API too fast (200 requests in 10 seconds). Pass the wait on.
+    res.set('Retry-After', response.headers.get('retry-after') ?? '10');
+    return res.status(503).json({ code: 'OTP_SEND_BUSY' });
+  }
+  console.error('OTP send failed:', response.status, result.error?.code);
+  return res.status(502).json({ code: 'OTP_SEND_FAILED' });
+});
+
+app.listen(Number(process.env.PORT ?? 3001));
 ```
 
+Both files pass `node --check`. They were run on 24 December 2026 with Node.js 26.4, Express 5.3, ioredis 6.2 and a local Valkey 9.1, with `STARTMESSAGING_API_URL` pointed at a local stub that returns the documented responses, not at the live API. Fifty parallel calls against a maximum of 3 allowed exactly 3. A second send to one number answered `429` with `Retry-After: 30`. After 20 sends from one address, the next number from that address was refused by the per-IP counter.
 
-For the user-facing experience, show a clear message with a countdown timer.
-        Avoid vague error messages like "Something went wrong" which lead users to retry
-        even more aggressively.
+The script has two limits of its own. Each score is `Date.now()` on whichever app server took the request, so servers whose clocks disagree shift each other's windows by that difference. Reading the time inside the script with `redis.call('TIME')` gives every request one clock, and Redis has allowed that in a script that writes since version 5.0. The script also names six keys in one `EVAL`. Redis Cluster runs a multi-key script only when all its keys belong to the same hash slot, so on a cluster this call is refused with a `CROSSSLOT` error. Give the keys one hash tag, for example `{otp}:number:5m:` followed by the number, because only the text inside the braces is hashed (Redis scripting and cluster documentation, read on 25 December 2026).
 
+Two limits of the route are deliberate. It makes one attempt, so a timeout surfaces as an error; retrying safely needs one [idempotency key](/blog/idempotency-keys-otp) reused across attempts. And a slot stays spent when the send fails, which stops a send that keeps failing from being hammered.
 
-## StartMessaging Built-in Protection
+## Resend cooldowns
 
-[StartMessaging](/features) includes rate limiting as a core platform
-        feature. When you call the `/otp/send` endpoint, the following protections are
-        applied automatically:
+A resend cooldown is the per-number limit seen from the Resend button: a minimum wait before the same number can be sent another code. The 30-second counter in the route above is the simplest form. A progressive schedule is kinder to real users and harder on scripts:
 
+- After the first code: wait 30 seconds.
+- After the second: wait 60 seconds.
+- After the third: wait 120 seconds, and until the 5-minute window ends, since the cap of 3 has been reached.
 
+Enforce the wait on the server and show it as a countdown, so users know when they can ask again and stop tapping. A timer that lives only in the button resets on refresh and does nothing against a direct call to your route. The full build, with a Redis `SET NX EX` cooldown, an unlock time issued by the server and a React countdown, is in our [OTP resend timer tutorial](/blog/otp-resend-cooldown-implementation).
 
-- **Per-phone rate limits** of 3 OTPs per number every 5 minutes; further sends return `429 Too Many Requests`.
-- **Per-IP rate limits** with CGNAT-aware thresholds to avoid false positives on mobile networks.
-- **Account-wide throughput limits** of 20 requests per second (1,200 per minute), with higher limits available on request.
-- **Automatic SMS pumping detection** that identifies suspicious patterns (random number sequences, high-rate international numbers) and blocks them before delivery.
+Keep a resend apart from a retry. A resend is the user asking for a new code. A retry is your code repeating one request after a timeout, and without an idempotency key it sends a second SMS and uses a second slot of the number's allowance. That bug has its own runbook: [duplicate OTPs](/blog/duplicate-otp-issue-fix).
 
+## Responding to rate-limited requests
 
+Return `429 Too Many Requests` from your own endpoint and say how long to wait. [RFC 6585](https://www.rfc-editor.org/rfc/rfc6585#section-4), which defines the status, says the response "MAY include a Retry-After header indicating how long to wait before making a new request".
 
-This means you can focus on building your application logic and let StartMessaging handle the
-        rate limiting infrastructure. Combined with 
-        [OTP security best practices](/blog/otp-security-best-practices) like
-        hashed codes and attempt limiting, you get comprehensive protection at 
-        [Rs 0.25 per OTP](/pricing).
+- Send `Retry-After` in seconds and repeat the figure in the JSON body, so a mobile client can draw the countdown without parsing headers.
+- Do not tell an anonymous caller which counter fired, per number or per IP. One generic code, as in the route above, gives an attacker nothing to tune against. Log the real reason on the server.
+- Show the user a clear message with the time. A vague "Something went wrong" makes people retry harder. [NIST SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html) (revision 4, read on 24 December 2026) gives the same advice in its usability section: for rate limiting, "inform users how long they have to wait until the next attempt".
+- Offer another way in when the wait is long, such as email or an authenticator app. One design is in our [SMS OTP and email fallback architecture](/blog/sms-otp-email-fallback-architecture).
 
+Do not assume the limit you receive from a provider is a `429`: our own per-number limit answers `400`. The exact error strings from seven platforms, and what each one means, are in our runbook for [OTP rate limit errors](/blog/otp-rate-limit-error-fix).
 
-## Implementation Checklist
+## What the StartMessaging API already enforces
 
-Review your OTP system against this checklist:
+The [StartMessaging](/features) SMS OTP API applies these limits on its side, so you do not have to build them. The values are from the [SMS OTP API reference](/docs/sms/send-sms).
 
+| Limit | Value | What the API returns |
+|---|---|---|
+| OTPs to one mobile number | 3 in 5 minutes | `400` with `error.code` `RATE_LIMIT_EXCEEDED` |
+| `POST /otp/send` | 200 requests in 10 seconds | `429` with `error.code` `RATE_LIMIT_EXCEEDED` and a `Retry-After` header |
+| `POST /otp/verify` | 200 requests in 10 seconds | `429` |
+| All endpoints together | 1,200 requests a minute per IP | `429` |
+| Tries per code | 3 | `400 OTP_ATTEMPTS_EXCEEDED` on verify |
+| Code validity | 5 minutes | `410 OTP_EXPIRED` on verify |
 
+Three details decide how you code against the table:
 
-- Per-phone number rate limit is enforced (max 3 sends per 10 minutes)
-- Per-IP address rate limit is enforced (max 20 sends per 10 minutes)
-- Global rate limit is set with 3-5x headroom above peak traffic
-- Sliding window algorithm is used (not fixed windows)
-- Resend cooldowns are progressive (30s, 60s, 120s, 300s)
-- 429 responses include Retry-After headers
-- Rate limit hit alerts are configured for the engineering team
-- IP-based limits account for mobile carrier CGNAT
-- Client UI shows countdown timers when rate-limited
-- Rate limit counters use Redis or equivalent in-memory store (not database queries)
+1. **One error code, two statuses.** `RATE_LIMIT_EXCEEDED` with `400` means this number must wait, and a retry is pointless. The same code with `429` means your servers are calling too fast, and a retry after `Retry-After` is correct. Branch on the status as well as the code.
+2. **A replay does not count.** A repeat of the same request with the same idempotency key within 24 hours returns the first response, sends no SMS and does not count toward the per-number limit.
+3. **The per-IP limit counts your server.** The API is called from your backend, so the address it sees is your server's, not your user's. It cannot tell your users apart.
 
+That leaves four jobs with you: the resend wait (the reference suggests 30 to 60 seconds), hourly and daily caps per number, limits per user IP address and per device, and a global ceiling with an alert. The API's per-number cap still allows 36 codes an hour to one number, and it does nothing about a script that never repeats a number.
 
+If your real traffic needs more than the published request rate, our API limits page says a higher limit is available on request. Each delivered OTP costs [₹0.25](/pricing), charged when the operator confirms delivery, so every refused request is also one you did not pay for.
 
-For the complete picture on OTP security, read our guides on 
-        [preventing OTP fraud and SMS pumping](/blog/prevent-otp-fraud) and 
-        [OTP security best practices](/blog/otp-security-best-practices).
+## Implementation checklist
 
+Review your own send route against this list before it meets real traffic.
+
+| Check | Target |
+|---|---|
+| Per-number limit | 1 send in 30 seconds, 3 in 5 minutes, 5 an hour, 10 a day |
+| Per-IP limit | 20 sends in 10 minutes, sized for your largest shared network, with the client address read from a trusted proxy |
+| Global ceiling | 3 to 5 times your peak minute, answering `503`, with an alert |
+| Algorithm | Sliding window, with the check and the write in one atomic step |
+| Storage | Redis or another in-memory store, not a database query per request |
+| Refusals | `429` with `Retry-After`, one generic code, the real reason in your logs |
+| Resend | A server-side wait of 30, 60 and 120 seconds, shown as a countdown |
+| Provider limits | `400 RATE_LIMIT_EXCEEDED` handled as "wait", `429` as "slow down" |
+
+Rate limiting is one part of a [complete OTP verification flow](/blog/otp-verification-flow). For the rest of the defences, hashed codes and attempt limits among them, read our [OTP security best practices](/blog/otp-security-best-practices).
+
+## Frequently Asked Questions
+
+**Q: How many OTP requests should one phone number be allowed?**
+
+A: Start with 1 send in 30 seconds, 3 in 5 minutes, 5 in an hour and 10 in 24 hours. Three in 5 minutes covers a send and two resends, and it is the figure the StartMessaging API enforces. The hourly and daily caps matter because 3 every 5 minutes is still 864 codes a day.
+
+**Q: Should my OTP endpoint return HTTP 429 when a limit is hit?**
+
+A: Yes, from your own endpoint, with a `Retry-After` header so the app can show a countdown. Use `503` for a global ceiling, because that is your service protecting itself. Do not assume a provider does the same: StartMessaging answers its per-number limit with `400 RATE_LIMIT_EXCEEDED` and keeps `429` for the request rate.
+
+**Q: Is a per-number limit enough to stop SMS pumping?**
+
+A: No. A script that requests a code for a different number each time never repeats a number, so a per-number counter never fills. Add a per-IP limit, a CAPTCHA in front of the send and a global ceiling with an alert.
+
+**Q: Why use a sliding window instead of a fixed window for OTP limits?**
+
+A: A fixed window resets on the clock, so a client can use its full allowance just before the reset and again just after, doubling the limit for a moment. A sliding window counts the requests in the period that ends now, so the rule holds at every instant.
+
+**Q: Does StartMessaging rate limit OTP requests for me?**
+
+A: Partly. The API refuses a fourth OTP to one number inside 5 minutes and limits request rates to 200 in 10 seconds on send and verify, and 1,200 a minute per IP. It sees your server's address, not your users', so limits per user IP, daily caps and the resend wait remain yours.
+
+---
+
+Put the per-number and per-IP counters in front of your send route first, then add the global ceiling and its alert. To see the API's own limits answer on your key, [create a StartMessaging account](https://app.startmessaging.com/register).

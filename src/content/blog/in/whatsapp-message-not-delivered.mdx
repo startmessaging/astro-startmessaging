@@ -1,0 +1,279 @@
+---
+title: "WhatsApp API Message Not Delivered: Fix It by Error Code"
+description: "WhatsApp API message not delivered? Read the status and Meta's error code: causes and fixes for 131026, 131049, 131047, 131050 and 130472, in Meta's own words."
+publishedAt: "2027-01-13"
+updatedAt: "2027-01-13"
+category: "guides"
+country: "in"
+author: "Madhav Dadhich"
+keywords:
+  - "whatsapp api message not delivered"
+  - "whatsapp business api message sent but not delivered"
+  - "whatsapp api error 131026"
+  - "whatsapp error 131049"
+  - "whatsapp error 131047"
+  - "whatsapp template not delivered"
+  - "whatsapp message status webhook failed"
+  - "whatsapp error 130472"
+  - "whatsapp error 131050"
+relatedSlugs:
+  - "whatsapp-api-error-131042-payment-issue"
+  - "whatsapp-business-api-messaging-limits-india"
+  - "whatsapp-broadcast-without-ban-quality-rating"
+  - "whatsapp-opt-out-stop-keyword-consent-india"
+featured: false
+summary: "A WhatsApp API message that was sent but not delivered either failed with a Meta error code or is stuck at sent. Code 131026 means the number cannot receive it, 131049 means Meta held back a marketing template (wait 24 hours) and 131047 is a closed 24-hour window (send a template). With no code, Meta often will not say why."
+---
+
+The send call returned a message ID, the status reads sent, and the customer says nothing arrived.
+
+A WhatsApp API message not delivered to the customer is in one of two states. Failed: the status carries a Meta error code naming the cause, such as 131026 (the number cannot receive it), 131049 (Meta held back a marketing template) or 131047 (the 24-hour window closed). Or stuck at `sent`: no code, and Meta often will not disclose why.
+
+The fix follows the code: correct the number for 131026, wait at least 24 hours for 131049, send an approved template for 131047. With no code, first test a phone you know is online. This runbook is for Indian businesses that call the Cloud API directly or send through a [WhatsApp CRM](/whatsapp) such as StartMessaging. Its decision table maps status plus code to cause and fix, and Meta's words are quoted from its own pages, read on 24 December 2026.
+
+## Quick diagnosis: what do the status and the error code tell you?
+
+Find your row in the table below: the status of the message, plus Meta's error code when there is one, gives the cause and the next step.
+
+Meta's [status webhook reference](https://developers.facebook.com/documentation/business-messaging/whatsapp/webhooks/reference/messages/status) defines the four statuses that matter here. `sent` means the message "was successfully sent from our servers" (one tick in the app). `delivered` means it reached the user's device (two ticks). `read` means it was displayed in an open chat. `failed` means a "failure to send or deliver the message", and it is the only status that carries an `errors` array.
+
+| Status you see | Code | Cause | What to do |
+|---|---|---|---|
+| `sent`, for minutes or hours | None | The phone is off or offline. Meta keeps trying for 30 days, or 10 minutes for an authentication template | Wait, and test with a phone you know is online |
+| `sent`, and it never changes | None | Meta may not say. Its list: the user stayed offline past the 30 days, blocked your number, or is in a restricted country | Reach the customer another way. Do not resend in a loop |
+| `failed` | 131026 | Not a WhatsApp number, terms not accepted, or an old app version | Check the number and its country code, then ask the customer to message you |
+| `failed` | 131049 | Meta held back a marketing template: the per-user marketing limit or, until March 2027, template quality or a max price | Wait at least 24 hours before resending, and check the template's quality |
+| `failed` | 131050 | The customer turned off your marketing messages inside WhatsApp | Do not retry marketing to them |
+| `failed` | 130472 | The customer is in Meta's marketing experiment group | Resending returns the same error. Ask them to message you |
+| `failed` | 131047 | A free-form message sent more than 24 hours after the customer last wrote | Send an approved template |
+| `failed` | 131042 | A payment problem on your own Meta account | Billing, not delivery. See the 131042 section below |
+| `failed` | 131048 or 131056 | A spam restriction on your number, or too many messages to one person too quickly | Slow down, and check the number's quality rating |
+| `delivered` and `failed` for one message | Any | The customer uses several devices and one did not get it | Treat it as delivered |
+| `read` with no `delivered` | None | Delivered and read at the same moment | Treat it as delivered |
+
+The last two rows are Meta's own notes. Its [support page](https://developers.facebook.com/documentation/business-messaging/whatsapp/support) says "Any message that triggers a delivered status messages webhook has been delivered to at least one of the user's devices". The status reference says that when a message is delivered and read at once, the delivered webhook "is not sent because it's implied that the message was delivered since it was read".
+
+### What Meta sends on the status webhook
+
+If you call the Cloud API directly, a successful send response settles nothing about delivery. Meta's send messages page says the response "only indicates that the API successfully accepted your request". Its error codes page adds that "The API can accept a message that later fails" and tells you to match the `id` in the send response to the `id` in the status webhook.
+
+The status arrives on the `messages` webhook, at `entry[].changes[].value.statuses[]`. Below is the example Meta's reference prints for a failed message, cut down to the `statuses` array. The message ID and the phone number are Meta's sample values, not a real send.
+
+```json
+{
+  "statuses": [
+    {
+      "id": "wamid.HBgLMTY1MDM4Nzk0MzkVAgARGBI0QUQ2MjA4NEYyRkExNjMyREUA",
+      "status": "failed",
+      "timestamp": "1751142888",
+      "recipient_id": "16505551234",
+      "errors": [
+        {
+          "code": 131049,
+          "title": "This message was not delivered to maintain healthy ecosystem engagement.",
+          "message": "This message was not delivered to maintain healthy ecosystem engagement.",
+          "error_data": {
+            "details": "In order to maintain a healthy ecosystem engagement, the message failed to be delivered."
+          },
+          "href": "/documentation/business-messaging/whatsapp/support/error-codes"
+        }
+      ]
+    }
+  ]
+}
+```
+
+Read three things from it. The `errors` array appears only on a failure. The `code` is the field to branch on: Meta recommends building error handling around `code` and `details`, and says titles "will eventually be deprecated". And a failed status can lag: Meta says there can be "a minor delay" before the webhook arrives, so allow a short buffer before you call a message lost.
+
+### How the same failure reads on StartMessaging
+
+Through StartMessaging you do not parse Meta's payload. A `201` from `POST /api/v1/messages` means WhatsApp accepted the message, and the `id` in that response is what you look up. The lookup needs no webhook, only a key with the `messages:read` scope:
+
+```bash
+curl https://waba-api.startmessaging.com/api/v1/messages/3f6c2a1e-8b1d-4c53-9e7a-2b5d8f0c4a11 \
+  -H "Authorization: Bearer sm_live_your_api_key"
+```
+
+The response is described under [Get a message](/docs/whatsapp/send-message#get-a-message) in our docs. Its `status` is one of `queued`, `sent`, `delivered`, `read` or `failed`. On a failure, `failureCode` holds Meta's own number and `failureReason` its explanation. Our docs also define `message.sent`, `message.delivered`, `message.read` and `message.failed` webhook events that carry the same two fields; the lookup works without them.
+
+Some refusals never reach that stage, because Meta refuses them on the send call itself. Our [errors and limits page](/docs/whatsapp/errors-and-limits) maps those to named errors:
+
+| Meta code | Answer on the send call |
+|---|---|
+| 131026, 131049 | `422 MESSAGE_UNDELIVERABLE` |
+| 131050 | `422 CONTACT_OPTED_OUT` |
+| 131047 | `403 MESSAGE_WINDOW_CLOSED` |
+| 131042 | `402 META_PAYMENT_REQUIRED` |
+| 130429, 131048, 131056, 131064 | `429 PHONE_DAILY_LIMIT_REACHED` |
+
+One limit of that table: on the send call 131026 and 131049 both come back as `422 MESSAGE_UNDELIVERABLE`, and our docs put Meta's number in `details.metaCode` only on `MESSAGE_REJECTED`. The answer alone does not say which of the two it was. The template's category is the only tell: 131049 applies to marketing templates, so anything else is 131026, while a marketing template can be either.
+
+A code the table does not name, such as 130472, follows one of two documented rules. A final refusal on the send call is `422 MESSAGE_REJECTED` with Meta's number in `details.metaCode`. A failure Meta reports later is a `failed` status with Meta's number in `failureCode`. Either way, branch on Meta's number.
+
+## Is it one number or the whole list?
+
+Sort the failure by its spread before you study any one code: one number, part of a marketing list, or every send. Each spread has a short list of causes, and three checks place you.
+
+1. **Read one failed message.** Take one message ID and read its status and code with the lookup above.
+2. **Count failures by code.** In a StartMessaging campaign report (Team plan and above), "Why messages failed" lists Meta's reasons, most common first, and "Didn't go through" separates messages refused at send, failed after sending and never confirmed by Meta. If you integrate directly, group your stored status webhooks by error code.
+3. **Send one approved utility template to your own phone.** Use a phone that is online and on a current WhatsApp version. Meta scopes the per-user limit and the experiment to marketing templates, so a utility template takes both out of the test.
+
+| What fails | Where the cause is | Codes to expect |
+|---|---|---|
+| One number, whatever you send | That customer's number, app or settings | 131026, or `sent` with no code |
+| Part of a marketing list, while utility templates arrive | Meta's per-user marketing controls, or the template's quality. Not your number or billing | 131049, 131050, 130472 |
+| Free-form replies only, while templates arrive | The 24-hour window | 131047 |
+| Every send, your own phone included | Your account, number or template, or a Meta incident | 131042, 131031, 368, 131048, 132015 |
+
+For the last row, work down this order. Check Meta's status page (`metastatus.com/whatsapp-business-api`). Check the account's currency: Meta's pricing page says that as of 1 January 2027 it "will no longer deliver the messages of non-INR Messaging accounts" of eligible customers in India, and it names no error code for that, so the [INR billing migration guide](/blog/whatsapp-inr-billing-migration-india) is the place to confirm it. Check the messaging limit, which starts at 250 unique customers in a moving 24 hours for a new business portfolio; the [messaging limits guide](/blog/whatsapp-business-api-messaging-limits-india) explains it, and StartMessaging answers `429 PHONE_DAILY_LIMIT_REACHED` when a WhatsApp-side limit is hit. On an account connected in the last few days, go back through the [account setup guide](/blog/create-whatsapp-business-api-account-india), because a step missed there affects every send.
+
+Fix one code, then test again. Meta's support page says the Cloud API runs several checks whose order "may change", so "you might receive different error codes for the same API request, depending on which validation fails first".
+
+## What does each error code mean, and what do you do?
+
+Each code names one kind of cause: 131026 the recipient's number, 131049 a marketing template Meta held back, 131050 and 130472 two other marketing-only controls, 131047 the 24-hour window and 131042 billing. Below, each has Meta's exact wording, a way to confirm it and what to do. The order runs from the code that can hit any message, to the codes that hit only marketing templates, to the one that hits only free-form replies. That is an order by how widely each applies, not a count of failures: we have no published numbers by cause. The quoted lines are from Meta's [error codes page](https://developers.facebook.com/documentation/business-messaging/whatsapp/support/error-codes), which shows 18 December 2026 as its last update.
+
+### 131026: the number cannot receive the message
+
+Meta's text for 131026 is "Unable to deliver message." It then says the reasons "can include" three things:
+
+- "The recipient phone number is not a WhatsApp phone number."
+- "Recipient has not accepted the new Terms of Service and Privacy Policy."
+- "Recipient using an old WhatsApp version", with the minimum versions listed: 2.21.15.15 on Android and 2.21.170.4 on iOS.
+
+Two causes are missing from that entry, and both matter. A user in the marketing experiment group gets code 130472, covered below. Meta names no code for a customer's block: its support page lists the block among scenarios where a message appears as sent but not delivered. Code 130403 is the reverse case, where your business blocked the user.
+
+**Confirm.** Start with the number itself. Meta's send messages page says that when the plus sign is left out, your business number's country code is put in front of the customer's number, which "can result in undelivered or misdelivered messages". Its example is a business in India: a US customer stored as (631) 555-1234 is sent to as +916315551234. On StartMessaging, send `to` in full international format such as `+919876543210`; a bare national number is read in your workspace's country.
+
+If the number is right, ask the customer over a call or an SMS to send your business number a WhatsApp message. That is Meta's own first step: "Confirm that they can actually send a message to your WhatsApp Business phone number." If their message arrives, the number is on WhatsApp, and their message opens a 24-hour window in which you can reply. Meta's other two steps are for the customer: accept the latest Terms of Service (its support page gives the link `https://wa.me/tos/20210210`) and update WhatsApp.
+
+**Fix.** Correct the number, or stop sending to it. Do not resend unchanged: our docs say a `422` is replayed for the same `Idempotency-Key`, so the stored refusal comes back and nothing is sent. Send the corrected number as a new message with a new key. A StartMessaging campaign does part of this for you: it skips numbers Meta reported as unable to receive WhatsApp messages in the last 30 days.
+
+For login codes, a number that is not on WhatsApp cannot receive a WhatsApp OTP, so the flow needs a second channel. The [WhatsApp OTP guide](/blog/whatsapp-otp-india-developer-guide-authentication-template-sms-fallback) shows the SMS backup.
+
+### 131049: Meta held back a marketing template
+
+Meta's text for 131049 is `This message was not delivered to maintain healthy ecosystem engagement.` Its explanation: "The marketing message was not delivered at this time to support a healthy messaging experience. Try sending at a later time. Retrying does not guarantee delivery."
+
+The rule behind it is on Meta's per-user limits page, last updated 17 June 2026: "WhatsApp may limit the number of marketing template messages a WhatsApp user receives from any business in a given period of time when they are less likely to be receptive and engage with those messages". Meta says it decides from several factors, including that person's recent read rate for marketing messages and how many messages are sitting in their inbox. It publishes no number, and the limit moves with the person's behaviour.
+
+The code does not prove the limit, though. Meta's own entry hedges: wait 24 hours "If you do receive this error code and suspect it is due to the limit". And its March 2027 note, quoted below, says 131066 will be returned "instead of 131049" for template quality and max price failures, which means that until then those arrive as 131049 too. So a 131049 can describe that customer's inbox or your template, and the code does not say which.
+
+**Confirm.** The template's category is marketing, the failures are spread through the list and not tied to one number, and utility templates to the same people, such as order updates, still arrive. To weigh the template itself, read its quality rating in WhatsApp Manager, where the Manage templates panel shows it for each approved template.
+
+**What to do.** Meta's guidance is specific:
+
+- **Wait at least 24 hours** before resending a marketing template to a user who hit the limit.
+- **Do not loop.** If an account resends several times inside 24 hours, "further delivery attempts to these users may be unavailable for up to 24 hours and error code 131049 will be returned". Other users are not affected.
+- **Keep retries out of your delivery rate.** Meta's own arithmetic: if 20 of 100 messages fail on the limit, are retried and fail again, that is 80 delivered out of 120 attempts, about 67%, against a true rate of 80%.
+- **Earn a reply.** A reply opens a customer service window, and Meta says "Marketing messages sent within this window do not count towards the limit."
+
+On StartMessaging a campaign handles the wait. When Meta refuses a message with "try later", the campaign tries that recipient again by itself when Meta allows, even after it has completed, and the report shows those recipients as waiting to retry. For a single API send, schedule your own retry no sooner than 24 hours later, with a new `Idempotency-Key`, because the first answer is stored and replayed for the same key for 24 hours. The same Meta page carries one more marketing-only rule: WhatsApp "does not currently deliver marketing template messages to WhatsApp users with United States phone numbers", and a StartMessaging campaign skips those numbers.
+
+**From March 2027: error 131066.** Meta's error codes page says: "Starting March 2027, 131066 will be returned instead of 131049 when marketing messages are not delivered to a user due to template quality or, for max price templates, price." It adds that 131049 "will continue to indicate that a message was not delivered to support a healthy messaging experience". Meta gives the month and no day. From March the split is practical: 131049 will mean wait, and 131066 will mean the template or its max price needs work. Meta's note on the new code says raising template quality (reads, clicks and other user responses) improves the chances, and that "Changes do not guarantee delivery". Add 131066 to your error handling beside 131049 before March; our [list of dated 2027 changes](/blog/whatsapp-business-api-india-what-changes) tracks it.
+
+### 131050 and 130472: two more marketing-only refusals
+
+Both codes apply only to marketing templates, like 131049, and neither is fixed by waiting.
+
+**131050** reads: "Unable to deliver the message. This recipient has chosen to stop receiving marketing messages on WhatsApp from your business." Meta's instruction is "Do not retry sending messages to this user as they will not be received." On StartMessaging a marketing send to such a person answers `422 CONTACT_OPTED_OUT`, marketing campaigns skip them for 90 days, and they still receive utility and authentication templates. The [opt-out guide](/blog/whatsapp-opt-out-stop-keyword-consent-india) explains how this switch differs from a STOP reply.
+
+**130472** reads: "Message was not sent as part of an experiment." Meta's experiments page explains that "A very small percentage of WhatsApp users do not receive marketing template messages from any business" unless a customer service window or a free entry point window is open between that user and the business. WhatsApp "does not send your message and does not bill you for it", resending "will result in the same error", and "no exceptions or opt-outs are available". The only route Meta offers is to contact the person some other way and ask them to message you, then send inside the open window.
+
+### 131047: the 24-hour window is closed
+
+Meta's text for 131047 is "More than 24 hours have passed since the recipient last replied to the sender number." Its fix is one line: "Send the recipient a template message instead."
+
+The clock belongs to the customer. Meta's send messages page says: "When a WhatsApp user messages you or calls you, a 24-hour timer called a customer service window starts", and each new message or call from them resets it to 24 hours. Your own replies do not reset it. Outside the window, only an approved template is delivered.
+
+**Confirm.** The failed message is free-form (text, media or interactive), not a template, and the customer's last message is more than 24 hours old. On StartMessaging you normally see this on the send call, not later: the API refuses with `403 MESSAGE_WINDOW_CLOSED`, and `GET /api/v1/conversations` reports `windowOpen` for each conversation, computed at the moment you read it.
+
+**Fix.** Send an approved template, then return to free-form messages once the customer replies. On StartMessaging use a new `Idempotency-Key` for that later message: a `403` is stored and replayed for the same key for 24 hours. For a support team the lasting fix is to answer inside the window; the [shared team inbox guide](/blog/whatsapp-shared-team-inbox-setup-guide) covers assignment and the window countdown. One caveat sits on Meta's page as a known issue: "In rare cases, you may receive a message from a WhatsApp user but be unable to respond within the customer service window." Meta names no code for that issue. A reply that fails with 131047 minutes after the customer wrote may be it, which is our reading and not Meta's statement, and it is worth reporting.
+
+### 131042: a payment problem
+
+Meta's text for 131042 is "There was an error related to your payment method." That is billing on your own Meta account, not delivery, and the [error 131042 runbook](/blog/whatsapp-api-error-131042-payment-issue) covers it.
+
+## Why does a message stay at sent with no error code?
+
+Because Meta is still trying to deliver it, or has stopped trying and may not say why.
+
+Meta's send messages page sets the holding time, which it calls time-to-live: 30 days for every message except authentication templates, which get 10 minutes by default. During that time the platform keeps retrying delivery. After it the message is dropped, and Meta's instruction is: "If you do not receive a status messages webhook with status set to delivered before the TTL is exceeded, assume the message was dropped."
+
+Meta's support page is plain about what you will not learn: "The following scenarios can cause a message to appear as sent but not delivered. For many of these reasons, we will not disclose the underlying cause of the error, because of privacy and policy reasons." It names three:
+
+- "The WhatsApp user did not come online during the 30-day window where we hold messages for offline customers."
+- "The customer has blocked the business phone number, or another business phone number owned by the business."
+- "The customer is in a restricted or sanctioned country." Meta lists Cuba, Iran, North Korea, Syria and three sanctioned regions of Ukraine.
+
+Meta documents no field or code that tells you a customer blocked you. What it suggests is to ask the person, over a non-WhatsApp channel, to check that they can message your number and that none of your numbers is in their blocked list, under Settings > Privacy in the app.
+
+Two practical rules follow. First, give each kind of message its own deadline. An OTP that has not arrived while the login screen is still open has failed for that user, whatever Meta's holding time allows, so switch channel; a delivery update can wait for hours. Second, if you call the Cloud API directly, read `message_status` in the send response. Meta's pacing pages say a value of `held_for_quality_assessment` means the message is held while Meta gathers feedback on the template, and that held messages can later be dropped with a `failed` status. In a StartMessaging campaign report, the funnel shows how many messages Meta is still holding, and "never confirmed by Meta" has its own line.
+
+## How do you tell it is fixed?
+
+Send one approved template to a phone you know is online, then read its status: `delivered` or `read` means the path from your account to a handset works.
+
+| What `GET /api/v1/messages/{id}` returns | What it means |
+|---|---|
+| `status` is `delivered` or `read` | Working. `read` counts, because Meta may skip the delivered status when both happen at once |
+| `status` is `failed` with the same `failureCode` | Not fixed. Go back to that code's section |
+| `status` is `failed` with a different `failureCode` | The first cause is cleared and another check now fails. Look up the new code |
+| `status` stays `sent` on your own online phone | Not a recipient problem. Treat it as account-level and contact support |
+
+What counts as fixed differs by code. For 131026 it is the customer's own message reaching you, followed by a reply of yours that shows `delivered`. For 131047 it is a delivered template, then `windowOpen` turning true when the customer answers. For 131049 there is no instant proof: the test is the next send to those people, at least 24 hours later, with retries kept out of the delivery rate.
+
+## How do you stop it recurring?
+
+Three things you control decide how often these codes return: the quality of your opt-in list, the category of each template and how hard you retry.
+
+- **Collect numbers with the country code, from the person who owns them.** Meta's advice is to "include both the plus sign and country calling code". A number stored without its country code can be sent to the wrong country, as Meta's India example shows.
+- **Message only people who opted in.** Meta's send messages page says you can only message users "who have opted in", and it rates your quality from the past seven days of "blocks, reports, mutes, archives" and the reasons users give when they block you. The [quality rating guide](/blog/whatsapp-broadcast-without-ban-quality-rating) covers recovery.
+- **Put each message in its true category.** The per-user limit, the marketing switch and the experiment apply to marketing templates. An order update sent as a marketing template inherits all three, so send it as utility. The reverse does not work: Meta reviews categories and can move a utility template that reads as promotion to marketing.
+- **Pace marketing.** The StartMessaging campaign builder warns when a marketing campaign went out in the last 48 hours, and its pre-launch check shows what will stop or limit a campaign before it sends. Leave failed marketing sends to the campaign's own retries.
+- **Branch on the code, and store it.** Keep `failureCode` against every message and watch each code's share per send. Retry only what our docs mark as retryable, each with the same `Idempotency-Key`: a `429` after `Retry-After`, a 5xx, and a `409 IDEMPOTENCY_KEY_IN_USE`. Any other 4xx "fails the same way until the request, the plan or the account changes".
+- **Give time-critical messages a second channel.** Authentication templates are held for 10 minutes by default, so an undelivered WhatsApp OTP needs an SMS behind it.
+
+## When should you contact Meta support, and what do you send?
+
+Contact support when an approved template does not reach your own online phone, or when one code hits every recipient and the checks above find nothing wrong with the account.
+
+Do not open a ticket for 131049, 131050 or 130472. They are Meta's rules working as designed, and for the experiment Meta says outright that "no exceptions or opt-outs are available".
+
+Who to contact depends on how you connect. Meta's support page offers developer support to every platform developer and Direct Support tickets to enterprise developers such as partners, with an initial response "within 24 hours on business days". It also says: "if you are an end-client of a Solution Partner or managed partner, contact your Solution Partner or managed partner for support directly." Look at Meta's status page before you write.
+
+Send:
+
+1. The ID of one failed message and the time it was sent.
+2. The error code and its `details` text, plus the trace ID (`error.fbtrace_id`) if the refusal came on the API call.
+3. The phone number ID (WhatsApp Manager, Phone numbers), the Messaging account ID (Meta Business Suite, Settings > Accounts > Messaging accounts) and the app ID.
+4. The recipient's country, and whether one number or every number fails.
+5. What you have ruled out: the test to your own phone, the number format, the 24-hour window.
+
+Meta's page adds: "Never share access tokens or app secrets." If you write to our support, quote the `meta.requestId` of the send call and the message `id`. Your recent requests are also listed in the dashboard under Developers, Logs (the last 500 requests from the past 7 days).
+
+## Frequently Asked Questions
+
+**Q: Why is my WhatsApp Business API message sent but not delivered?**
+
+A: A status of sent means only that the message left Meta's servers. Until a delivered or read status arrives, the phone may be off or offline, and Meta keeps trying for 30 days (10 minutes for an authentication template). Meta's support page also lists a block and a restricted country among scenarios that appear as sent but not delivered, and says that for many of them it will not disclose the cause.
+
+**Q: Does WhatsApp error 131026 mean the customer blocked my number?**
+
+A: Meta's entry for 131026 does not mention a block. It lists a number that is not on WhatsApp, terms the user has not accepted and an old app version. Meta names no code for a customer's block: its support page lists it among scenarios where a message appears as sent but not delivered. Ask the customer over another channel to message your number and to check their blocked list.
+
+**Q: How long should I wait before resending after error 131049?**
+
+A: At least 24 hours, which is Meta's own figure. Resending several times inside 24 hours can make delivery to those users unavailable for up to 24 hours, and Meta says retrying does not guarantee delivery. A StartMessaging campaign retries these recipients by itself when Meta allows.
+
+**Q: Am I charged for a WhatsApp message that was not delivered?**
+
+A: No. Meta's pricing page says "Businesses are only charged when a message is delivered. Meta does not charge for messages sent." For the experiment code 130472, Meta says it does not send the message and does not bill you for it. StartMessaging adds no per-message fee: Meta bills your own WhatsApp Business Account.
+
+**Q: What is WhatsApp error 131066?**
+
+A: A code that Meta's error codes page says will be returned from March 2027 in place of 131049 when a marketing message is not delivered because of template quality or, for max price templates, price. Until then those failures arrive as 131049, which stays in use for the per-user marketing limit. Meta gives the month only. Treat 131066 as a reason to improve the template, not to retry.
+
+---
+
+If an approved template reaches your own phone but not one customer's, stop debugging your integration and ask that customer to message you; if it does not reach your own phone, send support the IDs above. To send on your own WhatsApp Business Account, with Meta billing you directly and no per-message fee from us, connect your number at [StartMessaging](https://waba.startmessaging.com).

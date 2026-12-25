@@ -1,8 +1,8 @@
 ---
-title: "OTP Not Delivered in India? Developer Debugging Guide (2026)"
-description: "Is your OTP not delivered in India? Use this 2026 developer guide to debug DLT template mismatches, grey routes, carrier blocks, and spam filtering issues."
+title: "OTP Not Delivered in India? Developer Debugging Guide (2027)"
+description: "OTP not delivered in India? Run five checks in order: send response, message status, failure reason, delivery time and verify answer. Each rules causes out."
 publishedAt: "2026-06-29"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: "guides"
 country: "in"
 author: "StartMessaging Team"
@@ -12,421 +12,305 @@ keywords:
   - "otp delivery failure india debug"
   - "why otp not received india"
   - "dlt template mismatch otp india"
-  - "grey route sms india problems"
-  - "otp delivery webhook india"
+  - "otp sent but not delivered"
+  - "otp delivery status api"
   - "sms delivered but otp not received india"
-  - "android otp blocked india"
   - "dnd sms otp india blocked"
 relatedSlugs:
   - "sms-otp-slow-delivery-fix-india"
   - "queue-based-otp-delivery-bullmq-redis-india"
   - "sms-pumping-fraud-india-otp-detection-prevention"
-image: "/blog/images/otp-sms-delivery-failure-india-debugging-guide-2026.webp"
+  - "firebase-otp-not-received-india"
 featured: false
+summary: "To debug an SMS OTP that did not arrive, read five things in order: the send response, the message status, the failure reason, the delivery time and the verify response. An error answer means that call sent no SMS, failed clears the handset, and delivered clears everything before the handset."
 ---
 
-It is 11:30 PM on a Friday, and Rohan is watching the sign-up conversion dashboard for his startup, RupeeFlow, plummet from 82% to 41%. The on-call Slack channel is flooded with customer alerts: the SMS verification code is simply not arriving. If you are a developer in India, this scenario is a familiar nightmare when a critical **otp not delivered india** issue breaks your onboarding flow. What makes this problem painful is its silent nature—your API logs show HTTP 200 OK, but your users see nothing.
+When an OTP is not delivered in India, debug it with five checks in a fixed order: the send response, the message `status`, the `failureReason`, the gap between `createdAt` and `deliveredAt`, and the verify response. Each answer rules out a group of causes, so one failed attempt takes at most five API readings to place.
 
-This troubleshooting guide is built for developers who need to diagnose and resolve SMS OTP delivery failures in production immediately. We examine the mechanics of Indian carrier networks, explain [TRAI](/blog/trai-sms-rules-india) regulations, show how to read delivery status responses, and provide a framework to isolate exactly where your OTP is getting lost in transit.
+This runbook is for the developer holding a "no code arrived" report. Our other troubleshooting posts each fix one cause; this one adds the order of the checks and what each API answer rules out, so you know which of those posts to open. The examples use the StartMessaging [SMS OTP API](/otp-api), where a good send answers `201` and delivery is read by polling `GET /messages/:id`. With another provider, read the same five things from its send response and its delivery report. If you send on your own DLT registration, a rejected header, template or telemarketer chain is one more cause, and it has its own section.
 
----
+## Quick diagnosis: what does each API answer rule out?
 
-## Why OTP Failure Is Different From Ordinary SMS Failure
+An error answer to the send rules out everything after your server, `failed` rules out the handset, and `delivered` rules out everything before the handset. Find the answer you have in the first column.
 
-Ordinary SMS delivery failures are straightforward. If you send a bulk marketing message and it fails, the gateway usually rejects it with a clear API error code, or the delivery receipt indicates an invalid number. OTP failures, however, are dynamic and harder to detect because they often fail silently after your gateway reports success. 
+| The API says | Ruled out | Still possible | Go to |
+|---|---|---|---|
+| `POST /otp/send` answered an error with an `error.code` | Operator, route and handset: that call sent no SMS | Your request, key, account, wallet or a limit; `error.code` names it | Check 1 |
+| `POST /otp/send` gave no answer: a timeout or a dropped connection | Nothing: you cannot tell whether the SMS went | Everything, until you repeat the request with the same idempotency key | Check 1 |
+| `201` with the header `Idempotent-Replayed: true` | A new SMS: this is an earlier response returned again | A Resend button that reuses the first idempotency key | Check 1 |
+| `status` is `initiated` or `queued` | Nothing yet | The message is still being prepared | Check 2 |
+| `status` is `sent` | Your request, key, wallet and limits | No final report from the operator: a queue on its side, or a phone that is off the network | Check 2 |
+| `status` is `failed` | Spam folder, second SIM, autofill, a mistyped code: nothing reached the phone | Whatever `failureReason` says | Check 3 |
+| `delivered`, within 5 minutes of `createdAt` | Your request, the route and the operator | The handset: a spam or blocked folder, another SIM, a mistyped number | Check 4 |
+| `delivered`, more than 5 minutes after `createdAt` | Your request and your account | Delay on the operator's side, or a phone that was unreachable; the code had expired | Check 4 |
+| Verify answers `OTP_INVALID`, `OTP_EXPIRED` or `NOT_FOUND` | Total loss: some code reached the user, though not always the newest one or in time | An older code, a code that arrived after it expired, or the wrong id stored | Check 5 |
 
-To resolve these errors, you must understand the distinction between hard failures and soft failures in your SMS pipeline.
+Two things are missing from the table on purpose. The SMS OTP API has no delivery webhook to wait for, and DND is not a cause. Both are explained below.
 
-### The Invisible Failure Anomaly
+## The five checks, in order
 
-When a backend service calls an [SMS gateway](/blog/what-is-sms-gateway), the gateway performs basic validation (checking API keys, credits, and formatting) and returns a standard HTTP `200 OK` response. This success status does not guarantee delivery to the handset; it only indicates that the gateway accepted the message. 
+Take one failed attempt, find it in your logs by phone number and time, and run the checks from the top; stop at the first one that names a cause. Before you start, count who is affected, because the scope tells you where to look first. The table is reasoning from what each check covers, not a measurement.
 
-From this point, the message goes through operator-level DLT filtering, routing switches, and local handset filters. If a message is scrubbed by an operator's filter, it is dropped silently. The gateway reports success, and your database marks the transaction as complete, yet the user never receives the verification code.
+| Who is failing | Where to look first | Why |
+|---|---|---|
+| One user, or a few with nothing in common | Checks 2 to 4 | Most logins work, so your request is sound; the difference is one phone, SIM or number |
+| Every user, from the same minute | Check 1 | One thing changed for everyone: the key, the IP allow list, KYC, the wallet or a limit |
+| Users on one operator | Check 2 or 3, then the route | Your request is the same for every operator; see [OTPs failing on Jio, Airtel or Vi](/blog/otp-failing-jio-airtel-vi) |
+| Users abroad, or foreign numbers | Check 1 or 2 | A non-Indian number is refused at send, and a `+91` SIM off the network never reports delivery; see [international OTPs not delivering](/blog/international-otp-not-delivering) |
 
-### Hard Failures vs. Soft Failures
+### Check 1: did the send call answer `201` with a `messageId`?
 
-The first step in diagnosing why your **sms otp failed india** is to separate hard errors from soft errors:
+If it answered an error, that call sent no SMS and nothing after your server is involved. If it gave no answer at all, you do not know yet, and the last rows of the table below say what to do. This is the `201 Created` response from the [SMS OTP API reference](/docs/sms/send-sms):
 
-*   **Hard Failures (Visible in Logs):** These occur before the message leaves your provider. The API returns an explicit error code (e.g., `400 Bad Request` for invalid E.164 formatting, `403 Forbidden` for exhausted wallet credits, or `429 Too Many Requests` due to [rate-limiting](/blog/otp-rate-limiting-guide)). These are easily caught using standard application try-catch blocks.
-*   **Soft Failures (Invisible in Logs):** The message successfully exits your gateway but gets blocked downstream. This includes template mismatches at the operator level, routing delays on congested lines, silent spam filtering by Android OEM skins, or propagation delays on recently ported numbers. These failures do not return immediate errors to your API request.
+```json
+{
+  "success": true,
+  "statusCode": 201,
+  "requestId": "req_fe3d7ab51f4a40be",
+  "timestamp": "2026-12-22T10:56:59.898Z",
+  "data": {
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "expiresAt": "2026-12-22T11:01:59.894Z",
+    "attemptsLeft": 3,
+    "messageId": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+    "status": "sent",
+    "phoneNumber": "+919876543210",
+    "createdAt": "2026-12-22T10:56:59.894Z"
+  }
+}
+```
 
-### The True Cost of OTP Drop-off
+Store three fields from it. `data.messageId` is what `GET /messages/:id` takes. `data.requestId` is the OTP request, the id that `POST /otp/verify` takes. `data.status` is `sent`, which the reference defines as handed to the operator. The `requestId` at the top level identifies the HTTP call and is the one to quote to support. The code itself is never in the response: leave out `variables` and the platform generates the 6-digit code.
 
-A raw 3% failure rate on general transactional messages might seem acceptable, but a 3% failure rate on OTP delivery is critical. OTP flows trigger at points of peak user intent: during account registration, checkout validation, or high-value payment authentication. 
+An error status is the answer to the ticket, and `error.code` names it. The two `409` rows and the last row are about idempotency keys and unanswered calls.
 
-If a user fails to receive an OTP within 30 seconds, abandonment rates spike. Indian consumer data shows that a 3% OTP failure rate on signups typically results in an 8% to 15% drop in conversion rates. If users trigger multiple resend requests, your SMS costs double while your funnel performance degrades.
+| Response | Meaning in the reference | Who it hits |
+|---|---|---|
+| `400 VALIDATION_ERROR` | The number is not an Indian mobile in `+91` format, or `variables` was sent without a 4 to 6 digit `otp` | Every request of that shape; a foreign number always |
+| `400 INSUFFICIENT_BALANCE` | The wallet holds less than the price of one OTP | Everyone, from one moment |
+| `400 RATE_LIMIT_EXCEEDED` | More than 3 OTPs to this number in 5 minutes | One number |
+| `400 OTP_SEND_FAILED` | The SMS could not be sent. You are not charged | That attempt; a failed send frees its idempotency key |
+| `401 UNAUTHORIZED` | Missing or invalid API key, or a request from an IP outside the key's allow list | Everyone who uses that key, for example after a deploy or a change of server address |
+| `403 FORBIDDEN` | Mobile verification or KYC is not finished | Everyone on a new account |
+| `409 IDEMPOTENCY_CONFLICT` | The idempotency key was already used for a different number or code | Requests whose key is not unique to one OTP |
+| `409 IDEMPOTENCY_IN_PROGRESS` | A request with this key is still running, so its SMS may still go out. Retry in a few seconds with the same key | A retry sent before the first call finished |
+| `429 RATE_LIMIT_EXCEEDED` | More than 200 requests in 10 seconds. Wait for `Retry-After` | Whoever sent during the burst |
+| No answer: a timeout or a dropped connection | You cannot tell whether the SMS went. Repeat the request with the same `X-Idempotency-Key`, never a new one: if the first call worked, you get its response again and no second SMS | Any single attempt |
 
----
+The same `error.code` arrives with `400` and with `429`, and the two need opposite handling; [fixing OTP rate limit errors](/blog/otp-rate-limit-error-fix) covers both.
 
-## The Seven Root Causes of OTP Failure in India
+Two answers look like success and still send nothing new. A `201` carrying the header `Idempotent-Replayed: true` is the first response returned again: the reference says a repeat of the same key and request within 24 hours sends no SMS. That is right for a retry and wrong for a Resend button, which needs a new key; the key rules are in [duplicate OTP fixes](/blog/duplicate-otp-issue-fix). And a screen that says "code sent" without reading the response status hides every row of the table above from the user.
 
-If your API dashboard indicates success but users complain about missing messages, one of these seven root causes is likely responsible.
+A `201` rules out the request format, the key, KYC, the wallet and the limits. It does not tell you whether the SMS arrived.
 
-### Cause 1: DLT Template Mismatch (Most Common)
+### Check 2: what is the message's status now?
 
-Under the Telecom Regulatory Authority of India (TRAI) guidelines, every business sending transactional SMS messages in India must register their [Principal Entity](/blog/peid-registration-india) ID (PE-ID), Header (Sender ID), and message templates on a Distributed Ledger Technology (DLT) platform.
-
-At runtime, the carrier's DLT scrubber verifies that the outgoing text matches the registered template character-for-character. This match includes spaces, punctuation marks, line breaks, and variable placeholders (typically formatted as `{#var#}`). 
-
-If your backend code generates a string with an extra space, a misplaced period, or if the content inside a template variable deviates from the approved parameters, the operator's DLT filter will block the message. The API call returns a successful status, but the operator drops the message, and the handset receives nothing.
-
-**How to Diagnose:** Use a testing endpoint to output the exact string sent to the API. Compare it character-for-character using a string diff tool against your approved template on the DLT portal (e.g., Vilpower, PingConnect, or Jio DLT). Common issues include:
-*   Using double spaces instead of single spaces.
-*   Adding a trailing newline character at the end of the text.
-*   Passing variables that exceed the registered length limits (typically 30 characters per variable placeholder).
-
-**The Fix:** Update your code to construct the string template exactly as approved. If you want to bypass the complexity of DLT template registration, use a service like StartMessaging that routes OTPs via pre-approved system templates, resolving this issue without manual registration.
-
-### Cause 2: Wrong Route Type (Transactional vs. Promotional)
-
-Carriers categorize SMS routes into distinct lanes, each subject to different rules and cost structures:
-
-| Route Type | Purpose | DND Delivery | Sending Window | Cost |
-| :--- | :--- | :--- | :--- | :--- |
-| **Transactional** | Dynamic OTPs only (banking/auth) | Allowed 24/7 | No restrictions | Higher |
-| **Service Implicit** | Important alerts, shipping updates | Allowed 24/7 | No restrictions | Standard |
-| **Service Explicit** | Opt-in promotional notifications | Blocked for DND | Restricted | Standard |
-| **Promotional** | Unsolicited marketing materials | Blocked for DND | 9:00 AM – 9:00 PM | Lower |
-
-If your provider incorrectly routes your OTP over a promotional route, or if your Sender ID is classified under the promotional category, any message sent to a user on the National Customer Preference Register (NCPR/DND) is blocked. Promotional routes also experience queuing during peak hours, and messages are dropped outside the allowed 9:00 AM to 9:00 PM window.
-
-**How to Diagnose:** Review your failed delivery records. If you observe that delivery failures correlate with phone numbers registered on the DND registry, your messages are likely traveling over a promotional or service-explicit route.
-
-**The Fix:** Verify your sender configurations in your provider's dashboard. Ensure your OTPs use transactional or service-implicit routes and that your Sender ID matches your approved DLT header.
-
-### Cause 3: Grey Routes and Aggregator Chains
-
-To offer lower prices, some aggregators use grey routes to deliver SMS traffic. A grey route operates by forwarding the SMS across multiple countries or hopping through several unregulated intermediary networks before returning to an Indian carrier.
-
-These multi-hop chains introduce issues:
-1.  **High Latency:** Every hop adds delay, causing OTPs to arrive after the user's login session has timed out.
-2.  **No DLT Compliance:** As carriers enforce stricter scrubbing rules on national links, grey route messages that bypass these checks are dropped by Indian operators.
-3.  **Low Delivery Rates:** These routing links can fail without warning when carriers block unapproved gateways.
-
-**How to Diagnose:** Measure the latency between when you send the OTP and when you receive the Delivery Receipt (DLR). If your p50 delivery time exceeds 8 seconds, or your p95 latency is over 30 seconds, your messages are likely traveling over a multi-hop grey route.
-
-**The Fix:** Move your traffic to an API provider that uses direct, single-hop SMPP connections to tier-1 Indian telecommunication networks like Jio, Airtel, Vi, and BSNL.
-
-### Cause 4: Number Portability Propagation Gap
-
-India has a high rate of Mobile Number Portability (MNP) activity. When a subscriber ports their number from one operator to another (for example, switching from Vi to Airtel to get a better data plan), the global routing databases must update their records.
-
-There is a propagation gap of 24 to 72 hours where routing tables at various intermediate SMS gateways remain out of sync. During this period, an SMS sent to the ported number is routed to the old operator network. Since that operator no longer serves the subscriber, the message is dropped.
-
-**How to Diagnose:** If you observe that OTP failures are concentrated on numbers that have recently changed networks, it points to a database update delay.
-
-**The Fix:** Implement a retry mechanism with a 60-second cooldown that allows the user to request a resend. If the primary SMS fails to arrive, configure your backend to fall back to WhatsApp or a voice call verification code.
-
-### Cause 5: Android OEM Spam Filtering
-
-Even if a carrier delivers the SMS to the handset, the user might not see it. Major Android device manufacturers in India—including Xiaomi (MIUI/HyperOS), OPPO (ColorOS), Realme UI, and Vivo (FuntouchOS), which make up more than 50% of the active market—use built-in spam filters that scan incoming SMS messages.
-
-If the algorithm flags your sender ID or text pattern, it moves the message to a hidden \"Spam & Blocked\" folder. The phone does not ring or display a notification badge, leaving the user to assume the OTP was never sent.
-
-**How to Diagnose:** This failure pattern shows as \"Delivered\" in your gateway's Delivery Status report, but the user reports that they did not receive it. It is common on devices running customized Android operating systems.
-
-**The Fix:** Avoid using generic, unverified Sender IDs. Use a clear, registered Sender ID (such as `STARTM` for StartMessaging). On your user interface, add a note below the input field: *\"If you do not see the OTP within 30 seconds, please check your SMS spam folder.\"*
-
-### Cause 6: DND Misclassification
-
-Under TRAI rules, transactional OTPs are exempt from DND blocks. However, this exemption depends on correct classification by the operator's filter. 
-
-If your templates are registered under the wrong category on your DLT platform (such as registering an authentication OTP under \"Service Explicit\" instead of \"Service Implicit\" or \"Transactional\"), carriers will block the message for users who have opted out of commercial communications.
-
-**How to Diagnose:** Check the delivery status of affected messages (`GET /messages/:id`). If the gateway returns error codes indicating DND blocks for transactional messages, check the classification of the template in your DLT portal.
-
-**The Fix:** Log into your DLT portal and verify that all templates containing OTP variables are registered under the **Service Implicit** or **Transactional** category.
-
-### Cause 7: Peak-Hour Operator Throttling
-
-During major events—such as salary days, festive sales (like Flipkart's Big Billion Days or Amazon's Great Indian Festival), Diwali, or IPL cricket finals—carrier infrastructures experience significant traffic spikes.
-
-To maintain network stability, Indian operators apply throttling limits on their SMS gateways. If your gateway hits these limits, messages are placed in queues, causing delivery delays of several minutes.
-
-**How to Diagnose:** Analyze your delivery logs. A sudden increase in p95 latency that correlates with high-traffic calendar events points to operator-level congestion.
-
-**The Fix:** Implement a queue-based sending system (using tools like BullMQ and Redis) to manage peak traffic. Ensure your system respects rate limits and queues outgoing requests rather than sending them all at once.
-
----
-
-## Building an OTP Delivery Monitor in Node.js
-
-Relying on manual dashboard checks to find delivery issues means you only discover problems after users complain. To monitor delivery performance in real time, you should track every send automatically.
-
-This Node.js application uses Express to send OTPs through StartMessaging, poll each message's status with `GET /messages/:id`, track p50 and p95 delivery latency in memory, translate operator error codes, and trigger a fallback flow if an SMS is not delivered within 30 seconds.
-
-### The Express Delivery Monitor
-
-First, initialize a new Node.js project and install Express:
+Ask for it with the `messageId`. There are no delivery webhooks on the SMS OTP API, so a status reaches you only when you ask.
 
 ```bash
-npm install express dotenv
+curl https://api.startmessaging.com/messages/9fce002c-1519-422e-bff0-843a27dd3f0d \
+  -H "X-API-Key: sm_live_your_api_key_here"
 ```
 
-Create a file named `server.js` and add the following code to send OTPs, poll their delivery status, and track performance metrics:
+The response carries `status`, `failureReason`, `createdAt` and `deliveredAt`, and each status clears a different part of the path.
+
+| `status` | Meaning in the reference | What it rules out |
+|---|---|---|
+| `initiated`, `queued` | Being prepared | Nothing yet; ask again in a few seconds |
+| `sent` | Handed to the operator | Your request, key, wallet and limits |
+| `delivered` | Reached the phone. This is when you are charged | Your side, the route and the operator |
+| `failed` | Not delivered; `failureReason` says why. Not charged | Every handset-side story: nothing reached the phone |
+
+The script below makes that lookup for one message and prints which branch you are on. It is plain `fetch` with no dependencies.
 
 ```javascript
-// server.js
-import express from 'express';
-import dotenv from 'dotenv';
-import { randomInt } from 'node:crypto';
+// trace-otp.mjs
+// Usage: node --env-file=.env trace-otp.mjs <messageId>
+// Reads one message's delivery status and prints what that answer rules out.
+const BASE = process.env.STARTMESSAGING_BASE_URL ?? 'https://api.startmessaging.com';
+const CODE_VALID_SECONDS = 300; // API reference: a code is valid for 5 minutes
 
-dotenv.config();
-
-const app = express();
-app.use(express.json());
-
-// In-memory store for tracking sent OTPs and calculating latency
-const otpTracker = new Map();
-const latencyHistory = [];
-const LIMIT_LATENCY_METRICS = 1000; // Limit history size to prevent memory leaks
-
-// Helper function to calculate percentiles
-function getPercentile(arr, percentile) {
-  if (arr.length === 0) return 0;
-  const sorted = [...arr].sort((a, b) => a - b);
-  const index = Math.ceil((percentile / 100) * sorted.length) - 1;
-  return sorted[index];
+const messageId = process.argv[2];
+if (!messageId) {
+  console.error('usage: node --env-file=.env trace-otp.mjs <messageId>');
+  process.exit(2);
 }
 
-// Translate standard GSM error codes to developer-friendly diagnostic descriptions
-function translateGsmErrorCode(code) {
-  const codeNum = parseInt(code, 10);
-  switch (codeNum) {
-    case 1:
-      return 'Unassigned/Unallocated Number (The number does not exist)';
-    case 8:
-      return 'Absent Subscriber (Phone is switched off, out of coverage, or SIM is deactivated)';
-    case 27:
-      return 'Destination Out of Service / Barred (Carrier block, operator routing failure)';
-    case 29:
-      return 'Facility Rejected / DND Blocked (User is registered on DND and route was promotional)';
-    case 111:
-      return 'Protocol Error / DLT Verification Failed (Template mismatch at carrier scrubber)';
-    default:
-      return `Unknown Operator Code: ${code}`;
-  }
-}
-
-const SM_BASE = 'https://api.startmessaging.com';
-const SM_HEADERS = {
-  'Content-Type': 'application/json',
-  'X-API-Key': process.env.STARTMESSAGING_API_KEY
-};
-const POLL_INTERVAL_MS = 2000;
-const FALLBACK_AFTER_MS = 30000; // 30-second fallback window
-
-// Send an OTP: your backend generates the code, StartMessaging delivers it
-app.post('/api/send-otp', async (req, res) => {
-  const { phoneNumber } = req.body;
-  
-  if (!phoneNumber) {
-    return res.status(400).json({ success: false, error: 'Phone number is required' });
-  }
-
-  try {
-    const otp = randomInt(100000, 1000000).toString();
-
-    const response = await fetch(`${SM_BASE}/otp/send`, {
-      method: 'POST',
-      headers: SM_HEADERS,
-      body: JSON.stringify({ phoneNumber, variables: { otp } })
-    });
-
-    if (!response.ok) {
-      const errPayload = await response.json();
-      throw new Error(errPayload.error?.message || 'Gateway connection error');
-    }
-
-    // 201 -> data.otpRequestId (for /otp/verify) and data.messageId (for delivery status)
-    const { data } = await response.json();
-    const { otpRequestId, messageId } = data;
-
-    // Track the message sent time and start polling its delivery status
-    otpTracker.set(messageId, {
-      phoneNumber,
-      otpRequestId,
-      sentAt: Date.now(),
-      status: data.status // "queued"
-    });
-    pollDeliveryStatus(messageId);
-
-    // The client only needs otpRequestId to submit the code to your verify endpoint
-    return res.json({ success: true, otpRequestId });
-  } catch (error) {
-    return res.status(500).json({ success: false, error: error.message });
-  }
+const response = await fetch(`${BASE}/messages/${encodeURIComponent(messageId)}`, {
+  headers: { 'X-API-Key': process.env.STARTMESSAGING_API_KEY },
+  signal: AbortSignal.timeout(10_000),
 });
+const result = await response.json().catch(() => null);
 
-// Poll GET /messages/:id until the message is delivered, fails, or the fallback window passes
-async function pollDeliveryStatus(messageId) {
-  const record = otpTracker.get(messageId);
-  if (!record) return;
-
-  let data;
-  try {
-    const response = await fetch(`${SM_BASE}/messages/${messageId}`, { headers: SM_HEADERS });
-    ({ data } = await response.json());
-  } catch (error) {
-    console.warn(`[Status] Poll failed for ${messageId}: ${error.message}`);
-  }
-
-  const elapsed = Date.now() - record.sentAt;
-
-  if (data?.status === 'delivered') {
-    record.status = 'delivered';
-    const deliveredAt = data.deliveredAt ? new Date(data.deliveredAt).getTime() : Date.now();
-
-    // Log the delivery latency
-    const deliveryLatencySec = (deliveredAt - record.sentAt) / 1000;
-    latencyHistory.push(deliveryLatencySec);
-    
-    if (latencyHistory.length > LIMIT_LATENCY_METRICS) {
-      latencyHistory.shift();
-    }
-
-    const p50 = getPercentile(latencyHistory, 50).toFixed(2);
-    const p95 = getPercentile(latencyHistory, 95).toFixed(2);
-
-    console.log(`[Delivered] OTP ${messageId} delivered in ${deliveryLatencySec}s. Real-time p50: ${p50}s | p95: ${p95}s`);
-    
-    if (p95 > 15) {
-      console.warn(`[ALERT] High latency detected. p95 delivery time is currently ${p95}s. Route degraded.`);
-    }
-
-    otpTracker.delete(messageId);
-    return;
-  }
-
-  if (data?.status === 'failed') {
-    record.status = 'failed';
-    
-    // If the error carries a numeric operator code, translate it; otherwise log it as-is
-    const explanation = /^\d+$/.test(String(data.error)) ? translateGsmErrorCode(data.error) : data.error;
-    console.error(`[Failed] OTP ${messageId} failed. Reason: ${explanation}`);
-    
-    // Trigger immediate fallback since delivery failed
-    return triggerFallbackRoute(messageId);
-  }
-
-  // Still initiated / queued / sent
-  if (elapsed >= FALLBACK_AFTER_MS) {
-    return triggerFallbackRoute(messageId);
-  }
-  setTimeout(() => pollDeliveryStatus(messageId), POLL_INTERVAL_MS);
+if (!response.ok || !result?.data) {
+  // The lookup itself failed. That says nothing about delivery.
+  console.log(`lookup failed: HTTP ${response.status} ${result?.error?.code ?? ''}`.trim());
+  process.exit(1);
 }
 
-// Trigger fallback delivery via an alternative channel like WhatsApp
-async function triggerFallbackRoute(messageId) {
-  const record = otpTracker.get(messageId);
-  if (!record || record.status === 'delivered') return;
+const { status, failureReason, createdAt, deliveredAt } = result.data;
+const secondsBetween = (from, to) => Math.round((Date.parse(to) - Date.parse(from)) / 1000);
 
-  console.log(`[Fallback] SMS delivery failed or timed out for ${record.phoneNumber}. Routing to fallback channel.`);
-
-  try {
-    // Send the code with a WhatsApp authentication template through
-    // StartMessaging's WhatsApp API (a separate API and key from SMS OTP).
-    const fallbackResponse = await fetch('https://waba-api.startmessaging.com/api/v1/messages', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${process.env.SM_WHATSAPP_API_KEY}`,
-        'Content-Type': 'application/json',
-        'Idempotency-Key': `otp-fallback-${messageId}`
-      },
-      body: JSON.stringify({
-        to: record.phoneNumber,
-        type: 'template',
-        template: {
-          name: 'login_otp', // your approved authentication template
-          language: 'en_US',
-          parameters: [{ text: '582910' }] // Example code: the code goes once, in parameters
-        },
-        clientReference: `otp-${messageId}`
-      })
-    });
-
-    if (fallbackResponse.ok) {
-      console.log(`[Fallback Success] Fallback message dispatched to ${record.phoneNumber} via WhatsApp.`);
-      record.status = 'fallback_routed';
-    } else {
-      console.error(`[Fallback Failure] WhatsApp backup route returned status ${fallbackResponse.status}`);
-    }
-  } catch (error) {
-    console.error(`[Fallback Error] Failed to execute fallback route: ${error.message}`);
-  } finally {
-    otpTracker.delete(messageId);
+console.log(`status: ${status}`);
+switch (status) {
+  case 'delivered': {
+    const took = secondsBetween(createdAt, deliveredAt);
+    console.log(`delivered ${took} s after the send`);
+    console.log(
+      took > CODE_VALID_SECONDS
+        ? 'ruled out: your request, your account. The code reached the phone after it expired.'
+        : 'ruled out: your request, your account, the route, the operator. Look at the handset, then at verify.',
+    );
+    break;
   }
+  case 'failed':
+    console.log(`failureReason: ${failureReason}`);
+    console.log('ruled out: spam folder, autofill, a wrong code. Nothing reached the phone, and nothing was charged.');
+    break;
+  case 'sent':
+    console.log(`no final report ${secondsBetween(createdAt, new Date().toISOString())} s after the send`);
+    console.log('ruled out: your request, key and wallet. Still open: the operator, or a phone that is off the network.');
+    break;
+  default:
+    // initiated or queued: still being prepared
+    console.log('not handed to the operator yet. Ask again in a few seconds.');
 }
-
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-    console.log(`Delivery monitoring server is running on port ${PORT}`);
-});
 ```
 
-### Analyzing Delivery Failures
+The `--env-file` flag needs Node.js 20.6 or newer. The file passed `node --check` on Node.js 26.4.0 and was run on 25 December 2026 against a local stub that answers in the reference's response shape. It was not run against the live API. Three of the stub runs printed this:
 
-When `GET /messages/:id` returns `status: "failed"`, read the `error` field. The monitor translates standard GSM operator codes to help isolate issues:
+```text
+$ node --env-file=.env trace-otp.mjs 9fce002c-1519-422e-bff0-843a27dd3f0d
+status: delivered
+delivered 2 s after the send
+ruled out: your request, your account, the route, the operator. Look at the handset, then at verify.
 
-*   **Error Code 8 (Absent Subscriber):** Indicates the handset is unreachable. This occurs if the user's phone is switched off, out of network coverage, or if the SIM card has been deactivated. Do not retry sending via SMS immediately; wait for the user to confirm their network status.
-*   **Error Code 27 (Destination Barred):** The operator has blocked messages to this destination. This can indicate an inactive account, an expired prepaid plan, or billing issues.
-*   **Error Code 29 (Facility Rejected / DND Blocked):** The carrier blocked the message because the user is on the DND registry and the message traveled over a promotional route. Verify that your template is correctly registered as transactional on your DLT portal.
+$ node --env-file=.env trace-otp.mjs 11111111-1111-4111-8111-111111111111
+status: failed
+failureReason: Recipient is unreachable (switched off or out of coverage area).
+ruled out: spam folder, autofill, a wrong code. Nothing reached the phone, and nothing was charged.
 
----
+$ node --env-file=.env trace-otp.mjs 22222222-2222-4222-8222-222222222222
+status: sent
+no final report 241 s after the send
+ruled out: your request, key and wallet. Still open: the operator, or a phone that is off the network.
+```
 
-## The OTP Failure Prevention Checklist
+The first run used the reference's own sample message. The reason text in the second and the age in the third are values typed into the stub, not readings from real traffic.
 
-Use this checklist during your pre-launch testing and operational reviews to minimize delivery issues.
+For one ticket, this script is enough. To follow every message you need a poller with a schedule that stops: the code is in [tracking OTP delivery status](/blog/webhooks-otp-delivery-status-guide), and what polling costs against the limit of 1,200 requests a minute per IP is worked out in [polling vs webhooks](/blog/otp-delivery-status-polling-vs-webhooks).
 
-### 1. DLT Template Verification
-- [ ] **Exact Match Audit:** Verify that the strings sent by your backend match your approved DLT templates character-for-character, including spaces and punctuation.
-- [ ] **Variable Validations:** Ensure all variable injections are limited to the allowed character length (usually under 30 characters).
-- [ ] **Header Mapping:** Check that your registered Sender ID (Header) is correctly mapped to your sending account.
+**If the status stays `sent`.** The operator has accepted the message and has reported no final state. SMS is store-and-forward: 3GPP TS 23.040 (version 18.0.0, read on 25 December 2026) calls the operator's service centre "a store and forward centre for short messages", defines a validity period for which the centre keeps a message, and in clause 3.2.7 lets the network alert the centre when a phone that was not reachable can receive again. So a phone that is switched off, out of coverage, abroad without roaming or in the middle of a port leaves the message waiting. On porting, TRAI's number portability FAQ says the switch "takes place during night hours" with "no service period for a maximum period of 4 hours" (read on 25 December 2026). The API reference does not say how long a message can stay `sent`. Ask the user the handset questions in [OTP not received](/blog/otp-not-received-india), which also explains why an automatic resend does not help here.
 
-### 2. Route & Regulatory Checks
-- [ ] **Route Verification:** Confirm with your SMS provider that your traffic is routed over transactional or service-implicit lines, not promotional routes.
-- [ ] **Sender ID Warmup:** For new Sender IDs, run test sends to verify that local operators have updated their routing databases.
+### Check 3: if it failed, what does `failureReason` say?
 
-### 3. Monitoring Setup
-- [ ] **Status Polling:** Poll `GET /messages/:id` with each `messageId` to capture real-time delivery status.
-- [ ] **Latency Alerting:** Configure metrics to track p95 latency and trigger notifications if it exceeds 15 seconds.
-- [ ] **GSM Code Mapping:** Map incoming error codes to help customer support teams identify user-specific network issues.
+`failed` means the message was not delivered, and it clears the handset: no spam folder, second SIM or autofill problem can hide an SMS that never arrived. You are not charged for it.
 
-### 4. UI/UX Implementations
-- [ ] **Spam Folder Hint:** Add a micro-copy hint on your OTP verification screen reminding users to check their spam folder if they are on an Android device.
-- [ ] **Resend Cooldown:** Implement a strict 60-second countdown timer on your \"Resend OTP\" button to prevent spam and rate-limit issues.
-- [ ] **Verification Fallback:** Set up WhatsApp or voice verification as a backup channel if the primary SMS does not arrive.
+`failureReason` is a sentence written for people. It can say, for example, that the recipient is unreachable (switched off or out of coverage), that message service is barred on the number, that the phone's memory is full, that the number is not allocated or active, that the destination network was temporarily unreachable, or that the operator rejected the message. The reference does not list the values and defines no numeric operator codes, so log the string as it arrives; do not build a code table and do not branch on the wording.
 
----
+What matters is whether the reason repeats.
+
+- **One number, a reason about that number.** Unreachable, barred, invalid or memory full. Nothing on your server changes it. Tell the user what the reason says and offer another channel.
+- **Many numbers, a reason about the network.** A temporary fault or a timeout. Wait, then send a fresh OTP. If it lasts, the route is the suspect.
+- **Many numbers, the same rejection.** The message itself was refused. On StartMessaging every OTP is one fixed approved message on our registration, so there is no DLT record of yours to check: send us the `messageId` values and the reason. On your own registration, go to the DLT section below.
+
+### Check 4: if it was delivered, when and to which number?
+
+`delivered` is the operator's confirmation that the message reached a handset, and the ₹0.25 is charged at that moment. Two fields finish the diagnosis.
+
+**`deliveredAt` minus `createdAt`.** A code is valid for 5 minutes. If the gap is longer, the SMS arrived after the code had expired and verify answers `410 OTP_EXPIRED`. The cause is delay, not loss, and the causes are in [why OTP delivery is slow](/blog/otp-delivery-delay-fix). You cannot speed up an operator's queue from your server, and our API docs state no delivery time.
+
+**`phoneNumber`.** Compare it with the number the user believes they typed. One wrong digit delivers the code to a stranger, and the status is still `delivered`.
+
+If both are right, the SMS is on the phone and the user cannot see it. Ask in this order: the spam or blocked folder (what a sender can and cannot do about filtering is in [OTPs going to spam](/blog/otp-going-to-spam-fix)), then the other SIM or an eSIM line that is switched off, then whether they are waiting for the app to fill the code in. The fixed message carries no app hash, so Android's SMS Retriever API cannot match it; the SMS User Consent API is the one that works with this text.
+
+### Check 5: if a code arrived, what did verify answer?
+
+A user who says "the OTP is not working" may have a code and a rejection. `POST /otp/verify` takes `requestId` and `otpCode`; a code is valid for 5 minutes, allows 3 tries and works once.
+
+| Verify answers | What happened | What to do |
+|---|---|---|
+| `400 OTP_INVALID` | A wrong code; `error.details.attemptsLeft` says how many tries remain. After a resend, check whether it is the older code against the newer request | Ask for the code from the newest SMS, and stop accidental double sends with one idempotency key per OTP |
+| `400 OTP_ATTEMPTS_EXCEEDED` | All 3 tries were used | Send a new OTP |
+| `410 OTP_EXPIRED` | More than 5 minutes since the send | Send a new OTP, then go back to check 4 |
+| `409 OTP_ALREADY_VERIFIED` | The code was already used, for example by a form that submitted twice | Send a new OTP, and stop the form from submitting twice |
+| `404 NOT_FOUND` or `400 VALIDATION_ERROR` | The id is not an OTP request on your account, or is not a UUID | Send `data.requestId`. `data.messageId` is for the status lookup and the top-level `requestId` is for support |
+
+## What changes if you send on your own DLT registration?
+
+The five checks stay the same, and check 3 gains a cause that StartMessaging customers do not have: the originating operator refusing your header, your template or your telemarketer chain.
+
+Through our OTP API you hold no DLT record. Every OTP goes out as one approved message, `Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.`, on our registration. You cannot change the text or the sender, and there is no template of yours to validate. If you send through another provider on your own registration, three records sit between your request and the phone, and TRAI's rules make each one a gate.
+
+1. **The header.** The regulation says every access provider "shall ensure that any commercial communication using its network takes place only using registered headers" ([consolidated TCCCPR text](https://www.trai.gov.in/sites/default/files/2026-11/CR_10112026.pdf), regulation 3, read on 25 December 2026). Check on your DLT portal that the header is active and linked to the template.
+2. **The content template.** Schedule I of the same text requires that communication "takes place only using registered content template(s)". Print the exact string your code sends and compare it with the registered template: the fixed words, the punctuation and the position of each variable. The regulation does not say how a scrubber treats a stray space or a trailing newline, so remove the difference instead of reasoning about it.
+3. **The telemarketer chain.** TRAI's [Press Release 92/2024](https://www.trai.gov.in/sites/default/files/2024-12/PR_No.92of2024.pdf) says principal entities and their telemarketers were required to "declare and register their message transmission paths", and that "Effective 11th December 2024, SMS traffic sent through unregistered paths is being rejected". A new provider, or a provider that changed its downstream route, can leave your declared chain out of date.
+
+All three have one signature: the failure comes back at once, every time, with one reason, and it starts at a change (a new header, an edited template, a new provider). A failure scattered across reasons and hours is not DLT. When only one operator shows the pattern, use the per-operator query in the Jio, Airtel and Vi post linked above.
+
+A fourth record matters only for DND users: the template's category. DND itself does not block an OTP. The regulation lists "OTPs for authentication, such as app login, password reset, two-factor authentication" under service messages, and says the BLOCK PROMO preference "shall block only promotional types of Commercial Communications" and "shall not block transaction and service type". The exception is a sender's own mistake: "if promotional content is mixed with any type of Transactional or Service Message, such Message shall be treated as a Promotional Message". So a failure that follows DND numbers on every operator points at the template's category or its text, never at the user's setting. The wider rules are in our guide to [TRAI SMS rules](/blog/trai-sms-rules-india).
+
+This is informational content, not legal advice.
+
+## What do you send the provider when the checks end there?
+
+Send evidence that lets them find the message without a second email: ids, times and the exact reason. The checks end at the provider in three cases: a message stays `sent` for a phone that is on, in India and in coverage; one `failureReason` repeats across numbers; or `OTP_SEND_FAILED` keeps coming back.
+
+- The `messageId` of three to five affected messages, and the top-level `requestId` of each send call.
+- The send time of each, with the time zone.
+- The `status` now and the `failureReason` exactly as returned.
+- The scope: one number, one operator or everyone, and since when.
+- What a test handset on the same operator showed.
+- What changed on your side in the hour before, including "nothing".
+
+If the failure reached many users, write it up while the logs still exist; our [OTP outage postmortem template](/blog/otp-outage-postmortem-template) has the sections.
+
+## What answer shows the fix worked at each check?
+
+The fix worked when the check that named the cause gives the healthy answer for a fresh attempt.
+
+| The cause was found at | Evidence that it is fixed |
+|---|---|
+| Check 1 | The same request answers `201`, and that `error.code` no longer appears in your send log |
+| Check 2 | New messages to the affected numbers or operator leave `sent` and reach a final status |
+| Check 3 | The repeated `failureReason` is gone from new messages |
+| Check 4 | `deliveredAt` is within 5 minutes of `createdAt`, and the user finds the SMS |
+| Check 5 | `POST /otp/verify` returns `verified: true` for the `data.requestId` of the newest send |
+
+Then run the cold test and watch the verified ratio, both described in [OTP not received](/blog/otp-not-received-india#how-do-you-tell-it-is-fixed).
+
+## What should you log so the next report is a lookup?
+
+Keep the five readings for every attempt, so the next report is a lookup and not an investigation.
+
+1. **Store one row per attempt.** Your attempt id, the idempotency key, `data.requestId`, `data.messageId`, the send status or `error.code`, the final `status`, `failureReason`, `createdAt`, `deliveredAt` and the verify result.
+2. **Poll on a schedule that stops.** Status checks share the 1,200 requests a minute per IP with your sends and verifies, so a poller with no cap can make logins fail.
+3. **Pace resends on the server.** A timer of 30 to 60 seconds, which the reference suggests, plus a count per number keeps users under 3 in 5 minutes.
+4. **Build the second channel yourself.** Our SMS OTP API has no voice OTP, no failover to another route and no automatic WhatsApp fallback. Email is one option. A WhatsApp OTP is another, on our WhatsApp API, which is a separate product and a separate integration: your own WhatsApp Business Account, an approved authentication template, a different key, and a code that you generate and check yourself. The [WhatsApp OTP recipe](/docs/whatsapp/message-templates#whatsapp-otp-with-an-authentication-template) has the request, and your code decides when to offer it.
+5. **Take your baseline from these rows.** Our API docs state no delivery rate, so the normal share of attempts that end at each check is your own figure.
 
 ## Frequently Asked Questions
 
-### Q: My API shows the OTP was sent but the user never received it — what should I check first?
+**Q: My API says the OTP was sent but the user never received it. What do I check first?**
 
-A: Perform a character-for-character comparison of the text sent by your application against your approved DLT template. If there is any difference in punctuation, spacing, or variable placeholders, carriers will scrub the message without returning an API error. If the template matches, check if the recipient's number is registered on DND and verify that your route is classified as transactional.
+A: The message's status. `sent` means the SMS was handed to the operator, not that it arrived. Call `GET /messages/:id` with the `messageId` from the send response: `failed` gives you a `failureReason`, `delivered` moves the search to the handset, and a status still at `sent` means the operator has reported no final state yet.
 
-### Q: Does DND block OTP messages in India?
+**Q: Does a 200 or 201 response from an OTP API mean the SMS was delivered?**
 
-A: Transactional OTPs are exempt from DND restrictions under TRAI regulations. However, if your templates are registered under the promotional or service-explicit category instead of transactional or service-implicit, carriers will block them for DND-registered users.
+A: No. On StartMessaging a `201` means the request was accepted and the message has a `messageId`; its `status` in that response is `sent`. Delivery is a later fact that you read by polling `GET /messages/:id`, because the SMS OTP API has no delivery webhooks.
 
-### Q: Why do OTPs fail on Xiaomi and OPPO phones specifically?
+**Q: Does DND block OTP SMS in India?**
 
-A: These manufacturers use custom Android interfaces (MIUI/HyperOS and ColorOS) with built-in spam filters that scan incoming SMS messages. If the filter flags the sender ID, the message is moved to a hidden spam folder without triggering a notification. The message is delivered to the device, but the user does not see it.
+A: No. TRAI's regulation says the BLOCK PROMO preference blocks only promotional communication and "shall not block transaction and service type" messages, and it lists authentication OTPs under service messages. An OTP is caught only when its template is registered as promotional or its text mixes in promotional content, which is the sender's error.
 
-### Q: What is a grey route and how do I know if my provider uses one?
+**Q: What does a DLT template mismatch look like in delivery reports?**
 
-A: A grey route is an indirect route that hops across multiple intermediary or international networks before reaching the destination carrier. You can identify grey routes by tracking delivery latency. If your p50 delivery latency is regularly above 8 seconds, or your p95 latency exceeds 30 seconds, your provider is likely using grey routes.
+A: Messages fail almost at once, every time, with the same reason, starting from a change to the template, the header or the provider. It applies only when you send on your own DLT registration. Through the StartMessaging OTP API every OTP is one fixed approved message on our registration, so there is no template of yours to mismatch.
 
-### Q: How do I measure OTP delivery latency in production?
+**Q: Am I charged for an OTP that was not delivered?**
 
-A: Configure your application to record the timestamp when you call the SMS API, and use the `deliveredAt` timestamp that `GET /messages/:id` returns once the status is \"delivered\". Calculate the difference to determine latency, and compute your p50 and p95 percentiles over a rolling window.
-
-### Q: Can a number porting event cause my OTP to fail?
-
-A: Yes. When a subscriber ports their number to a new carrier, routing databases can take 24 to 72 hours to update. During this propagation gap, SMS messages sent to the number are often routed to the old carrier network and dropped.
+A: Not on StartMessaging. An OTP costs ₹0.25, charged when the operator confirms delivery, and a `failed` message is not charged. A message that is `delivered` and never read is charged, which is why the verified-to-sent ratio is worth tracking.
 
 ---
 
-Rohan updated RupeeFlow's codebase to validate approved DLT templates at the code level, implemented the Express delivery monitor to track latency, and set up a fallback to route failed SMS codes over WhatsApp. After moving their core traffic to StartMessaging's direct carrier links, RupeeFlow's OTP delivery rate stabilized at 98.7%, and Rohan's weekend alerts cleared.
-
-If you are dealing with delivery delays, template matching issues, or carrier routing failures, you can simplify your configuration. StartMessaging provides direct carrier routes and pre-approved system templates that deliver OTPs within 2 seconds at ₹0.25 per message, without the need for manual DLT portal setup. [Create a free account on StartMessaging](https://app.startmessaging.com/register) to start sending OTPs.
+Stop debugging on your side when check 1 is a clean `201` and check 2 or 3 ends at the operator for a phone that is on, in India and in coverage: only the provider can see the route, so send the evidence list above. To run the five checks on your own traffic, [create a StartMessaging account](https://app.startmessaging.com/register); KYC review comes after sign-up and usually takes 1 to 2 business days before live sending.

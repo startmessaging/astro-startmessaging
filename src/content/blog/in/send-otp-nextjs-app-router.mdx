@@ -191,12 +191,25 @@ export async function sendOtp(
   }
 }
 
-/** Checks the code the user typed. The platform compares it; we never see it. */
+const checking = new Map<string, Promise<VerifyOtpData>>();
+
+/**
+ * Checks the code the user typed. Two taps share one call, and a right answer
+ * is kept for 10 seconds, because the second tap may still be on its way.
+ */
 export function verifyOtp(
   requestId: string,
   otpCode: string,
 ): Promise<VerifyOtpData> {
-  return post<VerifyOtpData>('/otp/verify', { requestId, otpCode });
+  const id = `${requestId} ${otpCode}`;
+  let call = checking.get(id);
+  if (!call) {
+    call = post<VerifyOtpData>('/otp/verify', { requestId, otpCode });
+    checking.set(id, call);
+    const forget = () => checking.delete(id);
+    call.then(() => setTimeout(forget, 10_000), forget);
+  }
+  return call;
 }
 ```
 
@@ -220,11 +233,12 @@ export function verifyOtp(
 }
 ```
 
-`data.requestId` is the OTP request, the one you verify with. The top-level `requestId` identifies the HTTP call, for support. Three details in the client matter:
+`data.requestId` is the OTP request, the one you verify with. The top-level `requestId` identifies the HTTP call, for support. Four details in the client matter:
 
 1. **`import 'server-only'`.** If a `'use client'` file imports this module, the build stops with `'server-only' cannot be imported from a Client Component module`. Next.js handles the import itself; there is no package to install.
 2. **The retry reuses the key.** After a timeout you cannot tell whether the SMS went, so `sendOtp()` waits 2 seconds and repeats once with the same `X-Idempotency-Key`. If the first attempt went through, the API replays its response with the header `Idempotent-Replayed: true`: no second SMS, no charge, no count toward the per-number limit. The worst case is 8 + 2 + 8 = 18 seconds. `TIMEOUT`, `NETWORK_ERROR`, `CONFIG_ERROR` and `UNEXPECTED_RESPONSE` are this client's own codes, not the API's.
 3. **The error keeps the HTTP status.** `RATE_LIMIT_EXCEEDED` arrives as `400` (more than 3 OTPs to one number in 5 minutes) and as `429` (more than 200 requests in 10 seconds), and each needs its own message.
+4. **Two taps on Verify share one call.** The button is disabled while it waits, but before the page's JavaScript has loaded a visitor can tap twice, and the browser shows only the second answer. Without the shared call that was a refusal, and nobody was signed in. The answer is kept in one Node process, so behind several a second tap can still miss it.
 
 Every failure has this shape. Branch on `error.code`, because the wording of `message` can change:
 
@@ -245,7 +259,7 @@ Every failure has this shape. Branch on `error.code`, because the wording of `me
 
 ## Step 2: Send the code from a Server Action
 
-The send action validates the number, creates one idempotency key, calls `sendOtp()` and stores the returned `requestId` in an httpOnly cookie that expires when the code does. A `'use server'` file may only export async functions, so the form state gets its own file, `app/login/state.ts`:
+The send action validates the number, reads the idempotency key from a cookie, calls `sendOtp()` and stores the returned `requestId` in an httpOnly cookie that expires when the code does. A `'use server'` file may only export async functions, so the form state gets its own file, `app/login/state.ts`:
 
 ```typescript
 // app/login/state.ts
@@ -281,6 +295,13 @@ import { StartMessagingError, sendOtp, verifyOtp } from '@/lib/startmessaging';
 import type { SendState, VerifyState } from './state';
 
 const OTP_COOKIE = 'otp_request';
+const KEY_COOKIE = 'otp_key'; // proxy.ts sets the first one
+const COOKIE_OPTIONS = {
+  httpOnly: true,
+  secure: process.env.NODE_ENV === 'production',
+  sameSite: 'lax',
+  path: '/',
+} as const;
 
 /** Accepts 9876543210, 09876543210, 919876543210 or +91 98765 43210. */
 function toIndianMobile(input: string): string | null {
@@ -324,15 +345,19 @@ export async function sendOtpAction(
   }
 
   try {
-    // One key per OTP. sendOtp() reuses it on its retry. Resend gets a new key.
-    const otp = await sendOtp(phone, randomUUID());
-
+    // The key stays until a send works, so a press after a reload or a lost
+    // answer repeats the same OTP. Resend finds a new key.
     const cookieStore = await cookies();
+    const key = cookieStore.get(KEY_COOKIE)?.value ?? randomUUID();
+    let otp = await sendOtp(phone, `${key}:${phone}`);
+    if (Date.parse(otp.expiresAt) < Date.now()) {
+      // An old key replayed a code that has expired since.
+      otp = await sendOtp(phone, randomUUID());
+    }
+
+    cookieStore.set(KEY_COOKIE, randomUUID(), COOKIE_OPTIONS);
     cookieStore.set(OTP_COOKIE, otp.requestId, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
-      path: '/',
+      ...COOKIE_OPTIONS,
       expires: new Date(otp.expiresAt),
     });
 
@@ -346,7 +371,7 @@ export async function sendOtpAction(
 What each part does:
 
 - **Validation.** `toIndianMobile()` accepts the forms people type and normalises them to `+91` plus 10 digits starting with 6 to 9. Anything the API still rejects comes back as `VALIDATION_ERROR`.
-- **One key per OTP.** `randomUUID()` runs once per action call and the client reuses it for its retry. A tap on Resend is a new call, so it gets a new key and a new OTP, as the API reference asks.
+- **One key per OTP.** The key waits in a cookie until a send works. When we made it inside the action, a reload during a slow send texted two codes, and so did a second press after a lost answer. A page cannot set cookies while it renders, so `proxy.ts`, in the production section, sets the first key. A good send leaves a new one, so Resend gets a new OTP, as the API reference asks.
 - **The cookie.** Browser JavaScript never sees `requestId`, and `expires` is the API's own `expiresAt`, 5 minutes after the send. `cookies()` has been async since Next.js 15 ([Next.js `cookies` reference](https://nextjs.org/docs/app/api-reference/functions/cookies), read on 24 December 2026).
 - **`previous`.** On failure the action returns the earlier state plus an error, so a failed resend leaves the user on the code step, where the earlier code may still work.
 
@@ -523,7 +548,7 @@ The session is built from `data.phoneNumber` in that response, not from anything
 | `NOT_FOUND` | 404 | No such request on your account | "We could not find that code. Request a new one." |
 | `VALIDATION_ERROR` | 400 | `requestId` is not a UUID, or `otpCode` is not 4 to 6 digits | "Enter the 6-digit code from the SMS." |
 
-Notice what you did not build: no `otp_codes` table, no hashing, no expiry job, no attempt counter. Each code is valid for 5 minutes, allows 3 tries and works once, and the API enforces all three. There is no auth library either: the only state you hold is one cookie with a `requestId`.
+Notice what you did not build: no `otp_codes` table, no hashing, no expiry job, no attempt counter. Each code is valid for 5 minutes, allows 3 tries and works once, and the API enforces all three. There is no auth library either: the only state you hold is two cookies, one with a `requestId` and one with an idempotency key.
 
 ## Step 4: Build the two-step form with a resend timer
 
@@ -533,7 +558,12 @@ One client component shows the phone step until `sentAt` is set and the code ste
 // app/login/login-form.tsx
 'use client';
 
-import { useActionState, useEffect, useState } from 'react';
+import {
+  type ClipboardEvent,
+  useActionState,
+  useEffect,
+  useState,
+} from 'react';
 import { sendOtpAction, verifyOtpAction } from './actions';
 import { initialSendState, initialVerifyState } from './state';
 
@@ -608,6 +638,14 @@ type CodeStepProps = {
   onChangeNumber: () => void;
 };
 
+/** A pasted SMS gives up its one six-digit run. A paste with none or two changes nothing. */
+function pasteCode(event: ClipboardEvent<HTMLInputElement>) {
+  event.preventDefault();
+  const text = event.clipboardData.getData('text');
+  const runs = text.match(/(?<!\d)\d{6}(?!\d)/g) ?? [];
+  if (runs.length === 1) event.currentTarget.value = runs[0];
+}
+
 function CodeStep(props: CodeStepProps) {
   const [verifyState, verifyAction, verifying] = useActionState(
     verifyOtpAction,
@@ -628,6 +666,7 @@ function CodeStep(props: CodeStepProps) {
           autoComplete="one-time-code"
           pattern="[0-9]{6}"
           maxLength={6}
+          onPaste={pasteCode}
           autoFocus
           required
         />
@@ -653,11 +692,12 @@ function CodeStep(props: CodeStepProps) {
 }
 ```
 
-Four things make this form behave:
+Five things make this form behave:
 
 - **`key={sendState.sentAt}`.** Every successful send remounts `CodeStep`, which restarts the timer at 30 seconds, clears the last error and focuses the field. The API reference suggests a 30 to 60 second timer, because the fourth OTP to one number within 5 minutes is refused.
 - **Resend is a second form.** It posts the hidden number to the same `sendOtpAction`, so it gets validation, a new idempotency key and a new cookie.
 - **`defaultValue`.** React resets uncontrolled fields after an action, so the typed number comes back in state and survives a validation error.
+- **`onPaste`.** `maxLength` cuts a pasted SMS to its first six characters, and those can be part of a date or a phone number, so a wrong code spends a try. `pasteCode` takes the one run of exactly six digits.
 - **`autoComplete="one-time-code"`.** React renders it as `autocomplete="one-time-code"`. MDN's WebOTP page says Safari offers to fill such a field when a correctly formatted SMS arrives (read on 24 December 2026); we have not confirmed that the fixed message qualifies, so test on a real iPhone. The WebOTP API itself is out: it needs a last line such as `@example.com #123456`, and the message text cannot be changed.
 
 `app/login/page.tsx` only renders the form:
@@ -718,7 +758,7 @@ The boundary is not decoration. In a default Next.js 16 project, a page that awa
 
 ## Run it and check the result
 
-Start the dev server and log in with your own number; you are checking the SMS, the two cookies and the redirect.
+Start the dev server and log in with your own number; you are checking the SMS, the cookies and the redirect.
 
 ```bash
 npm run dev
@@ -732,7 +772,7 @@ Then work through this list:
 4. Enter the right code. You land on `/dashboard`, which says "Signed in as +919876543210".
 5. Press Log out, then open `/dashboard` again: you are sent back to `/login`.
 
-What we ran for this post, on 24 December 2026 with Next.js 16.5.3, React 19.3.1 and TypeScript 5.9.3: `tsc --noEmit`, ESLint and `next build` passed, and we drove every step above in Chrome against a local stub that returns the response shapes from the API reference. The messages and headers quoted come from that run. It did not call the live API, so no SMS was sent; step 1 is where you confirm delivery on your own number.
+What we ran for this post, on 24 December 2026 with Next.js 16.5.3, React 19.3.1 and TypeScript 5.9.3: `tsc --noEmit`, ESLint and `next build` passed, and we drove every step above in Chrome against a local stub that returns the response shapes from the API reference. The messages and headers quoted come from that run. On 25 December the three checks passed again, and SMS texts pasted into the code field in headless Chrome 156, with a date or a phone number in front, gave the right code. The same day we added a reload during a slow send, a second press after lost answers, and two taps on Verify with 240 ms of network delay, with JavaScript on and off: one SMS and one sign-in each time. No run called the live API, so no SMS was sent; step 1 is where you confirm delivery on your own number.
 
 ### Problems you will hit
 
@@ -755,7 +795,7 @@ Five things separate this from a production login: a rate limit of your own, the
 
 **CSRF and Server Actions.** Server Actions accept only POST, and Next.js compares the `Origin` header with `Host` (or `X-Forwarded-Host`) and rejects a mismatch ([Next.js data security guide](https://nextjs.org/docs/app/guides/data-security), read on 24 December 2026). Behind a reverse proxy with a different hostname, list it in `experimental.serverActions.allowedOrigins`. The `SameSite=Lax` session cookie is the second layer.
 
-**Redirect early with `proxy.ts`.** Without it, a signed-out visit to `/dashboard` answers `200` and redirects with a meta refresh tag, because the redirect fires inside a streamed `<Suspense>` boundary. Since Next.js 16.0 `middleware.ts` is named `proxy.ts` and runs on the Node.js runtime, so `parseSession()` works in it ([Next.js `proxy` reference](https://nextjs.org/docs/app/api-reference/file-conventions/proxy), read on 24 December 2026). Create it in the project root:
+**Set the first key and redirect early with `proxy.ts`.** On `/login` it sets the cookie that `sendOtpAction` reads its idempotency key from. On `/dashboard` it saves a page load: without it, a signed-out visit to `/dashboard` answers `200` and redirects with a meta refresh tag, because the redirect fires inside a streamed `<Suspense>` boundary. Since Next.js 16.0 `middleware.ts` is named `proxy.ts` and runs on the Node.js runtime, so `parseSession()` works in it ([Next.js `proxy` reference](https://nextjs.org/docs/app/api-reference/file-conventions/proxy), read on 24 December 2026). Create it in the project root:
 
 ```typescript
 // proxy.ts
@@ -763,6 +803,19 @@ import { NextResponse, type NextRequest } from 'next/server';
 import { parseSession } from '@/lib/session';
 
 export function proxy(request: NextRequest) {
+  if (request.nextUrl.pathname === '/login') {
+    const response = NextResponse.next();
+    if (!request.cookies.has('otp_key')) {
+      response.cookies.set('otp_key', crypto.randomUUID(), {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === 'production',
+        sameSite: 'lax',
+        path: '/',
+      });
+    }
+    return response;
+  }
+
   const session = parseSession(request.cookies.get('session')?.value);
   if (!session) {
     return NextResponse.redirect(new URL('/login', request.url));
@@ -770,10 +823,10 @@ export function proxy(request: NextRequest) {
   return NextResponse.next();
 }
 
-export const config = { matcher: ['/dashboard/:path*'] };
+export const config = { matcher: ['/login', '/dashboard/:path*'] };
 ```
 
-Now the same visit answers `307` before anything renders. Treat it as a fast redirect, not as the check: the same reference says to verify the session inside each Server Function, which is why the dashboard page still calls `readSession()`.
+Now a signed-out visit answers `307` before anything renders. Treat it as a fast redirect, not as the check: the same reference says to verify the session inside each Server Function, which is why the dashboard page still calls `readSession()`.
 
 **Log the outcome, never the code.** Log `error.code`, the HTTP status, `data.requestId` and `messageId`; never log `otpCode` or the form body, and mask the phone number. When a user says the SMS never came, `GET /messages/:id` with that `messageId` tells you whether it was `delivered` or `failed`; the SMS API has no delivery webhooks, so poll. One thing from our run: `next dev` prints every Server Action call with its arguments, so the phone number in the previous state showed up in the terminal. That is a dev-server feature, and `logging.serverFunctions: false` in `next.config.ts` turns it off.
 
@@ -787,7 +840,7 @@ A: Call an OTP API from a Server Action with `fetch`. One action posts the numbe
 
 **Q: Do I need a database to verify an OTP in Next.js?**
 
-A: Not for the codes. Leave `variables` out of the send request and the platform generates the 6-digit code, keeps it for 5 minutes, allows 3 tries and accepts it once, so your app stores only a `requestId` in a cookie. You still need a users table once a phone number has to map to an account.
+A: Not for the codes. Leave `variables` out of the send request and the platform generates the 6-digit code, keeps it for 5 minutes, allows 3 tries and accepts it once, so your app keeps no code, only a `requestId` in a cookie. You still need a users table once a phone number has to map to an account.
 
 **Q: Should I send the OTP from a Server Action or a Route Handler?**
 

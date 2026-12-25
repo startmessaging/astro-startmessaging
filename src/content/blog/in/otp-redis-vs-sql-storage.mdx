@@ -1,74 +1,226 @@
 ---
-title: "Storing OTPs: Redis vs SQL Database"
-description: "Redis vs SQL for OTP request data: latency, durability, audit and retention trade-offs, and a hybrid pattern that uses both in Indian production apps."
+title: "Redis vs SQL for OTP Storage: Tested With Parallel Guesses"
+description: "Redis vs SQL for OTP storage, tested: 200 parallel guesses, a crash and a full cache. Get a safe Lua check, the settings that matter and when to use both."
 publishedAt: "2026-05-18"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "otp redis"
-  - "otp database"
   - "redis vs sql otp"
-  - "otp ttl storage"
+  - "otp redis"
+  - "otp storage"
+  - "store otp in redis"
+  - "redis otp nodejs"
+  - "otp ttl redis"
+  - "redis lua otp verification"
   - "otp cache"
 relatedSlugs:
   - "otp-database-schema-best-practices"
   - "should-you-hash-otp-in-database"
   - "otp-rate-limiting-guide"
+  - "otp-expiry-attempt-limits"
 featured: false
+summary: "Both stores are safe for OTPs when one atomic step counts the try before the compare. In our tests Redis lost open codes in a crash, brought a used code back from an old snapshot, and evicted codes when a shared cache filled up. SQL did none of that. Use SQL by default, and Redis with the right settings."
 ---
 
+For OTP storage, choose SQL if you already run a database, and Redis if you already run it and set it up for data you cannot lose. Speed does not decide it: a check took about 0.1 milliseconds in both. What decides it is a crash, a full cache, and whether you need a history.
 
-Redis and SQL serve different needs in OTP storage. Most production
-        systems use both: Redis for the active window, SQL for the audit.
+This guide is for a backend developer who generates and checks codes and is weighing Redis vs SQL for them. We ran both on one laptop with 200 guesses at the same moment, killed each server without warning, and filled a shared Redis until it had to throw keys away. The code is below. If a managed [OTP API](/otp-api) makes and checks the code, you store one request id and can skip most of this page.
 
+## Is Redis or SQL better for storing OTPs?
 
-## Redis Pros
+SQL is the safer default, and Redis is a good choice with three conditions. Here is the comparison, with what we measured on 25 December 2026.
 
+| Question | Redis 8.8.0 | PostgreSQL 16.14 |
+|---|---|---|
+| 200 wrong codes at once, limit of 3 | 3 compared, with a Lua script | 3 compared, with one `UPDATE` |
+| The same, with read, compare, then add 1 | 200 compared | 200 compared |
+| One check, median of each run | 0.04 to 0.12 ms | 0.09 to 0.11 ms |
+| Expired codes | Removed for you | Your cleanup job |
+| Server killed, default settings | All 50 open codes lost | All rows kept |
+| Memory full | Codes are thrown away, or new ones are refused. Checks can stop too | Not a concern for this table |
+| "How many codes did this number get today?" | Needs a second structure | One query |
 
-- Sub-ms latency on read.
-- Native TTL — auto-expire after 10 min.
-- Atomic INCR for attempt counters.
+The times are for one client on the same machine, over a local socket, so your network will add more than either figure. The user is waiting for an SMS, which takes seconds. Which one leads can change between runs, and nobody will notice.
 
+The second row is the one to remember. The store does not make a check safe. Both failed completely when the code read the counter first and added to it afterwards.
 
+## How do you store and check an OTP in Redis safely?
 
-## SQL Pros
+Keep everything about one code in one key, and check it with a Lua script. Redis documents that it "guarantees the script's atomic execution", so nothing else runs between the count and the compare. This module needs Redis 7.0 or newer, Node.js 18 or newer and the `redis` package.
 
+```javascript
+// otp-redis.mjs: one open code per purpose and number. Node.js 18 or newer, npm install redis.
+import { createHmac, randomInt, randomUUID } from 'node:crypto';
 
-- Durable — survives Redis crash.
-- Long-term retention for audit (7+ years).
-- Joinable with user / session tables.
+const secret = Buffer.from(process.env.OTP_HMAC_KEY ?? '', 'base64'); // 32 bytes, kept outside Redis
+if (secret.length !== 32) throw new Error('OTP_HMAC_KEY must be 32 bytes, base64 encoded');
+const hashCode = (id, code) => createHmac('sha256', secret).update(`${id}:${code}`).digest('hex');
+const keyFor = (purpose, phone) => `otp:${purpose}:${phone}`;
 
+export async function issue(redis, purpose, phone) {
+  const id = randomUUID();
+  const code = randomInt(0, 1_000_000).toString().padStart(6, '0');
+  const key = keyFor(purpose, phone);
+  // MULTI, so that the key can never exist without its expiry. A resend replaces the old code.
+  await redis
+    .multi()
+    .hSet(key, { id, hash: hashCode(id, code), tries: 0 })
+    .expire(key, 300)
+    .exec();
+  return { id, code }; // keep id in the session, text the code
+}
 
+// Redis runs the whole script before it serves any other client.
+const CHECK = `#!lua flags=allow-oom
+if redis.call('HGET', KEYS[1], 'id') ~= ARGV[1] then return {'GONE', 0} end
+local tries = redis.call('HINCRBY', KEYS[1], 'tries', 1)
+local max = tonumber(ARGV[3])
+if tries > max then return {'LOCKED', 0} end
+if redis.call('HGET', KEYS[1], 'hash') == ARGV[2] then
+  redis.call('DEL', KEYS[1])
+  return {'OK', 0}
+end
+return {'WRONG', max - tries}
+`;
 
-## Recommended Hybrid
-
-
-- Redis: active OTP request (10-min TTL), attempt counters, [rate-limit](/blog/otp-rate-limiting-guide) buckets.
-- SQL: audit row written on send and updated on verify.
-
-
-
-## Patterns
-      
-```typescript
-// On send:
-await redis.set(`otp:${requestId}`, JSON.stringify(meta), 'EX', 600);
-await db.insert('otp_audit').values({ requestId, status: 'sent', ... });
-
-// On verify:
-const meta = await redis.get(`otp:${requestId}`);
-// ... verify with provider ...
-await redis.del(`otp:${requestId}`);
-await db.update('otp_audit').set({ status: 'verified', verifiedAt: now }).where({ requestId });
+export async function check(redis, purpose, phone, id, submitted, maxTries = 3) {
+  const [result, triesLeft] = await redis.eval(CHECK, {
+    keys: [keyFor(purpose, phone)],
+    arguments: [id, hashCode(id, submitted), String(maxTries)],
+  });
+  return { result, triesLeft }; // OK, WRONG, LOCKED or GONE
+}
 ```
 
+Five choices in it are deliberate:
 
-## FAQ
+- **The id is checked before a try is counted.** The key is named after the phone number, which a stranger may know. The id is random and lives in the user's session, so a stranger cannot burn the user's three tries.
+- **The value is a keyed hash.** Redis data ends up in snapshots, replicas and debugging sessions, like any other. [Should you hash OTPs](/blog/should-you-hash-otp-in-database) shows why a plain SHA-256 is not enough for six digits.
+- **The counter sits inside the key it protects.** They expire together and they are evicted together. A separate `INCR` key can vanish alone, which gives the attacker fresh tries. If it is created after the code has expired, it also has no expiry of its own (Redis reported a TTL of -1).
+- **The correct code deletes the key.** That is what makes it single use.
+- **The script may run when memory is full.** That is the `allow-oom` flag on its first line. The section on memory below shows what happens without it.
 
-See [our schema guide](/blog/otp-database-schema-best-practices) for the SQL side.
+For SQL we used the table and the single `UPDATE` from our guide to [OTP database schema](/blog/otp-database-schema-best-practices), so they are not repeated here.
 
-## Related reading
+## What happened with 200 parallel guesses?
 
-- [Should You Hash OTPs in Your Database?](/blog/should-you-hash-otp-in-database)
+Both atomic versions held at exactly 3, and both read-first versions let all 200 through. Each test sent 200 requests from one Node.js 26.4.0 process over 50 connections, and ran three times with the same result each time.
+
+| Version | 200 wrong codes | 200 copies of the right code |
+|---|---|---|
+| Redis: read, compare, then `HINCRBY` | 200 compared | Not run |
+| Redis: the Lua script above | 3 compared, 197 locked | 1 accepted, 199 refused |
+| SQL: read, compare, then `UPDATE` | 200 compared | Not run |
+| SQL: one conditional `UPDATE` | 3 compared, 197 refused | 1 accepted, 199 refused |
+
+The first row is the pattern most tutorials show, and it looks correct when you test it by hand. Every request reads "0 tries used" before any request has written "1". With 200 guesses in place of 3, the chance of a hit goes from 3 in 1,000,000 to 200 in 1,000,000 for each code. An attacker with more connections can fit more guesses into the same gap.
+
+A resend sets the counter back to 0 in both designs. So limit sends per number too, as our [OTP rate limiting guide](/blog/otp-rate-limiting-guide) describes. Three tries a code means little if someone can ask for 100 codes an hour.
+
+## What happens to OTPs when Redis crashes?
+
+With the default settings, everything since the last snapshot is gone, and what comes back can be out of date. We killed each server with `kill -9`, or PostgreSQL's immediate stop, and started it again.
+
+| Setup | What we did | After the restart |
+|---|---|---|
+| Redis, default settings | 50 open codes, then a kill | 0 codes left |
+| Redis, default settings | 50 open codes, then a normal stop | 50 codes left |
+| Redis, with an older snapshot on disk | Used code A and locked code B after the snapshot, then a kill | **Code A worked a second time, and code B had 0 tries used** |
+| Redis, append-only file on | Used code A, locked code B, 50 more open codes, then a kill | All kept. A was refused and B stayed locked |
+| PostgreSQL, default settings | 2,010 rows, one of them locked, then an immediate stop | All 2,010 rows, and the lock, were kept |
+
+The first row is an annoyance: users press resend. The third is a security problem, though a small one, because expiry times survive in the snapshot and the window is under 5 minutes. A used code is valid again and a locked one gets new tries.
+
+The [Redis documentation on persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/) (read on 25 December 2026) says this plainly. With snapshots only, "you should be prepared to lose the latest minutes of data". With the append-only file and its default of one write to disk each second, you "can only lose one second worth of writes".
+
+Our test killed the process, not the machine. A power cut can lose that last second too, and a failover to a replica can lose writes that the replica had not received, because replication is asynchronous by default.
+
+## Can Redis delete an OTP before it expires?
+
+Yes, if it shares memory with a cache and has a limit. When Redis reaches `maxmemory`, the eviction policy decides what happens, and most policies can choose your codes. We stored 1,000 open codes in a Redis with a 30 MB limit, then wrote up to 60,000 cached pages of 1,000 bytes each.
+
+| `maxmemory-policy` | Open codes left out of 1,000 | New codes |
+|---|---|---|
+| `allkeys-lru` | 13 to 330 | Accepted |
+| `volatile-ttl` | 6 to 12 | Accepted |
+| `noeviction` | 1,000 | Refused, with an out-of-memory error |
+
+The first two rows are from 6 runs each. The `allkeys-lru` figure moves a lot between runs, because Redis samples keys and does not compare them all.
+
+`volatile-ttl` sounds right for short-lived data and is the worst of the three. It removes the keys that are closest to expiry, and next to pages cached for an hour, a 5-minute code is always closest ([Redis eviction policies](https://redis.io/docs/latest/develop/reference/eviction/), read on 25 December 2026).
+
+So give OTPs their own small Redis, set to `noeviction`, with an alert on memory. It does not have to be large. In our test 100,000 open codes took 24.8 MB.
+
+The `allow-oom` flag on the script's first line (Redis 7.0 or newer) matters here. Without it, a Redis over its memory limit refuses the check as well as the new code, and nobody can log in. We tried both. Without the flag every check failed, right codes included. With it every right code was accepted, and 200 wrong guesses at once still gave exactly 3 compared.
+
+## When should you use Redis and SQL together?
+
+Use both when Redis checks your codes and someone will later ask what happened. Redis forgets a code the moment it is used or expires. A support question ("I never got it"), a send cap over a day, or an audit needs rows that stay.
+
+Let one store decide, and let the other only record:
+
+```javascript
+// hybrid.mjs: Redis decides, PostgreSQL remembers. `db` is a pg Pool.
+import { check } from './otp-redis.mjs';
+
+const EVENT = { OK: 'verified', WRONG: 'verify_failed', LOCKED: 'locked', GONE: 'verify_failed' };
+
+export async function verify({ redis, db }, { purpose, phone, phoneHmac, id, submitted }) {
+  const { result, triesLeft } = await check(redis, purpose, phone, id, submitted);
+  await db.query('INSERT INTO otp_events (otp_id, event, phone_hmac) VALUES ($1, $2, $3)', [
+    id,
+    EVENT[result],
+    phoneHmac,
+  ]);
+  return { ok: result === 'OK', result, triesLeft };
+}
+```
+
+The `otp_events` table is the append-only one from the schema guide. It holds no code and no hash of a code. In our run, 200 parallel wrong codes gave 3 `verify_failed` rows and 197 `locked` rows.
+
+If either store is down, this function throws, and that is what you want: nobody is logged in. We checked both cases. When PostgreSQL was down, the correct code had already been used up in Redis, so the user had to ask for a new one. With Redis down, the default client waited 5 seconds before it threw. Create it with `disableOfflineQueue: true` to fail at once. Never write a fallback that accepts a code because the store could not be reached.
+
+You pay for this design with two systems to run and two ways to fail at login. If SQL has to be up anyway, ask what Redis is adding.
+
+## Which one should you choose?
+
+Start from what you already run.
+
+| Your situation | Choose |
+|---|---|
+| You have PostgreSQL or MySQL and no Redis | SQL. Do not add a server for this |
+| You have Redis as a cache that may drop keys | SQL, or a second Redis for codes |
+| You have Redis with the append-only file on and `noeviction` | Redis, with the script above |
+| You need send history, support lookups or an audit trail | SQL, or both |
+| You run on serverless functions with no database connection | A hosted Redis, after you check its persistence and eviction settings |
+| Your provider checks the code | Neither. Store the request id with the session |
+
+That last row is the smallest design. StartMessaging's `POST /otp/send` creates the code and returns a `requestId`, and `POST /otp/verify` checks it. A code lasts 5 minutes, allows 3 tries and works once, and the service keeps it only as a keyed hash. Checking is free, and you pay ₹0.25 per delivered OTP. The only thing added is Razorpay's gateway fee when you top up: 2% plus GST on that fee. You still own the resend timer, your own send limits and the session. Which limits to choose if you build it yourself is covered in [OTP expiry and attempt limits](/blog/otp-expiry-attempt-limits).
+
+## Frequently Asked Questions
+
+**Q: Is Redis secure enough to store OTPs?**
+
+A: Yes, if you store a keyed hash, count each try before the compare in one atomic step, and protect the server like a database. That means a password, a private network and encrypted connections. The usual mistakes are plain codes, a separate counter and a cache that drops keys.
+
+**Q: What TTL should an OTP have in Redis?**
+
+A: The same as the life of the code: 300 seconds for a 5-minute SMS code. Set it in the same step that writes the code, with `MULTI` or a script, so that a crash between two commands cannot leave a code that never expires.
+
+**Q: Can I use INCR for the attempt counter?**
+
+A: Yes, if you add 1 first and act on the number it returns. Two things can still go wrong: a separate counter can be evicted or expire before the code does, and one created late has no expiry. A field inside the same hash, raised in a script, avoids both.
+
+**Q: Should OTPs and rate limits share one Redis?**
+
+A: They can, because both need `noeviction` and both are small. Keep them away from the page or query cache. If a rate-limit counter is evicted, that limit resets, just as an attempt counter would. A limiter also has to write, so decide what your app does when a full Redis refuses it.
+
+**Q: Does the same script work with ioredis or Python?**
+
+A: The Lua text does. The call around it differs: ioredis takes the number of keys and then the arguments one by one, and Python's `redis` package is similar. We ran it only with the `redis` package 6.4.0 for Node.js, so test your own client with parallel requests.
+
+---
+
+Whichever store you pick, fire 200 wrong guesses at it together before you launch, and check that only 3 were compared. If you would rather store one request id and nothing else, [create a StartMessaging account](https://app.startmessaging.com/register) and let the API keep the codes.

@@ -1,79 +1,387 @@
 ---
-title: "Duplicate OTP Sent? Causes and Fixes"
-description: "Why users receive two OTPs for one request: client retries, queue duplicates and network race conditions, and how idempotency keys and dedupe windows fix it."
+title: "Duplicate OTP Sent? Why Users Get Two OTPs and How to Fix It"
+description: "Duplicate OTP for one request? Diagnose it by same code or different code, trace the double submit, retry or queue redelivery, and fix it with idempotency keys."
 publishedAt: "2026-05-16"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "duplicate otp"
-  - "two otp received"
+  - "otp received twice"
+  - "two otp sms for one request"
+  - "double otp"
   - "otp sent twice fix"
-  - "otp idempotency"
   - "duplicate sms otp"
+  - "otp idempotency key"
+  - "duplicate otp charge"
 relatedSlugs:
-  - "idempotency-keys-otp"
-  - "otp-rate-limiting-guide"
-  - "otp-not-received-india"
+  - "otp-rate-limit-error-fix"
+  - "otp-sms-delivery-failure-india-debugging-guide-2026"
+  - "otp-160-character-limit-fix"
+  - "otp-outage-postmortem-template"
 featured: false
+summary: "Two OTP SMS for one request nearly always mean your own stack called the send API twice: a double tap, a timeout retry or a queue redelivery. Two different codes confirm it. Send one idempotency key per OTP and reuse it on retries; a repeat within 24 hours then returns the first response with no SMS and no charge."
 ---
 
+Your user asked for one code, two SMS arrived, and the wallet shows two debits. A duplicate OTP is almost always your own system calling the send endpoint twice for one user action (a double tap, a retry after a timeout, a queue job that ran again), and the fix is one idempotency key per OTP, reused on every retry, so the second call returns the first response and sends nothing. If both SMS carry the same code and your logs show one message id, the operator or the phone repeated it, and no code change will help.
 
-Duplicate OTPs annoy users, waste your wallet, and trigger fraud
-        flags. Almost always the cause is a missing idempotency key.
+This runbook gives the developer holding that complaint a diagnosis table built on one question (same code or different code?), six causes in the order to check them, and the replay rules of the StartMessaging [OTP API](/otp-api), where a repeated `X-Idempotency-Key` within 24 hours sends no second SMS and costs nothing.
 
+## Quick diagnosis: are the two codes the same or different?
 
-## Causes of Duplicate OTPs
+Two different codes mean your side sent twice; the same code twice with one message id means a single message was repeated after it left the API. Collect two facts before changing any code:
 
+1. **The codes in the two SMS.** Ask the user for a screenshot of the SMS thread, not a description.
+2. **The sends in your logs.** Count the `POST /otp/send` calls your server made for that number in that minute, and the distinct `data.messageId` values that came back. Every successful send returns one.
 
-- User taps "send" twice in quick succession.
-- Network failure → client retries → both succeed.
-- Background queue worker re-emits.
-- Race between primary and secondary route.
+| What the user sees | Codes | Message ids in your logs | Gap between the SMS | Likely cause |
+|---|---|---|---|---|
+| Two SMS, almost together | Different | Two | A second or less | The client submitted twice (cause 1) |
+| Two SMS, the second after a pause | Different, or the same if you send your own code | Two, but your code read only one response | Your HTTP timeout plus backoff | A retry after a timeout, by your code or a proxy (causes 2 and 4) |
+| Two SMS, the second much later | The same if the code travels in the job, different otherwise | Two, from one job | Your queue's visibility timeout or retry delay | The queue ran the job again (cause 3) |
+| Two identical SMS | Same | One | Seconds to minutes | The operator delivered one message twice (cause 5) |
+| "Two OTPs", but one SMS in the inbox | Same | One | None | The phone showed or read one SMS twice (cause 6) |
+| Two SMS after the user pressed Resend | Different | Two | Your resend timer | Not a duplicate: a resend is a new OTP |
 
+One caveat on "same code". If you leave out `variables` and let the API generate the code, each send gets its own 6-digit code, so two SMS with the same code are one message seen twice. If you generate the code yourself and pass it as `variables.otp`, a blind retry sends your code again, so count the message ids before blaming the operator.
 
+The wallet is the smaller problem. An OTP costs ₹0.25, charged when the operator confirms delivery, so a double send costs ₹0.50 for one login. Say an app sends 20,000 OTPs a month and one login in 20 goes out twice: that is 1,000 extra messages, and 1,000 × ₹0.25 = ₹250 a month. The larger costs are a user typing a code your backend is no longer checking, and the per-number limit: the API allows 3 OTPs to one mobile number in 5 minutes, so a first send that goes out twice leaves that user one Resend instead of two before `400 RATE_LIMIT_EXCEEDED`.
 
-## Client Retries
+If the complaint is the opposite, no SMS at all, this is the wrong runbook: start with the [OTP delivery debugging guide](/blog/otp-sms-delivery-failure-india-debugging-guide-2026).
 
-Mobile networks routinely retry HTTP requests on flaky connections.
-        Without idempotency keys, every retry that lands costs an extra OTP.
+## What causes a duplicate OTP? Six causes, in the order to check them
 
+A duplicate OTP comes from one of six places: the client, your retry code, your queue, a proxy in front of your server, the operator's SMS centre, or the phone itself. The first four are in your own stack and explain every case with two message ids, so check them first, nearest the user first. The last two apply only when your logs show one message id. Third-party documentation quoted below was read on 24 December 2026.
 
-## Queue Duplicates
+### 1. The client submitted twice
 
-At-least-once queues (SQS, Pub/Sub) can deliver the same job twice.
-        Worker must idempotency-key on the job ID.
+Start with the screen: two requests left the browser or app for one intention. A fast double tap lands before the button disables, a form posts once natively and once from a JavaScript handler, or a user refreshes a page that was the result of a POST and the browser submits the form again.
 
+React adds a quieter version. If the "enter your code" screen sends the OTP from an Effect when it mounts, Strict Mode sends it twice on a development build: React's documentation says it runs ["one extra setup+cleanup cycle"](https://react.dev/reference/react/StrictMode) for every Effect, and that "All of these checks are development-only and do not impact the production build". Next.js has had Strict Mode on by default in the App Router since version 13.5.1, by its own documentation. So the duplicate shows on localhost and vanishes after deploy. Treat that as a warning, not a pass: an Effect runs again in production whenever the screen mounts again.
 
-## Race Conditions
+**Confirm it.** In the browser's Network tab, one tap shows two requests to your own send route. In your server log, two calls arrive from the same session within a second, and each makes its own `POST /otp/send` with its own `messageId`. If it happens only on development builds, it is the Effect.
 
-Failover routes that both succeed before the failover marker
-        propagates.
+**Fix it.** Send from the tap, not from the screen: React does not double-invoke event handlers. Disable the button while a request is in flight, and attach a key to the tap so that a second request, if one still escapes, becomes a replay. Both are in the code further down.
 
+### 2. Your code retried after a timeout
 
-## The Fix: Idempotency Keys
-      
-```
-POST /otp/send
+The request reached the API and the SMS went, but the response did not get back before your timeout, so your code sent again. On a mobile network this is ordinary: the connection drops after the request is delivered and before the reply is read. The HTTP specification (RFC 9110, section 9.2.2) says a client should not automatically retry a non-idempotent method such as POST unless it knows the request is idempotent or was never applied. A hand-written retry loop, or a retry library told to retry POST, does exactly that, either in the app calling your backend or in your backend calling the OTP API.
+
+This is the case that hurts the user most. Your backend never read the first response, so it holds only the second `data.requestId`. If the user types the code from the first SMS, it is checked against the second request and comes back `400 OTP_INVALID`, with one of the 3 tries gone.
+
+**Confirm it.** Your log shows attempt 1 ending in a timeout or a reset connection and attempt 2 succeeding some seconds later; the gap equals your timeout plus backoff. You hold a `messageId` for the second send only, while the wallet shows two debits once both messages are delivered.
+
+**Fix it.** Keep the retry, and send the same idempotency key on every attempt. The retry then gets the first response back, with the first `requestId`, and no SMS goes out.
+
+### 3. The queue delivered the job again
+
+If OTP sends run in a background worker, the queue will sooner or later hand one job to a worker twice, by design. Amazon SQS documents this for standard queues: a server holding a copy of the message can be unavailable when you receive or delete it, "and you might get that message copy again when you receive messages", so AWS tells you to [design your applications to be idempotent](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/standard-queues-at-least-once-delivery.html). AWS calls that case rare. The everyday trigger is the visibility timeout, 30 seconds by default: a worker that sends the SMS and then crashes, or takes longer than the timeout to delete the message, sees it return to the queue for another consumer.
+
+[BullMQ](/blog/queue-based-otp-delivery-bullmq-redis-india) reaches the same place by another road. Its documentation describes delivery as at-least-once: a job whose worker crashes or cannot tell the queue it is still working is marked stalled and moved back to the waiting list, and a job added with `attempts` greater than 1 is [run again whenever the processor throws](https://docs.bullmq.io/guide/retrying-failing-jobs). The usual bug is a processor that sends the SMS near the top and throws near the bottom, for example on a failed database write. The retry starts from the top.
+
+**Confirm it.** The worker log shows the same job id twice. On SQS, request the `ApproximateReceiveCount` attribute: above 1 means the message was received before and not deleted. The gap between the two SMS matches the visibility timeout or your backoff delay, not a person.
+
+**Fix it.** Create the idempotency key when you enqueue the job and carry it in the job payload, together with the code if you generate your own. The worker only reads them. A `randomUUID()` inside the processor gives every run a new key and protects nothing, and a new code with the old key is refused with `409 IDEMPOTENCY_CONFLICT`: the API telling you the worker regenerated something it should have carried.
+
+### 4. A proxy or load balancer replayed the request
+
+A reverse proxy that retries a timed-out POST against a second server makes two of your app instances handle one request. RFC 9110 forbids it ("A proxy MUST NOT automatically retry non-idempotent requests"), and nginx follows the rule by default: under [`proxy_next_upstream`](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_next_upstream), POST, LOCK and PATCH requests "are not passed to the next server if a request has been sent to an upstream server" unless someone adds the `non_idempotent` parameter. So expect this cause only where that parameter was switched on, on an nginx older than 1.9.13, or behind a gateway or service mesh whose retry policy includes POST.
+
+**Confirm it.** The proxy's access log has one request from the client; your application logs have two, on different instances. In nginx, log `$upstream_addr`: when several servers were contacted for one request, their addresses appear separated by commas.
+
+**Fix it.** Remove the retry for the OTP route, and make sure the idempotency key is created above the proxy: by the client, or derived from a request id the proxy passes through unchanged. Two instances that each invent a key will both send.
+
+### 5. The operator delivered one SMS twice
+
+When your logs show one send and one message id, and the phone shows the same text twice, the repeat happened inside the mobile network. The SMS standard allows for it. [3GPP TS 23.040](https://www.3gpp.org/DynaReport/23040.htm), clause 3.1, says two short messages can be received in sequence with the same originating address and the same service centre timestamp, that this "may be due to errors at the RP or CP layers (e.g. during inter MSC handover)", and that the receiving entity should check other parameters "to decide whether the second short message is to be discarded". Read plainly: a transfer is repeated because the first one could not be confirmed, for example while the phone moves between switching centres, and hiding the copy is left to the handset.
+
+A long message has more chances of this. A text longer than one SMS is split into parts of 153 GSM characters (160 minus 7 for the joining header, in the same specification), and each part is a short message with its own delivery. The StartMessaging OTP text is 83 characters with a 6-digit code, so it is always one part. If you also send through a route whose template spills into two parts, read [what the 160-character limit does to an OTP](/blog/otp-160-character-limit-fix).
+
+**Confirm it.** One `POST /otp/send` in your log, one `messageId`, and `GET /messages/:id` returns one message with one `deliveredAt`. Both copies on the phone show the same code. By the specification's description the pair shares a sender and a service centre timestamp, so where the phone shows message details, the two copies carry the same sent time.
+
+**Fix it.** There is nothing to change in your code, and no second charge: one message id is one message on your bill. Do not add a dedupe window to your backend to hide it, because that blocks real resends. An idempotency key cannot help either; the API sent once.
+
+### 6. The phone showed or read one SMS twice
+
+Sometimes there is one SMS and two sightings of it. On Android the same code can surface as a notification, in the inbox and in the app's own autofill prompt, and a user who sees it in two places reports two OTPs. Google's SMS User Consent API prompts for any message that "contains a 4-10 character alphanumeric string with at least one number". The zero-tap SMS Retriever API works only when the message includes "an 11-character hash string that identifies your app". The StartMessaging message is fixed text with no app hash, so on our route use the User Consent API; SMS Retriever will not match.
+
+The app can also read one SMS twice. If the listener for the incoming message is registered in two places, or registered again each time the screen resumes and never removed, one SMS fires two callbacks and the app posts two verify calls. The first succeeds. The second returns `409 OTP_ALREADY_VERIFIED`, and the user sees an error flash after a success.
+
+**Confirm it.** One send, one `messageId`, one SMS in the screenshot. In your logs, two `POST /otp/verify` calls for the same `requestId`, milliseconds apart.
+
+**Fix it.** Register the listener once and remove it when the screen closes. Allow one verify call in flight. On your backend, record that the request was verified and answer a repeat from that record, not with a second call.
+
+## How do you make a repeated send harmless?
+
+Give every OTP one idempotency key, created where the user's action enters your system, and send that key on every attempt. Retries are how a login survives a bad network, so the aim is not to remove them but to turn each repeat into a replay. On `POST /otp/send`, pass the key in the `X-Idempotency-Key` header (recommended) or as `idempotencyKey` in the JSON body. This table is copied from the [SMS OTP API reference](/docs/sms/send-sms):
+
+| You send | You get |
+|---|---|
+| The same key and request within 24 hours | The first response again, with the header `Idempotent-Replayed: true`. No SMS, no charge, and it does not count toward the per-number limit |
+| The same key with a different number or code | `409 IDEMPOTENCY_CONFLICT` |
+| The same key while the first request is still running | `409 IDEMPOTENCY_IN_PROGRESS`. Retry in a few seconds with the same key |
+| The same key after a request that failed | A fresh attempt: a failed send frees its key |
+| No key | Every request sends |
+
+A key can be up to 255 characters, and a UUID is ideal. Create it once per OTP and keep it for the retry, along with your own code if you send one. When the user presses Resend, that is a new OTP: use a new key, because the old one would return the first response and send nothing.
+
+The contract is close to the IETF HTTP API working group's [Idempotency-Key header draft](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/) (version 09, dated 21 November 2026), with two differences worth knowing. The draft's header has no `X-` prefix, and it recommends status 422 for a key reused with a different payload and 409 for a retry while the first request is in progress. Our SMS API answers both with 409, so branch on `error.code`, not on the status number.
+
+Key design itself (random, deterministic or client-generated keys, and the mistakes each invites) is the subject of our post on [idempotency keys in OTP APIs](/blog/idempotency-keys-otp). This runbook needs only the retry behaviour.
+
+### A retry, step by step
+
+Take cause 2 with a 10-second timeout, first without a key and then with one.
+
+| Time | Your server | Without a key | With key `K1` |
+|---|---|---|---|
+| 0 s | Sends `POST /otp/send` | SMS 1 goes out | SMS 1 goes out; the response is kept under `K1` |
+| 10 s | Gives up waiting, reads no response | Nothing | Nothing |
+| 12 s | Retries | SMS 2 goes out, with a new code if we generate it | The first response comes back with `Idempotent-Replayed: true`. No SMS |
+| Result | | 2 SMS, ₹0.50 once both deliver, 2 of the 3 sends allowed in 5 minutes used, and your backend holds only the second `requestId` | 1 SMS, ₹0.25, 1 of 3 used, and your backend holds the `requestId` the user's code belongs to |
+
+If the retry lands while the first request is still running, it gets `409 IDEMPOTENCY_IN_PROGRESS`: wait a few seconds and send the same key again. The replay is the first response, so its ids match the SMS already on the phone. This is the documented `201 Created` body:
+
+```json
 {
-  "phoneNumber": "+91...",
-  "variables": { "otp": "<code your backend generated>" },
-  "idempotencyKey": "<uuid>"
+  "success": true,
+  "statusCode": 201,
+  "requestId": "req_fe3d7ab51f4a40be",
+  "timestamp": "2026-12-22T10:56:59.898Z",
+  "data": {
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "expiresAt": "2026-12-22T11:01:59.894Z",
+    "attemptsLeft": 3,
+    "messageId": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+    "status": "sent",
+    "phoneNumber": "+919876543210",
+    "createdAt": "2026-12-22T10:56:59.894Z"
+  }
 }
 ```
 
+Verify with `data.requestId`. The `requestId` at the top level identifies the HTTP call and is the one to quote to support.
 
-Same key = same response, no second SMS. See 
-        [our idempotency guide](/blog/idempotency-keys-otp).
+### A complete Node.js sender
 
+The file below is plain `fetch` on Node.js 18 or newer, with no SDK and no dependencies. The key is created in one function and only read in the other, which is the whole design.
 
-## FAQ
+```javascript
+// send-otp.mjs: Node.js 18 or newer, no dependencies.
+import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 
-[StartMessaging](/dlt-free-otp) supports idempotency
-        keys natively — pass one and we deduplicate for you.
+const SEND_URL = 'https://api.startmessaging.com/otp/send';
 
-## Related reading
+/**
+ * One logical send. Call this once when the user asks for a code and once
+ * for each Resend. Save the result with the login attempt (database row,
+ * session or job payload) BEFORE the first API call.
+ */
+export function newOtpSend(phoneNumber) {
+  return { phoneNumber, idempotencyKey: randomUUID() };
+}
 
-- [How to Rate Limit OTP Requests Properly](/blog/otp-rate-limiting-guide)
-- [OTP Not Received? Common Causes and Fixes (India 2026)](/blog/otp-not-received-india)
+/**
+ * Sends the OTP. Safe to call again with the same `send` object after a
+ * timeout, a crash or a queue redelivery, because the key never changes.
+ */
+export async function sendOtp(send, { attempts = 3, timeoutMs = 10_000 } = {}) {
+  let lastError;
+
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    if (attempt > 1) await sleep(2_000 * (attempt - 1));
+
+    let response;
+    let result;
+    try {
+      response = await fetch(SEND_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-API-Key': process.env.STARTMESSAGING_API_KEY,
+          'X-Idempotency-Key': send.idempotencyKey, // the same key on every attempt
+        },
+        body: JSON.stringify({ phoneNumber: send.phoneNumber }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      result = await response.json();
+    } catch (error) {
+      // Timeout or dropped connection. The SMS may have gone: ask again, same key.
+      lastError = error;
+      continue;
+    }
+
+    if (response.ok) {
+      return {
+        requestId: result.data.requestId, // for POST /otp/verify
+        messageId: result.data.messageId, // for GET /messages/:id
+        replayed: response.headers.get('Idempotent-Replayed') === 'true',
+      };
+    }
+
+    const code = result.error?.code ?? `HTTP_${response.status}`;
+    const stillRunning = code === 'IDEMPOTENCY_IN_PROGRESS';
+    const throttled = response.status === 429;
+    if (!stillRunning && !throttled && response.status < 500) {
+      // VALIDATION_ERROR, INSUFFICIENT_BALANCE, IDEMPOTENCY_CONFLICT, the
+      // per-number RATE_LIMIT_EXCEEDED (400): a retry would get the same answer.
+      throw new Error(code);
+    }
+
+    lastError = new Error(code);
+    const retryAfterSeconds = Number(response.headers.get('Retry-After')) || 0;
+    if (retryAfterSeconds > 0) await sleep(retryAfterSeconds * 1_000);
+  }
+
+  throw lastError;
+}
+```
+
+The loop retries only when the outcome is unknown or temporary: a timeout, `IDEMPOTENCY_IN_PROGRESS`, a `429` (it waits for `Retry-After`) or a server error. Everything else is thrown to the caller. A send that failed outright with `OTP_SEND_FAILED` is not charged and frees its key, so calling `sendOtp` again with the same object makes a fresh attempt. Used from a login handler, a retry and a resend look like this:
+
+```javascript
+// login-example.mjs: needs STARTMESSAGING_API_KEY. It sends real SMS, so use your own number.
+import { newOtpSend, sendOtp } from './send-otp.mjs';
+
+// The user tapped "Send OTP": one logical send, one key.
+const send = newOtpSend('+919876543210');
+const first = await sendOtp(send);
+console.log(first.requestId, first.messageId, first.replayed);
+
+// A worker runs the same job again, or a proxy replays the request.
+// Same object, same key, so no second SMS.
+const again = await sendOtp(send);
+console.log(again.messageId === first.messageId, again.replayed);
+
+// The user pressed "Resend": a new OTP, so a new key.
+const resend = await sendOtp(newOtpSend(send.phoneNumber));
+console.log(resend.messageId !== first.messageId);
+```
+
+Going by the replay table, the second call should print `true true`: the same message, replayed. If you send your own code, add it to the object `newOtpSend` returns and to the request body as `variables.otp`, so that the key and the code always travel together.
+
+### A client-side guard
+
+The server-side key makes a duplicate harmless; the client guard stops it leaving the device. This browser code allows one request in flight, disables the button, and keeps its key only while the outcome is unknown: a timeout, a network error, a `429`, a server error or `IDEMPOTENCY_IN_PROGRESS`. A corrected phone number, or a refusal that a retry cannot change, gets a new key.
+
+```javascript
+// Browser: one tap, one request, one key per phone number.
+const button = document.querySelector('#send-otp');
+const phoneInput = document.querySelector('#phone');
+const RESEND_AFTER_SECONDS = 30;
+
+let inFlight = null; // the request that is running, if any
+let pending = null; // { phoneNumber, key } of a send whose outcome is still unknown
+
+// True when the first attempt may have sent, or may still send: keep the key.
+function outcomeUnknown(status, code) {
+  return status === 429 || status >= 500 || code === 'IDEMPOTENCY_IN_PROGRESS';
+}
+
+function requestOtp(phoneNumber) {
+  if (inFlight) return inFlight; // a second tap joins the first request
+
+  // A key belongs to one number. A corrected number is a new OTP, so a new key.
+  if (pending?.phoneNumber !== phoneNumber) {
+    pending = { phoneNumber, key: crypto.randomUUID() };
+  }
+  button.disabled = true;
+
+  inFlight = fetch('/api/auth/send-otp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ phoneNumber, idempotencyKey: pending.key }),
+    signal: AbortSignal.timeout(15_000),
+  })
+    .then(async (response) => {
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const code = result.error?.code;
+        // A refusal (validation, balance, conflict, per-number limit) is final: drop the key.
+        if (!outcomeUnknown(response.status, code)) pending = null;
+        throw new Error(code ?? `HTTP ${response.status}`);
+      }
+      pending = null; // sent: the next tap is a Resend, which is a new OTP
+      setTimeout(() => (button.disabled = false), RESEND_AFTER_SECONDS * 1000);
+      return result;
+    })
+    .catch((error) => {
+      // A timeout or network error lands here with the key kept, so a retry is a replay.
+      button.disabled = false;
+      throw error;
+    })
+    .finally(() => {
+      inFlight = null;
+    });
+
+  return inFlight;
+}
+
+button.addEventListener('click', () => {
+  requestOtp(phoneInput.value).catch(() => {
+    // Show "Could not send the code. Try again."
+  });
+});
+```
+
+Here `/api/auth/send-otp` is your own backend route. The guard assumes it passes the key on in the `X-Idempotency-Key` header and returns the API's status and `error.code` unchanged. Do not forward a client's value blindly: check that it is a UUID and prefix it with your own session or login-attempt id, so two users can never present the same key. Your API key stays on the server.
+
+## How do you tell it is fixed?
+
+It is fixed when a repeated request with the same key comes back as a replay: the same `data.messageId`, the header `Idempotent-Replayed: true`, and one SMS on the phone. Run the check against your own number, because the first call sends a real SMS.
+
+```bash
+KEY=$(uuidgen)
+for attempt in 1 2; do
+  curl -s -i -X POST https://api.startmessaging.com/otp/send \
+    -H "Content-Type: application/json" \
+    -H "X-API-Key: $STARTMESSAGING_API_KEY" \
+    -H "X-Idempotency-Key: $KEY" \
+    -d '{"phoneNumber": "+919876543210"}'
+  echo
+done
+```
+
+Per the API reference, both responses carry the same body and the second adds the replay header. Then watch three counts in production:
+
+1. **Message ids per login attempt.** It should be 1, plus 1 for each Resend the user pressed.
+2. **Replays.** Each `Idempotent-Replayed: true` is a duplicate that did not go out. A steady trickle is ordinary network noise. A sudden rise means something upstream is firing twice; it is harmless now, but find it.
+3. **`IDEMPOTENCY_CONFLICT` responses.** It should be zero. Any at all means a key outlived its request: a client that kept its key after the user corrected the phone number, or a worker that regenerates the code on retry.
+
+Finish by checking a sample of logins with `GET /messages/:id`. There are no delivery webhooks on the SMS API, so you poll. One login should map to one `delivered` message with one `costAmount` of `0.2500`.
+
+## How do you stop duplicate OTPs coming back?
+
+Make the key part of the login attempt's data, not part of the HTTP call, and the bug cannot return through a new retry layer. In practice that is five habits:
+
+1. **Create the key above every layer that retries.** At the tap if the app retries, at enqueue if a worker retries, never inside the function that calls the API.
+2. **Store it before the first call.** Save the key, and your own code if you send one, in the login-attempt row or the job payload first, so a crashed process finds the same key on restart.
+3. **Log five fields on every send.** Your attempt id, the key, `data.requestId`, `data.messageId`, and whether the response was a replay. Without them the next ticket starts from zero.
+4. **Keep a resend timer of 30 to 60 seconds on the button**, as the API reference suggests, so users do not walk into the per-number limit. If they already do, fixing [OTP rate limit errors](/blog/otp-rate-limit-error-fix) starts with finding which limit fired.
+5. **Test the retry, not only the send.** Make the first call time out in a test and assert that the second call carries the same key.
+
+If a duplicate did reach many users before you caught it, treat it as an incident and write it up; our [OTP outage postmortem template](/blog/otp-outage-postmortem-template) lists the sections.
+
+## Frequently Asked Questions
+
+**Q: Why am I receiving the same OTP twice?**
+
+A: The same code twice usually means one message was repeated after it was sent: the operator's SMS centre delivered it again, or the phone showed it in two places. Check your logs for the number of message ids. Two ids with the same code mean your own backend resent a code it generated itself.
+
+**Q: Will I be charged twice for a duplicate OTP?**
+
+A: Only if two messages were really sent and both were delivered: ₹0.25 each, so ₹0.50. A retry with the same idempotency key within 24 hours is a replay and costs nothing. A single message that the operator delivers twice has one message id and one charge.
+
+**Q: Which of the two OTPs is valid?**
+
+A: Each send creates its own request with its own `data.requestId`, and a code verifies only against its own request, for 5 minutes and 3 tries. If your backend kept only the second `requestId`, the code from the first SMS returns `400 OTP_INVALID`. With an idempotency key there is one request, so the question does not arise.
+
+**Q: Should the Resend OTP button reuse the idempotency key?**
+
+A: No. A resend is a new OTP and needs a new key. Reusing the old key within 24 hours returns the first response and sends no SMS, so the user waits for a message that never comes. Real resends count toward the limit of 3 OTPs per number in 5 minutes.
+
+---
+
+Stop debugging your own code when the logs show one `POST /otp/send`, one `messageId` and a `delivered` status, and users still get two copies of the same text: the repeat is below the API. If it keeps happening on one operator, send us the message ids and the top-level `requestId` of each call through the [contact page](/contact).

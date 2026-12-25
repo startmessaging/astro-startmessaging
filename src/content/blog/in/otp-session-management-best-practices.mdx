@@ -1,82 +1,297 @@
 ---
-title: "OTP Session Management Best Practices (2026)"
-description: "How to manage sessions before, during and after OTP verification. Partial sessions, signed cookies, JWT vs server-side sessions, and idle vs absolute timeouts."
+title: "OTP Session Management: What to Do After a Correct Code"
+description: "OTP session management after a correct code: create a new session, set the cookie, choose timeouts from NIST and OWASP, renew it, and make sign-out really work."
 publishedAt: "2026-05-19"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "otp session management"
   - "session after otp"
+  - "session management best practices"
   - "jwt otp"
   - "partial session otp"
   - "otp cookie"
+  - "session timeout otp login"
 relatedSlugs:
   - "otp-verification-flow"
-  - "otp-resend-cooldown-implementation"
   - "otp-security-best-practices"
+  - "otp-database-schema-best-practices"
+  - "otp-expiry-attempt-limits"
 featured: false
+summary: "After a correct OTP, delete the pending login, create a session with a brand-new random token, and send it in a Secure, HttpOnly cookie. Enforce an overall limit and an idle limit on the server. Issue a new token after every further check, and make sign-out delete the session on the server, not only in the browser."
 ---
 
+OTP session management starts where the code ends. When a code is correct, delete the pending login, create a session with a new random token, and put that token in a Secure, HttpOnly cookie. From then on the session is what a thief wants, so limit how long it lives, change its token when the user proves more, and end it on the server at sign-out.
 
-Session management around OTP has three phases: pre-verify partial
-        session, the verify-itself transaction, and the post-verify
-        long-lived session. Each has its own rules.
+This guide is for a developer whose verify call already works and who now has to keep the user logged in safely. It has three short, tested Node.js files, a cookie table, timeout values from NIST and OWASP, and a list of what to test. Sending and checking the code is a separate job, done by an [OTP API](/otp-api) or by you, and the [OTP verification flow](/blog/otp-verification-flow) guide covers it.
 
+## What should happen right after a correct code?
 
-## Three Session Phases
+Five things, in this order, on your server:
 
+1. **Delete the pending login.** Let only the request that deleted it continue, so that two correct submissions cannot make two sessions.
+2. **Take the user from the stored phone number,** the one saved when the code was sent. Ignore any number in the request.
+3. **Create a new session with a new token.** Never keep an id that existed before the login.
+4. **Send the token in a cookie,** and clear the cookie of the pending login.
+5. **Mark the response `Cache-Control: no-store`,** so that no cache keeps it.
 
-- Pre-verify: holds requestId only, 15-min TTL.
-- Verify: short transaction, no new session.
-- Post-verify: long-lived session with role + expiry.
+Step 3 stops an attack called session fixation. An attacker puts an id they know into the victim's browser and waits for the victim to log in with it. If your server keeps that id, the attacker is logged in too. The [OWASP Session Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html), read on 25 December 2026, calls a new id at login "mandatory" for this reason. It also suggests different cookie names before and after login, which the route below uses.
 
+```javascript
+// server.mjs: from a correct code to a session, and out again. Express 5 and ioredis.
+import express from 'express';
+import { Redis } from 'ioredis';
+import { startSession, readSession, endSession, endAllSessions } from './sessions.mjs';
+import { verifyOtp } from './otp-api.mjs'; // below
+import { findOrCreateUser } from './users.mjs'; // your own user table
 
+const redis = new Redis(process.env.REDIS_URL ?? 'redis://127.0.0.1:6379');
+const app = express();
+app.use(express.json());
 
-## Partial Session (Pre-Verify)
+const FLAGS = 'Path=/; Secure; HttpOnly; SameSite=Lax';
+const readCookie = (req, name) =>
+  (req.headers.cookie ?? '').split('; ').find((c) => c.startsWith(`${name}=`))?.slice(name.length + 1);
 
+app.post('/auth/otp/verify', async (req, res) => {
+  // The send route stored { phone, purpose, requestId } under this id.
+  const loginKey = `login:${readCookie(req, '__Host-login')}`;
+  const login = JSON.parse((await redis.get(loginKey)) ?? 'null');
+  if (login?.purpose !== 'login') return res.status(410).json({ code: 'START_AGAIN' });
 
-- HTTP-only cookie or short-lived JWT.
-- Holds the OTP requestId, not user identity yet.
-- 15-minute TTL aligned with [OTP expiry](/blog/otp-expiry-attempt-limits).
+  const checked = await verifyOtp(login.requestId, String(req.body?.code ?? ''));
+  if (!checked.ok) return res.status(400).json({ code: checked.code, attemptsLeft: checked.attemptsLeft });
 
+  // Only the request that deletes the pending login may create a session from it.
+  if ((await redis.del(loginKey)) !== 1) return res.status(410).json({ code: 'START_AGAIN' });
 
+  const user = await findOrCreateUser(login.phone); // the stored number, never one from the request
+  const token = await startSession(redis, user.id);
+  res.set('Cache-Control', 'no-store');
+  res.append('Set-Cookie', `__Host-id=${token}; ${FLAGS}; Max-Age=${30 * 24 * 60 * 60}`);
+  res.append('Set-Cookie', `__Host-login=; ${FLAGS}; Max-Age=0`);
+  return res.json({ ok: true });
+});
 
-## Verified Session
+app.post('/auth/sign-out', async (req, res) => {
+  const token = readCookie(req, '__Host-id');
+  if (req.body?.everywhere === true) {
+    const session = await readSession(redis, token);
+    // An expired or just replaced token names no user. Never answer "done" when nothing was ended.
+    if (!session) return res.status(401).json({ code: 'SESSION_ENDED' });
+    await endAllSessions(redis, session.userId);
+  }
+  // A form on another site arrives without the cookie. Then clear nothing.
+  if (!token) return res.json({ ok: true });
+  await endSession(redis, token);
+  // Not "cookies": that clears every subdomain, and the cookie that marks a known device.
+  res.set('Clear-Site-Data', '"cache", "storage"');
+  res.append('Set-Cookie', `__Host-id=; ${FLAGS}; Max-Age=0`);
+  return res.json({ ok: true });
+});
 
+app.listen(Number(process.env.PORT ?? 3000));
+```
 
-- Issue after successful verify.
-- Bind to user ID, device fingerprint, role.
-- Set idle and absolute timeouts.
+`verifyOtp` is a thin wrapper around `POST /otp/verify`, which counts the try, checks the code and enforces the expiry:
 
+```javascript
+// otp-api.mjs: the one call the verify route needs.
+const API = process.env.STARTMESSAGING_BASE_URL ?? 'https://api.startmessaging.com';
 
+export async function verifyOtp(requestId, otpCode) {
+  const res = await fetch(`${API}/otp/verify`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-API-Key': process.env.STARTMESSAGING_API_KEY },
+    body: JSON.stringify({ requestId, otpCode }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (res.ok) return { ok: true };
+  const { error } = await res.json();
+  return { ok: false, code: error.code, attemptsLeft: error.details?.attemptsLeft };
+}
+```
 
-## Cookies vs JWT
+The pending login holds the phone number, the purpose and the OTP request id, and it needs a short life of its own. Fifteen minutes covers a code and a resend or two. `redisStore` in the flow guide writes the record in exactly this format, with that life.
 
+## How should the session be created and stored?
 
-- Server-side sessions: revocable, simpler, slightly more state.
-- JWT: stateless, harder to revoke, beware of long expiry.
-- Most consumer apps use signed-cookie sessions; SaaS APIs use short-lived JWT + refresh.
+As a random token in the browser and a record on your server. The token means nothing by itself, and the server looks up everything else.
 
+- **Random.** OWASP asks for at least 128 bits from a secure generator if you make your own id. The module uses 256.
+- **Stored as a hash.** Someone who reads your session store can then not use what they find. A fast hash is enough here, because a random 256-bit token cannot be guessed. That is different from a 6-digit code, which needs a [keyed hash](/blog/should-you-hash-otp-in-database).
+- **No personal data in the cookie.** NIST says a session cookie "SHALL NOT contain cleartext personal information", so keep the phone number out of it.
 
+```javascript
+// sessions.mjs: sessions that can be ended at once. Node.js 18 or newer. `redis` is an ioredis client.
+import { createHash, randomBytes } from 'node:crypto';
 
-## Idle vs Absolute Timeouts
+const DAY = 24 * 60 * 60_000;
+const OVERALL = 30 * DAY; // the session ends this long after login, whatever happens
+const IDLE = 7 * DAY; // and this long after the last request
+const FRESH = 5 * 60_000; // how long one correct code covers sensitive actions
 
+// Store a hash of the token, so that a copy of the store cannot be used to log in.
+const keyOf = (token) => `session:${createHash('sha256').update(String(token)).digest('hex')}`;
+const epochKey = (userId) => `session-epoch:${userId}`;
+const epochOf = async (redis, userId) => Number(await redis.get(epochKey(userId))); // 0 if never set
 
-- Idle: time since last interaction.
-- Absolute: time since session creation.
-- Both checked on every request.
+async function save(redis, session) {
+  const token = randomBytes(32).toString('base64url'); // always new, never taken from the request
+  const left = session.startedAt + OVERALL - Date.now();
+  await redis.set(keyOf(token), JSON.stringify(session), 'PX', Math.min(IDLE, left));
+  return token;
+}
 
+/** Call once, after a correct code. Returns the token for the cookie. */
+export async function startSession(redis, userId) {
+  const now = Date.now();
+  return save(redis, { userId, epoch: await epochOf(redis, userId), startedAt: now, verifiedAt: now });
+}
 
+/** Call on every request. Returns the session, or null if it has ended. */
+export async function readSession(redis, token) {
+  const raw = token && (await redis.get(keyOf(token)));
+  if (!raw) return null;
+  const session = JSON.parse(raw);
+  const left = session.startedAt + OVERALL - Date.now();
+  if (left <= 0 || session.epoch !== (await epochOf(redis, session.userId))) {
+    await redis.del(keyOf(token));
+    return null;
+  }
+  await redis.pexpire(keyOf(token), Math.min(IDLE, left)); // activity restarts the idle clock only
+  return session;
+}
 
-## FAQ
+/** Has this user typed a correct code in the last 5 minutes? Ask before a sensitive action. */
+export const isFresh = (session) => Date.now() - session.verifiedAt < FRESH;
 
-Tie session expiry to action sensitivity: read-only sessions can
-        live longer than write-capable ones.
+/** After a second correct code: same session, new token. The old token stops working. */
+export async function renewSession(redis, token) {
+  const session = await readSession(redis, token);
+  // Only the request that deletes the old token may create the new one.
+  if (!session || (await redis.del(keyOf(token))) !== 1) return null;
+  return save(redis, { ...session, verifiedAt: Date.now() });
+}
 
-## Related reading
+export const endSession = (redis, token) => redis.del(keyOf(token));
 
-- [Build a Complete OTP Verification Flow](/blog/otp-verification-flow)
-- [Implementing OTP Resend Cooldown](/blog/otp-resend-cooldown-implementation)
-- [OTP Security Best Practices for Developers](/blog/otp-security-best-practices)
+/** Ends every session of this user, on every device. */
+export const endAllSessions = (redis, userId) => redis.incr(epochKey(userId));
+```
+
+The `epoch` is a counter per user. Each session remembers the value it started with, and raising the counter ends all of them at once, without a list to maintain. If your Redis may drop keys under memory pressure, keep that counter in your user table instead.
+
+**Should you use a JWT instead?** Not for the login of a normal web app. A signed token is valid until it expires, so sign-out cannot stop it without a blocklist, a cut-off time per user or a key change. That is the server-side record again, with more parts. If your API needs JWTs, make them last minutes, and renew them against a session like this one.
+
+**In a mobile app,** use the same token and record. Keep the token in the Keychain on iOS or behind the Android Keystore, never in plain preferences, and send it in a header.
+
+## Which cookie settings should you use?
+
+All of these, on every session cookie. The right-hand column says what goes wrong without each one.
+
+| Setting | What it does | Without it |
+|---|---|---|
+| `Secure` | The cookie travels only over HTTPS | It can leak on one plain HTTP request |
+| `HttpOnly` | JavaScript cannot read it | One script injection copies the session |
+| `SameSite=Lax` | A `POST` from another site does not carry it | Another page can act as the user |
+| `__Host-` prefix, with `Path=/` and no `Domain` | The browser refuses it if it names a `Domain` or lacks `Secure`, so a subdomain cannot set it for your site | A weak subdomain can plant a cookie |
+| `Max-Age` | The browser forgets it at the end of the session | Old cookies pile up |
+
+`SameSite=Strict` is tighter, and OWASP prefers it. The cost is that a user who follows a link from an SMS or an email arrives looking logged out. NIST accepts either. Whichever you choose, keep your framework's CSRF token as well, because `SameSite` is a second line of defence.
+
+Do not put the token in `localStorage`. NIST names it as an insecure place, because any injected script can read it.
+
+`Max-Age` is a trade-off. NIST would rather have a session token disappear when the browser restarts, and most consumer apps keep it so that people stay logged in. If you keep it, the limits on your server matter more, since the browser's copy is only a hint.
+
+## How long should an OTP session last?
+
+Set two limits and enforce both on the server: an overall limit from the moment of login, and an idle limit since the last request. The upper bounds in [NIST SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html), read on 25 December 2026, depend on how strong the login was.
+
+| Login | NIST level it can reach | Overall limit | Idle limit |
+|---|---|---|---|
+| Phone number and SMS code only | AAL1, one factor | At most 30 days | Optional |
+| Password and SMS code | AAL2, two factors | At most 24 hours | At most 1 hour |
+
+These are recommendations, written for US government services, and a good yardstick for others. OWASP gives example idle times by risk: 2 to 5 minutes for high-value applications and 15 to 30 minutes for low-risk ones. A shopping app that logs people out after 30 minutes would lose them, which is why the module uses 7 days idle and 30 days overall for a phone login. Choose your own numbers, write them down with the reason, and use shorter ones for staff and admin accounts.
+
+Regulated products have less choice. RBI's [2026 Directions on digital payment security for commercial banks](https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=13642&Mode=0) say of internet banking, in paragraph 67(4): "An online session shall be automatically terminated after a fixed period of inactivity." They do not name the period. For mobile banking apps, paragraph 68(8) asks for a fresh login each time the user opens the app, and after a period without use. Trading APIs have a daily logout, which our [SEBI 2FA guide](/blog/sebi-2fa-otp-trading-app-developer-guide-india-2026) explains. This is informational content, not legal advice.
+
+## When should you ask for another code?
+
+Before any action that could cost the user the account or money, even in the middle of a valid session. A stolen session then reaches the ordinary pages and stops there.
+
+| Event | What to do |
+|---|---|
+| Change of phone number | A new code to the old number and one to the new number, then end the other sessions |
+| Adding a payee, a withdrawal, a data export | A new code, unless one was typed in the last few minutes |
+| Turning a second factor on or off | A full login again |
+| Password or PIN changed | A new token, and an offer to end the other sessions |
+| Login from a device you have not seen | A notice to the user, by a channel other than that session |
+| Account disabled or deleted | End all sessions at once |
+
+In the module, `isFresh` answers "was a code typed in the last 5 minutes?". When it says no, send a code with a purpose of its own, such as `change_phone`, to the number in the account. After the check, call `renewSession` and set the new cookie. The overall limit keeps running from the first login, so renewing cannot stretch a session past 30 days.
+
+`endAllSessions` ends the current session too. To keep this one, call `endAllSessions`, then `startSession`, and set the new cookie. That starts a new 30 days, so do it only after a correct code.
+
+If the old number is lost, the first row cannot be met. That is account recovery, and it needs a slower route with a human check, because [a SIM swap](/blog/sim-swap-otp-protection-india) looks exactly like it.
+
+## How do you make sign-out work?
+
+Delete the record on the server first, then clear the browser. A sign-out that only removes the cookie leaves the session open for anyone who copied the token.
+
+- **Use a `POST` route.** With a link, a prefetch or an image on another page can log people out.
+- **Clear cookies only when the request carried one.** A form on another site can post to your route. `SameSite=Lax` keeps the session cookie out of that request, but if your answer clears the cookie anyway, the user is signed out.
+- **Send `Clear-Site-Data`** with `"cache"` and `"storage"`, so the browser drops cached pages and stored data for your site. Leave out `"cookies"`. MDN (`developer.mozilla.org`, read on 25 December 2026) says it "affects the entire registered domain, including subdomains". It would also delete the cookie that marks a [known device](/blog/otp-failed-attempt-lockout-strategies).
+- **Offer "sign out everywhere", and never report success for nothing.** People need this on the day they lose a phone, and a list of active devices helps them see it worked. An expired token no longer says whose sessions to end, so the route answers `401`, and the user has to log in and try again.
+- **Let your support team end sessions,** and record who did it.
+
+One gap is worth knowing about. A sign-out that still carries a token a renewal has just replaced ends nothing, and the new token lives on. Sign out everywhere answers `401` in that case, so let the app repeat it, which then sends the new cookie.
+
+## What should you test?
+
+Run these before launch. We ran all of them on 25 December 2026, with Node.js 26.4.0, Express 5.3.0, ioredis 6.2.0 and a local Valkey 9.1.2 server. The OTP side was a local stand-in that follows our API reference, and nothing was sent to the live API.
+
+| Test | What must happen | What we saw |
+|---|---|---|
+| Submit a correct code five times at once | One session | One session, four refusals |
+| Send a different phone number with the correct code | It is ignored | The stored number was signed in |
+| Plant an id in the cookie before login | It is not accepted afterwards | `401` |
+| Use the old token after a renewal | Refused | `401` |
+| Renew one session 20 times in parallel | One new token | One |
+| Reuse a token after sign-out | Refused | `401` |
+| End all of a user's sessions during a renewal, 500 times | No session survives | None did |
+| Sign out everywhere with an expired token, a just replaced one, or none | It must not answer "done" | `401` each time |
+| Post the sign-out form from another site, in Chrome 159 | The user stays signed in | Still signed in |
+| Sign out for real, in Chrome 159 | The session ends, and other cookies stay | Both held, also on a sibling subdomain |
+| Use a session at day 29.5, and again after day 30 | It works, then it ends | It worked, then ended |
+
+The last one was tested by moving the clock, not by waiting.
+
+## Frequently Asked Questions
+
+**Q: Should I create a new session after OTP verification?**
+
+A: Yes, always, with a new random token. Reusing an id from before the login allows session fixation, where an attacker plants an id and waits for the victim to log in with it. Delete the pending login in the same step.
+
+**Q: How long should a session last after an OTP login?**
+
+A: For a login with only a phone number and a code, NIST recommends at most 30 days before the user logs in again. With a password as well, at the higher level, it recommends 24 hours and an idle limit of 1 hour. Use shorter limits for money and for staff.
+
+**Q: Is a JWT or a server-side session better after OTP?**
+
+A: A server-side session, for most apps. You can end it at once, which sign-out, a lost phone and a blocked account all need. A JWT stays valid until it expires unless you add a server-side check, so keep its life to minutes if you use one.
+
+**Q: Where should a mobile app store the session token?**
+
+A: In the Keychain on iOS, and protected by the Android Keystore on Android. Do not write it to plain preferences, files or logs. The rules on the server are the same as for a browser.
+
+**Q: Does StartMessaging manage sessions for me?**
+
+A: No. The API creates, sends and checks the code, and `POST /otp/verify` returns the phone number that was verified. The session, its cookie, its limits and sign-out are in your code.
+
+---
+
+Copy the three files, set your own limits, and run the table of tests against your own routes. For the code that comes before the session, [create a StartMessaging account](https://app.startmessaging.com/register). A delivered OTP costs [₹0.25](/pricing), and live sending starts after a one-time KYC.

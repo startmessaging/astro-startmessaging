@@ -1,156 +1,232 @@
 ---
-title: "What is HOTP? Counter-Based OTP Explained"
-description: "HOTP, the HMAC-based one-time password, explained: the RFC 4226 algorithm, how it differs from TOTP and SMS OTP, hardware token use cases, and alternatives."
+title: "What Is HOTP? Counter-Based One-Time Passwords Explained"
+description: "HOTP turns a shared secret and a counter into a one-time code. See RFC 4226 worked by hand, the look-ahead window, tested server code, and when to avoid it."
 publishedAt: "2026-04-23"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "what is hotp"
-  - "hmac otp"
+  - "hotp meaning"
   - "rfc 4226"
   - "hotp algorithm"
   - "hotp vs totp"
   - "counter based otp"
+  - "hotp look ahead window"
+  - "hotp nodejs"
 relatedSlugs:
   - "what-is-totp"
   - "what-is-otp"
-  - "what-is-2fa"
+  - "sms-otp-vs-email-magic-link-vs-totp"
   - "otp-security-best-practices"
 featured: false
+summary: "HOTP makes a one-time code from a secret and a counter. Each press of the token moves the counter on by one, so a code never expires by time, only when it or a later code is used. The server must look a few counts ahead, because users press the button without logging in. New systems normally use TOTP."
 ---
 
+HOTP (HMAC-based one-time password) is an algorithm, defined in RFC 4226, that turns a shared secret and a counter into a short code. The token adds one to its counter each time it shows a code, and the server keeps a counter of its own. A code does not expire with time. It dies when it, or a later one, is used.
 
-HOTP is the older, less famous cousin of TOTP. It is the original
-        HMAC-based OTP scheme defined in RFC 4226 and is the algorithm that
-        powered the early generation of hardware authentication tokens — the
-        small key-fobs with a button and an LCD that you might have used to log
-        into a corporate VPN in 2010.
+If you wondered what HOTP is because a hardware key, a library or an audit form named it, this page is for you. It works one code out by hand, explains the counter drift that makes HOTP awkward to run, and gives a server check that we tested under parallel guesses. HOTP proves that someone holds a token. To prove a phone number you still send a code by SMS through an [OTP API](/otp-api), and [what an OTP is](/blog/what-is-otp) covers the whole family.
 
+## How does HOTP work?
 
-This guide covers **what HOTP is**, how the algorithm
-        works, when you would still pick it over TOTP today (rarely), and the
-        modern alternatives most teams should reach for.
+It feeds the secret and the counter into a keyed hash and keeps six digits of the result. [RFC 4226](https://www.rfc-editor.org/rfc/rfc4226) (December 2005, read on 25 December 2026) writes it as HOTP(K,C) = Truncate(HMAC-SHA-1(K,C)). K is the secret and C is the counter.
 
+Here is the first test value from Appendix D of the RFC. The secret is the 20 ASCII bytes `12345678901234567890` and the counter is 0.
 
-## HOTP — Definition
+| Step | Value |
+|---|---|
+| The counter as 8 bytes | `0000000000000000` |
+| HMAC-SHA-1 of it, with the secret as key | `cc93cf18508d94934c64b65d8ba7667fb7cde4b0` |
+| Last byte, and its low 4 bits | `b0`, so the offset is 0 |
+| 4 bytes at offset 0, top bit cleared | `cc93cf18` becomes `4c93cf18`, which is 1284755224 |
+| Last 6 digits | 755224 |
 
-**HOTP — HMAC-based One-Time Password** — derives a short
-        numeric code by hashing a shared secret with a monotonically increasing
-        counter. It was published as 
-        [RFC 4226](https://datatracker.ietf.org/doc/html/rfc4226) 
-        in 2005 and inspired TOTP three years later.
+The next press uses counter 1 and gives 287082, which has nothing visibly in common with the first. The same thing in Node.js, with no package:
 
+```javascript
+// hotp.mjs: RFC 4226 with node:crypto. Node.js 18 or newer, no packages.
+import { createHmac } from 'node:crypto';
 
-Each press of the button on a HOTP token (or each call from a HOTP
-        software client) increments the counter and emits a new code. The code
-        does not change with time — it changes with use. A code printed on a
-        scratch card and left in a drawer for a year is still valid; a code
-        from yesterday's login is not, because both client and server
-        have moved on.
-
-
-## How HOTP Works
-      
-```
-// Inputs: secret K, counter C
-HMAC = HMAC-SHA1(K, C)            // 20 bytes
-offset = HMAC[19] & 0x0F           // last nibble
-truncated = (HMAC[offset]   & 0x7F) << 24
-          | (HMAC[offset+1] & 0xFF) << 16
-          | (HMAC[offset+2] & 0xFF) << 8
-          | (HMAC[offset+3] & 0xFF)
-code = truncated % 10^d           // d = 6, usually
+export function hotp(secret, counter, digits = 6) {
+  const message = Buffer.alloc(8);
+  message.writeBigUInt64BE(BigInt(counter)); // the counter, as 8 bytes, high byte first
+  const mac = createHmac('sha1', secret).update(message).digest(); // 20 bytes
+  const offset = mac[19] & 0x0f; // the low 4 bits of the last byte
+  const binary = mac.readUInt32BE(offset) & 0x7fffffff; // 4 bytes from there, top bit cleared
+  return (binary % 10 ** digits).toString().padStart(digits, '0');
+}
 ```
 
+On 25 December 2026, on Node.js 26.4.0, this function matched all 10 values in the RFC's Appendix D, for counters 0 to 9. The RFC asks for a secret of at least 128 bits, recommends 160, and requires at least 6 digits.
 
-On each verification, the server tries the expected counter value plus
-        a small look-ahead window (commonly 10) to forgive accidental
-        increments where the user pressed the button but never typed the code.
-        After a successful verification, the server's counter advances
-        past the last accepted value to prevent replay.
+## What is the difference between HOTP and TOTP?
 
+The input that changes. HOTP uses a counter and TOTP uses the clock, and everything after that is the same arithmetic. Our explainer on [what TOTP is](/blog/what-is-totp) arrives at 287082 too, because in its example the clock has reached step 1.
 
-## HOTP vs TOTP
-      <div>
-        <table>
-          <thead>
-            <tr>
-              <th></th>
-              <th>HOTP (RFC 4226)</th>
-              <th>TOTP (RFC 6238)</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>Counter source</td>
-              <td>Per-use counter</td>
-              <td>Current 30-second window</td>
-            </tr>
-            <tr>
-              <td>Re-use prevention</td>
-              <td>Server tracks last counter</td>
-              <td>Server tracks last accepted window</td>
-            </tr>
-            <tr>
-              <td>Code rotation</td>
-              <td>On user action</td>
-              <td>Every 30s automatically</td>
-            </tr>
-            <tr>
-              <td>Out-of-sync risk</td>
-              <td>Yes — needs look-ahead</td>
-              <td>Yes — needs ±1 window for clock drift</td>
-            </tr>
-            <tr>
-              <td>Modern adoption</td>
-              <td>Legacy hardware tokens</td>
-              <td>Authenticator apps (default)</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+| | HOTP | TOTP |
+|---|---|---|
+| Standard | RFC 4226, 2005 | RFC 6238, 2011 |
+| What changes the code | A press of the button | 30 seconds passing |
+| How long an unused code lives | Until that code or a later one is used | 30 to 60 seconds, as the RFC recommends |
+| What the device needs | A place to keep a counter | A clock that is roughly right |
+| What the server stores | The secret and the next counter | The secret and the last step it accepted |
+| How the two sides drift apart | Codes shown and never submitted | A clock that runs fast or slow |
 
-For a deeper TOTP write-up see 
-        [our TOTP explainer](/blog/what-is-totp).
+The third row is the one that matters for security. Someone who photographs a TOTP code has about a minute. Someone who photographs a HOTP code, or gets it through a fake page, can use it next week, provided the owner has not logged in since.
 
+NIST accepts both kinds. Its [SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html) (revision 4, read on 25 December 2026) allows a value that is "either changed each time the authenticator is used or is based on a real-time clock". It also says of both that "OTP authentication is not phishing-resistant".
 
-## Where HOTP is Still Used
+## Why do HOTP counters drift, and what is the look-ahead window?
 
+The token counts every code it shows, and the server counts only the ones it accepts. Press the button twice by accident, and the token is two ahead. The server handles this by checking the next few counter values too, and the number it checks is the look-ahead window.
 
-- **Hardware tokens.** Many YubiKey and Feitian models have a HOTP button mode for legacy compatibility.
-- **Air-gapped environments.** Where you cannot rely on a synchronised clock, HOTP avoids the drift problem.
-- **Printed scratch-card OTPs.** A pre-generated list of HOTP codes printed in a passbook, used in some banking products.
+When a code matches, the server jumps past it. Every code before that point is then dead.
 
+The window makes life easier for the user and for an attacker in equal measure. The RFC gives the chance of a lucky guess as s × v ÷ 10^digits, where s is the window and v is the number of tries. For a 6-digit code and 10 tries:
 
+| Look-ahead window | Chance that 10 blind tries succeed | Unused presses it forgives |
+|---|---|---|
+| 1 | 10 ÷ 1,000,000 = 0.001% | 0 |
+| 5 | 50 ÷ 1,000,000 = 0.005% | 4 |
+| 10 | 100 ÷ 1,000,000 = 0.01% | 9 |
+| 100 | 1,000 ÷ 1,000,000 = 0.1% | 99 |
 
-## Pitfalls
+So keep it small. The RFC says that s "SHOULD be set as low as possible, while still ensuring that usability is not impacted".
 
+For a token that has drifted further, do not widen the window. Ask the user for two codes in a row, and search a longer range for that exact pair. The RFC suggests this, because forging a sequence is much harder than guessing one code.
 
-- **Drift.** Counter desynchronisation is the #1 source of support tickets. Tune the look-ahead window carefully — too small and you lock users out, too large and you increase brute-force surface.
-- **Replay.** Always advance the server counter past the last accepted value.
-- **Hardware loss.** A HOTP key is single-purpose; users will lose them. Plan recovery flows up front.
+## How should a server verify a HOTP code?
 
+Count the try first, compare next, and move the counter only if nobody else has moved it. The first and last steps must each be one atomic statement. If you read the counter, compare, and write it back afterwards, parallel requests all see the same state.
 
+This is the table, in PostgreSQL:
 
-## Modern Alternatives
+```sql
+CREATE TABLE hotp_tokens (
+  id        text     PRIMARY KEY,
+  secret    bytea    NOT NULL,            -- encrypted at rest; see below
+  counter   bigint   NOT NULL DEFAULT 0,  -- the next value the server expects
+  failures  integer  NOT NULL DEFAULT 0
+);
+```
 
-Most products that would historically have picked HOTP now reach for
-        one of:
+And this is the check:
 
+```javascript
+// verify-hotp.mjs: the server's check. `db` is a pg Pool; Node.js 18 or newer.
+import { timingSafeEqual } from 'node:crypto';
+import { hotp } from './hotp.mjs';
 
+export const LOOK_AHEAD = 5; // how many counter values one try is compared with
+export const MAX_FAILURES = 10; // in a row, for one token
 
-- [TOTP](/blog/what-is-totp) — same crypto, no counter sync issues.
-- [SMS OTP](/blog/what-is-otp) — universal handset support, instant delivery via  [a managed OTP API](/dlt-free-otp).
-- **FIDO2 / passkeys** — phishing-resistant, no shared secret to leak.
+export async function verifyHotp(db, tokenId, submitted, decrypt = (secret) => secret) {
+  if (typeof submitted !== 'string' || !/^\d{6}$/.test(submitted)) {
+    return { ok: false, reason: 'FORMAT' };
+  }
 
+  // 1. Pay for the try first. One statement, so parallel tries cannot share a count.
+  const claim = await db.query(
+    `UPDATE hotp_tokens SET failures = failures + 1
+      WHERE id = $1 AND failures < $2
+      RETURNING secret, counter`,
+    [tokenId, MAX_FAILURES],
+  );
+  if (claim.rowCount === 0) return { ok: false, reason: 'LOCKED_OR_UNKNOWN' };
 
+  // 2. Compare with the next few codes the token could show.
+  const secret = decrypt(claim.rows[0].secret);
+  const expected = Number(claim.rows[0].counter);
+  let matched = null;
+  for (let c = expected; c < expected + LOOK_AHEAD; c++) {
+    const equal = timingSafeEqual(Buffer.from(hotp(secret, c)), Buffer.from(submitted));
+    if (equal && matched === null) matched = c;
+  }
+  if (matched === null) return { ok: false, reason: 'WRONG_CODE' };
 
-## FAQ
+  // 3. Move past the code, only if nobody has moved past it already. This is single use.
+  const used = await db.query(
+    `UPDATE hotp_tokens SET counter = $2, failures = 0
+      WHERE id = $1 AND counter <= $3`,
+    [tokenId, matched + 1, matched],
+  );
+  return used.rowCount === 1 ? { ok: true } : { ok: false, reason: 'ALREADY_USED' };
+}
+```
 
-For most Indian-market apps, the practical answer is 
-        [SMS OTP via StartMessaging](/blog/what-is-otp) for
-        primary auth and TOTP as an opt-in upgrade. HOTP rarely earns its slot
-        on the menu in 2026.
+We ran it on 25 December 2026 with Node.js 26.4.0, the `pg` package and PostgreSQL 16.14:
 
+| Test | Result |
+|---|---|
+| The right code, then the same code again | Accepted, then refused |
+| 3 presses skipped, then the next code | Accepted, and the counter moved past it |
+| An older code that was never used | Refused |
+| A code 5 presses ahead, with a window of 5 | Refused |
+| 200 wrong codes at the same moment, 3 runs | 10 were compared each time, and 190 were turned away |
+| The same right code 50 times at the same moment, 3 runs | 1 accepted each time. The spare copies counted as wrong tries and left the token locked |
+| A number, an empty value or a list in place of the text | Refused, and no try was used |
+
+Four things around the code:
+
+- **Ask for the password first.** Otherwise anyone can lock a stranger's token with 10 wrong codes. The RFC says to lock the account at the limit and tell the user, so give the user a way back.
+- **Send each code once.** A used code that arrives again counts as a wrong try, so ten repeats lock the token even though the login worked. Disable the button after one tap, and do not let the client retry this request on its own.
+- **Encrypt the secrets.** The server needs the real secret to compute codes, so it cannot be hashed. The `decrypt` argument is where your key goes. RFC 4226 recommends encryption for the same reason.
+- **Use one database.** Two servers with separate counters accept the same code twice, once each.
+
+## Where does HOTP break, and where is it still used?
+
+It breaks at the counter, at theft and at restore. These are the cases to plan for.
+
+| Problem | Why | What to do |
+|---|---|---|
+| "My token stopped working" | It was pressed more times than the window forgives | Resynchronise with two codes in a row |
+| A stolen code stays good | Nothing makes it expire | Tell users to log in again if they typed a code on a wrong page. That kills the older code |
+| You restored last night's database | The server's counter went back, so codes used today are valid again | After a restore, ask each user for two codes in a row before you trust the counter |
+| The token is lost | The secret was in it | Recovery codes, or a second registered token |
+
+You will still meet HOTP in hardware tokens with a button and no clock, since a counter needs no battery-backed time. YubiKeys can be set up for it: touching the key moves its counter on and types the code. [Yubico's documentation](https://docs.yubico.com/yesdk/users-manual/application-otp/hotp.html) (read on 25 December 2026) says that if the key's counter leaves the server's window, authentication fails and the key has to be set up again with a new secret. It calls HOTP in that slot "a form of legacy support".
+
+You also use it without seeing it. Every authenticator app runs HOTP inside, with the time step in place of the counter.
+
+## Should you use HOTP in a new product?
+
+Usually not. Pick by what you need to prove.
+
+| Your situation | Use | Why |
+|---|---|---|
+| Staff or customers who log in often | TOTP or a passkey | No counter to go out of step |
+| Hardware tokens that are already deployed and only do HOTP | HOTP, with a small window | Replacing them costs more than running the check above |
+| Devices with no clock | HOTP | It is what the algorithm was made for |
+| Proving a phone number at sign-up | An SMS code | A token says nothing about a number |
+| Generating the codes you send by SMS | A secure random number | See below |
+
+The last row is a common mistake. OTP libraries offer a HOTP function, and it is tempting to use it to make SMS codes. It works, but it leaves you with a secret that produces every future code, and with a counter to look after. A random 6-digit code needs neither, and it is worthless five minutes later. Store it as a keyed hash, as our [OTP security best practices](/blog/otp-security-best-practices) show.
+
+With StartMessaging you do not generate it at all. `POST /otp/send` creates a random code, sends it by SMS and never returns it, and `POST /otp/verify` checks it, with 5 minutes and 3 tries for each code. You pay ₹0.25 per delivered OTP. The only thing added is Razorpay's gateway fee when you top up: 2% plus GST on that fee. The trade between SMS, email and authenticator apps is in our [comparison of the three](/blog/sms-otp-vs-email-magic-link-vs-totp).
+
+## Frequently Asked Questions
+
+**Q: What does HOTP stand for?**
+
+A: HMAC-based one-time password. It is defined in RFC 4226, published in December 2005. HMAC is the keyed hash at its centre. People also call it counter-based or event-based OTP, because the code changes with each use and not with time.
+
+**Q: Does a HOTP code expire?**
+
+A: Not by time. It stays valid until it is used, until a later code is used, or until the server's counter passes it. That is why a HOTP code should never be written down or read out, and why a system that needs an expiry should use TOTP.
+
+**Q: Is HOTP less secure than TOTP?**
+
+A: For most uses, yes, because a stolen code has no time limit. The arithmetic behind the two is the same. Both depend on a limit on wrong tries, both need the secret protected on the server, and neither stops a fake page that passes the code on.
+
+**Q: What look-ahead window should I use for HOTP?**
+
+A: Start at 5 and raise it only if real users fail because of it. The chance of a lucky guess grows in step with the window. When a token has drifted further, ask for two codes in a row and do not widen the window for everyone.
+
+**Q: Does Google Authenticator support HOTP?**
+
+A: Its published key format does. The setup link has a type of `hotp` beside `totp`, and for `hotp` a starting counter is required. Check the exact app and version your users have, because other authenticator apps may offer only time-based codes.
+
+---
+
+Keep HOTP for tokens that already use it, count the try before you compare, and choose TOTP for anything new. For the codes that must reach a phone number, [create a StartMessaging account](https://app.startmessaging.com/register).

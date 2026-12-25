@@ -1,120 +1,149 @@
 ---
 title: "Phone Verification at Scale: Architecture and Security Practices"
-description: "Design phone OTP verification for high traffic: idempotency, rate limits, fraud signals, fallbacks and observability, aligned with TRAI rules for Indian logins."
+description: "Run phone verification at scale: turn daily logins into a peak minute, see what to add at 10,000 and 1 lakh a day, and which limits hold across many servers."
 publishedAt: "2026-04-08"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "phone verification at scale"
-  - "OTP architecture"
-  - "SMS OTP rate limiting"
+  - "secure otp at scale"
+  - "otp architecture"
+  - "high volume otp"
+  - "bulk otp api india"
+  - "otp sms api india scale"
   - "phone auth best practices"
-  - "OTP fraud prevention"
-  - "idempotent OTP send"
-  - "login OTP India"
-  - "OTP SMS API India scale"
-  - "TRAI SMS OTP compliance"
-  - "DLT SMS high volume"
-  - "transactional SMS OTP architecture"
-  - "bulk OTP API India"
-  - "Principal Entity SMS traffic"
+  - "scale otp login"
 relatedSlugs:
+  - "queue-based-otp-delivery-bullmq-redis-india"
   - "otp-security-best-practices"
-  - "otp-rate-limiting-guide"
-  - "idempotency-keys-otp"
+  - "otp-verification-flow"
+  - "load-testing-otp-endpoints-k6-locust"
 featured: false
+summary: "Work out the busiest minute first: daily logins divided by 200 is a fair guess. Below about 10,000 logins a day one server and a direct API call are enough. Above that, move timers, limits and pending logins into a shared store, add a queue for bursts, and arrange a higher request limit before 1 lakh logins a day."
 ---
 
+Businesses send secure OTPs at scale by doing four things: they let an OTP API create and check the codes, keep each pending login in a store that all their servers share, send bursts through a queue, and count every limit in one place. The number that decides when you need each part is your busiest minute, not your monthly total.
 
-Phone verification with OTP is easy to prototype and hard to run
-        reliably at scale. Traffic spikes, carrier quirks, and targeted abuse
-        show up only after launch. This article outlines architecture and
-        security practices we recommend for teams that need dependable phone
-        verification in India and similar markets.
+This guide is for a team whose phone login works today and has to work for ten or a hundred times as many people. It turns daily logins into a peak minute, shows what to add at each size on an [OTP API](/otp-api), and has a small test of what goes wrong when a second server is added. If you are still building the first version, read the [OTP verification flow](/blog/otp-verification-flow) first.
 
+## How big is your busiest minute?
 
-## Why Naive OTP Flows Break at Scale
+Divide your logins a day by 200. That is a rule of thumb, and it comes from two assumptions you should replace with your own figures: a tenth of the day's logins fall in the busiest hour, and the busiest minute of that hour is three times its average. So the peak minute is daily × 10% ÷ 60 × 3, which is daily ÷ 200.
 
-A minimal flow stores a random code in Redis, sends SMS, and compares
-        user input. That works in demos. In production, duplicate requests,
-        double taps, flaky networks, and automated attacks create duplicate
-        sends, inconsistent state, and support load. Without idempotency keys
-        and clear rate limits, you either annoy real users or leave gaps for
-        abuse.
+One login is two API requests, a send and a verify. The StartMessaging API takes 1,200 requests a minute from one IP address across all endpoints, and 200 sends in any 10 seconds.
 
+| Logins a day | Busiest minute | API requests in that minute | Against the limit of 1,200 |
+|---|---|---|---|
+| 1,000 | 5 | 10 | 1% |
+| 10,000 | 50 | 100 | 8% |
+| 50,000 | 250 | 500 | 42% |
+| 1,00,000 | 500 | 1,000 | 83% |
+| 10,00,000 | 5,000 | 10,000 | 8 times over |
 
-Read 
-        [our guide to idempotency keys for OTP](/blog/idempotency-keys-otp) 
-        for implementation patterns that keep retries safe.
+Two things move you up the table faster than growth does. Checking the delivery of every message twice doubles the requests, so the limit arrives at about 60,000 logins a day in place of 1.2 lakh. And a sale or an exam result breaks the rule of thumb completely: 10,000 people in five minutes is 2,000 a minute, whatever the day's total is.
 
+## What should you add at each size?
 
-## Core Primitives
+Add a part when the numbers ask for it, and not before. Each one is something else that can break at night.
 
-Strong phone verification systems usually share these building blocks:
+| Logins a day | What is enough | What to add before you grow out of it |
+|---|---|---|
+| Up to 10,000 | One server, a direct API call, Redis for the timers | Idempotency keys, a delivery log, limits per number and per IP |
+| 10,000 to 50,000 | Two or more servers with one shared Redis | A [delivery figure with an alert](/blog/otp-monitoring-slos-error-budgets), and a wallet alert |
+| 50,000 to 1 lakh | The same, plus a queue for bursts | A [load test](/blog/load-testing-otp-endpoints-k6-locust), and a request for a higher limit |
+| Above 1 lakh | A higher limit that is already agreed | A second way to log in, and a second provider if an outage costs you more than its upkeep |
 
+The [queue](/blog/queue-based-otp-delivery-bullmq-redis-india) smooths a burst, but it cannot add capacity. A person on the code screen waits perhaps a minute. If the peak lasts longer than that, you need the higher limit, which our [limits page](/limits) lists as available on request. Ask weeks before the event, not on the day. Do not spread calls over many IP addresses to get around the limit; ask instead.
 
+Before you add anything, send fewer codes. An app that keeps people signed in for 30 days asks for far fewer than one that asks at every visit, and that is the cheapest scaling there is.
 
-- **Idempotent send endpoints:** The same logical request should not spam multiple SMS if the client retries.
-- **Server-side code storage:** Hash OTPs at rest; use constant-time comparison on verify.
-- **Expiry and attempt counters:** Bound the window in which a code is valid and how often verification can be tried.
-- **Per-identity and global throttles:** Limit sends per phone number, per user account, and per IP or device fingerprint.
-- **Audit logs:** Correlate send and verify events for fraud review without logging plaintext OTPs.
+## What breaks when you add a second server?
 
+Everything that one server kept in its own memory. A resend timer in memory works perfectly with one process. With three, a user whose taps land on different servers meets three separate timers.
 
+We tested exactly that on 25 December 2026, with Node.js 26.4.0 and Valkey 9.1. We started three copies of the server from our [resend timer tutorial](/blog/otp-resend-cooldown-implementation), and sent 30 requests at the same moment for each of 20 numbers, spread over the three. The SMS API was a local stub, so nothing was sent.
 
-Our 
-        [OTP verification flow](/blog/otp-verification-flow) 
-        article walks through end-to-end sequencing if you are designing from
-        scratch.
+| Where the timer lives | Sends accepted for 20 numbers | Most for one number |
+|---|---|---|
+| In each server's memory | 60 | 3 |
+| In Redis, set and checked in one command | 20 | 1 |
 
+The first row means three SMS to one person, three charges, and two codes that do not work. Nothing in the logs looks wrong, because each server followed its own rule.
 
-## Fraud and Abuse Controls
+So before the second server goes live, move this list out of memory:
 
-Attackers probe OTP flows for account takeover, fake signups, and SMS
-        pumping. Mitigations include velocity checks, device and behavioral
-        signals, CAPTCHA or proof-of-work on suspicious paths, and monitoring
-        for unusual country or carrier shifts.
+| What | Where it belongs | What goes wrong otherwise |
+|---|---|---|
+| The pending login: number, purpose, `requestId` | Redis, found by a random id in an HttpOnly cookie | The verify lands on another server and answers "start again" |
+| The resend timer and the send counts | Redis, checked and set in one step | Extra SMS, as in the test |
+| The idempotency key for a send | Saved with the pending login before the API is called | A retry from another server texts a second code |
+| Limits per IP address and overall | Redis | Each server allows the full amount |
+| Failed tries across several codes | Redis or your database, added to before the check | A script gets more guesses than you meant |
 
+The API holds the rest for you. When it creates the code, it also counts the 3 tries, the 5 minutes and the single use, so all of your servers see the same answer. If you check codes yourself, the count of tries must go up in one atomic step before the comparison. Reading the count, comparing and then adding one lets parallel guesses through. The [database schema guide](/blog/otp-database-schema-best-practices) has the statement.
 
-Layer these with product policy: for example requiring a second factor
-        before high-risk actions even after a phone is verified. See 
-        [preventing OTP fraud](/blog/prevent-otp-fraud) 
-        for a focused checklist.
+## How does security change with size?
 
+The attacks stay the same, but they get harder to see. On 1,000 logins a day, 500 fake requests stand out. On 1 lakh a day they are half a percent, and no graph shows them.
 
-## Observability and SLOs
+- **Watch shares, not totals.** Codes entered correctly divided by codes sent falls when a script asks for codes it will never use. Look at it per hour and per route.
+- **Keep a ceiling for the whole app.** Limits per number and per IP address do not see an attack spread over thousands of both. A total limit of 3 to 5 times your normal peak does, and it should raise an alert. The [rate limiting guide](/blog/otp-rate-limiting-guide) has starting values.
+- **Challenge before you send.** Ask for a bot check on the send form when the visitor is unknown or the total limit is close.
+- **Expect shared addresses.** Indian mobile operators put many people behind one address, so a strict limit per IP blocks real users first when you grow. Raise it with your traffic and let the bot check do more of the work.
+- **Give the API key fewer places to live.** More servers and more people mean more copies. Keep it in a secret store, set an IP allow list on it, and [practise replacing it](/blog/sms-api-key-rotation-developers).
+- **Ask for more than a code when it matters.** At scale some of your users will be hit by SIM swaps and phishing, and then the real code reaches the wrong person. Hold money movements and number changes for a second check.
 
-Define service level objectives for OTP: for example percentage of
-        sends accepted within a few seconds, verification success rate, and
-        p95 latency on your verify API. Export metrics per route, carrier where
-        available, and error class from your SMS provider.
+The full list of controls, with sources, is in [OTP security best practices](/blog/otp-security-best-practices).
 
+## What does it cost, and how much should the wallet hold?
 
-Alert on drops in delivery success or spikes in verify failures, which
-        often precede user complaints. Pair metrics with structured logging and
-        trace IDs across your API and the SMS layer.
+A delivered OTP is ₹0.25 at every volume, and verifying is free. With one code for each login and every code delivered:
 
+| Logins a day | OTPs in 30 days | Cost | Three days in the wallet |
+|---|---|---|---|
+| 1,000 | 30,000 | ₹7,500 | ₹750 |
+| 10,000 | 3,00,000 | ₹75,000 | ₹7,500 |
+| 1,00,000 | 30,00,000 | ₹7,50,000 | ₹75,000 |
 
-## SMS Provider Strategy
+Resends come on top. If 1 login in 10 needs a second code, add 10%. Razorpay's fee, 2% plus GST on that fee, is added when you top up the wallet.
 
-At scale, single-vendor dependency is risky. Many teams abstract SMS
-        behind an interface and maintain failover or migration paths. If you
-        operate in India, factor in DLT and template management: 
-        [compare pricing](/pricing) 
-        and operational load when you choose between self-serve DLT and a 
-        [DLT-free OTP API](/dlt-free-otp)
-        .
+The last column is the one that causes outages. The wallet is prepaid, and an empty one answers `400 INSUFFICIENT_BALANCE` to every send. Read `otpsRemaining` from `GET /wallet/balance` on a schedule, and warn somebody when it covers less than three busy days.
 
+At several lakh codes a month, compare this with sending on your own DLT registration, where prices come in volume slabs. Our [OTP API price comparison](/blog/otp-api-pricing-comparison-india) has the figures. The trade is paperwork and template approvals against a lower rate, with [no DLT registration](/dlt-free-otp) of your own on our side.
 
-When you are ready to change vendors, follow a 
-        [migration checklist](/blog/migrate-sms-provider-checklist) 
-        to reduce downtime.
+## In what order should you do the work?
 
+By how much each step protects for the effort it takes.
 
-## FAQ
+1. Measure your real busiest minute from last month's logs.
+2. Move timers, limits and pending logins into a shared store, and repeat the three-server test on your own code.
+3. Save an idempotency key with each login before the first API call.
+4. Store every `messageId` and collect the delivery status, so that you know your normal month.
+5. Set the two alerts: 10 failures in the last 50 codes, and less than three days of wallet.
+6. Load test your own servers against a stub at twice the peak.
+7. Ask for a higher limit once the peak passes 300 logins a minute. At 600 the API starts to refuse requests.
+8. Add a second way to log in, such as email, for the day an operator has trouble.
 
-See the FAQ block above for concise answers on attempts, fallbacks, and
-        API boundaries.
+## Frequently Asked Questions
 
+**Q: How do businesses send secure OTP and phone verification at scale?**
+
+A: They let an OTP API create, send and check the codes, and keep the pending login in a store that every server shares. Bursts go through a queue. Limits on sends and tries are counted in one place, and an alert watches the share of codes that arrive.
+
+**Q: How many OTPs a minute can the StartMessaging API handle?**
+
+A: The published limits are 200 sends in 10 seconds and 1,200 requests a minute per IP address across all endpoints. With one send and one verify for each login, that is 600 logins a minute. Higher limits are available on request.
+
+**Q: Do I need a second SMS provider at scale?**
+
+A: Only when an outage of the first costs more than keeping the second ready. It has to be registered, tested every week and used only after a clear refusal, never after a timeout, or users get two codes. A second way to log in is often the cheaper answer.
+
+**Q: Can a database do this without Redis?**
+
+A: Yes. What matters is that every server uses the same store and that each check and write is one atomic step. A unique index or a conditional `UPDATE` does that in SQL.
+
+---
+
+Start with last month's logs and find your busiest minute. If it is above 300 logins, plan the queue and the higher limit now; if it is below, fix the shared store first. To try the API, [create a StartMessaging account](https://app.startmessaging.com/register).

@@ -1,8 +1,8 @@
 ---
 title: "Android 17 Withholds OTP SMS for 3 Hours: SMS Retriever Migration"
-description: "Android 17 withholds OTP SMS from most apps for 3 hours. Migrate your app to the SMS Retriever and User Consent APIs, with Kotlin code and server hash setup."
+description: "Android 17 delays OTP SMS by three hours for most apps targeting API level 37. Who is affected, Google's dates, and what to change for a fixed or custom SMS."
 publishedAt: "2026-11-06"
-updatedAt: "2026-11-06"
+updatedAt: "2026-12-25"
 category: "tutorials"
 country: "in"
 author: "StartMessaging Team"
@@ -15,270 +15,336 @@ keywords:
   - "android otp sms withheld 3 hours"
   - "sms retriever hash otp india"
   - "android 17 behavior changes otp"
+  - "android 17 sms otp protection"
 relatedSlugs:
   - "otp-autofill-android-ios-sms-retriever"
   - "send-otp-kotlin-android"
   - "send-otp-jetpack-compose"
   - "sms-otp-trends-india"
-image: "/blog/images/android-17-otp-sms-withheld-sms-retriever-migration.webp"
 featured: false
+summary: "From Android 17, an app that targets API level 37 and reads OTPs from the inbox gets each code three hours late, after it has expired. Apps on a lower target level are not delayed for plain OTP messages. Move to SMS User Consent when the provider's message is fixed, or SMS Retriever when you can add your app hash."
 ---
 
-Meera leads the Android team at a Pune lending app with 1.4 million installs. In October she flashed the Android 17 beta onto a Pixel, opened her own app, requested a login code, and watched the OTP field stay empty. The SMS arrived in the Messages app within four seconds. Her app, which had read OTPs automatically for three years, never saw it. She assumed a broken build. It was not a build. It was the single biggest **Android 17 OTP SMS** change in a decade, and it will hit every Indian app that still reads codes straight from the inbox.
+Android 17 delays an OTP SMS by three hours for most apps that target API level 37 or higher: the `SMS_RECEIVED_ACTION` broadcast is withheld and SMS provider queries are filtered. Google exempts certain apps "such as the default SMS assistant app, connected device companion apps, etc." and points the rest to the SMS Retriever or SMS User Consent API.
 
-This tutorial explains exactly what Android 17 withholds and for how long, which apps are affected, how to migrate to the SMS Retriever API and the SMS User Consent API with working Kotlin, and what has to change on the server so the message you send through the StartMessaging [OTP API](/otp-api) (₹0.25 per OTP, no DLT registration required) is one Android will hand to your app. Meera's team shipped the migration in four working days. Here is the path they took, including the one decision about DLT templates that decides which API you can use.
+This brief states the **Android 17 OTP SMS** change from Google's own pages, read on 24 December 2026, with the dates, who is affected and the migration steps. The API to move to depends on who writes the message: codes sent through the StartMessaging [OTP API](/otp-api) are one fixed text, which means SMS User Consent; an editable template can carry the SMS Retriever hash.
 
-## What Android 17 Actually Changes for OTP SMS
+## What does Android 17 change for OTP SMS?
 
-Android 17 is one of nine 2027 shifts for OTP pipelines; the [SMS OTP in India 2027 hub](/blog/sms-otp-trends-india) has the full calendar.
+Android 17 makes an app wait three hours before it can read an OTP SMS that was not addressed to it, and for a plain OTP message the rule applies only once the app targets API level 37. Google's page [Behavior changes: Apps targeting Android 17](https://developer.android.com/about/versions/17/behavior-changes-17#sms-otp-protection) says:
 
-Android 17 (API level 37) adds a behaviour change that Google documents under "SMS OTP protection". When a standard-format one-time code arrives by SMS, the system withholds that message from most apps for three hours after receipt. Two things happen during that window. The `SMS_RECEIVED` broadcast is not delivered to apps other than the default SMS app and designated companion apps. And queries against the SMS content provider (`content://sms`) filter the message out, so an app that polls the inbox looking for a six-digit code finds nothing.
+> For most apps targeting Android 17 (API level 37) or higher, these SMS messages do not become available until three hours after receipt. This delay is intended to help prevent OTP hijacking. During this three hour delay, the `SMS_RECEIVED_ACTION` broadcast is withheld and SMS provider database queries are filtered. The SMS message is available to these apps after the delay.
 
-After three hours the message becomes visible through both paths. By then the OTP has expired, so for login flows the practical effect is permanent: the inbox-reading approach is dead on Android 17.
+"These SMS messages" are what the page calls standard SMS messages: "SMS messages containing an OTP that do not use the WebOTP or SMS Retriever formats". `SMS_RECEIVED_ACTION` is the constant behind the `android.provider.Telephony.SMS_RECEIVED` broadcast that inbox-reading apps register for. The same page opens by saying its changes "apply exclusively to apps that are targeting Android 17 or higher", so an app on a lower target level is outside this rule.
 
-Google's reasoning is straightforward. OTP-stealing malware has been the single most common Android banking threat in India for years. An app that holds `READ_SMS` or `RECEIVE_SMS` can lift a code the moment it lands, and the platform cannot tell a legitimate lending app from a trojan that asked for the same permission. Withholding the message for three hours removes the value of the permission entirely. Google Play policy already restricted those permissions to default SMS and backup apps in 2019; Android 17 enforces it at the operating system.
+The exemption is one sentence, quoted here in full: "Certain apps such as the default SMS assistant app, connected device companion apps, etc., are exempted from this delay." The companion page, Behavior changes: all apps (`developer.android.com/about/versions/17/behavior-changes-all`), names "the default SMS handler" as exempt from the older hash-format delay, and it covers two more message formats for which the target level does not matter.
 
-| Behaviour | Android 16 and earlier | Android 17 |
+| Message format | Delayed for | Applies to | Since |
+|---|---|---|---|
+| Standard OTP SMS: no app hash, no domain line | Most apps, apart from the exempt ones | Apps targeting API level 37 or higher | Android 17 |
+| SMS Retriever format: carries an 11-character app hash | Most apps, apart from the exempt ones and the app that owns the hash | All apps | "previous versions of Android", per the page |
+| WebOTP format: a last line of the form `@domain #code` | Apps that can read SMS but are not the intended recipient, "as determined by domain verification" | All apps, "regardless of their target API level" | Android 17 |
+
+Three things follow from that text.
+
+1. **The SMS is not blocked.** It still [travels from your server to the handset](/blog/how-otp-works-step-by-step) and the user can open it in the messaging app. What waits is another app's access to it through the broadcast or the SMS provider.
+2. **Three hours outlasts the code.** A StartMessaging code is valid for 5 minutes, so for a login screen a three-hour delay is the same as never.
+3. **Google names two replacements.** The page says apps that read SMS for OTP extraction "should transition to using SMS Retriever or SMS User Consent APIs to ensure continued functionality".
+
+Google Play has had its own rule on these permissions for longer. Its policy page Use of SMS or Call Log permission groups (`support.google.com/googleplay/android-developer/answer/10208820`, read on 24 December 2026) gives the permitted uses as "default SMS handling, default Phone handling, or Assistant handling capability" plus a list of named exceptions, and lists "Account or device authentication via broad access to SMS or Call Log permissions" among the invalid uses. Reading login codes from the inbox was already on Play's list of invalid uses; Android 17 adds a delay in the platform itself.
+
+## When does the delay reach your app?
+
+The delay reaches your users on the day you release a build with `targetSdk` 37, on phones running Android 17. There is no calendar date on which it switches on for every app. The dated milestones below come from Google's [Android 17 release notes](https://developer.android.com/about/versions/17/release-notes) and its [target API level requirements](https://developer.android.com/google/play/requirements/target-sdk) page, both read on 24 December 2026.
+
+| Date | What happened | Source |
 |---|---|---|
-| `SMS_RECEIVED` broadcast for an OTP-format SMS | Delivered to any app holding `RECEIVE_SMS` | Withheld for 3 hours from non-default apps |
-| Query `content://sms` for a fresh OTP | Returns the message | Message filtered out for 3 hours |
-| Default SMS app | Full access | Full access |
-| Companion device apps (watches, Auto) | Full access | Full access |
-| SMS Retriever API (hash in message) | Works, no permission | Works, no permission |
-| SMS User Consent API (one-time prompt) | Works, no permission | Works, no permission |
+| 13 February 2026 | Android 17 Beta 1 | Release notes |
+| 26 February 2026 | Beta 2. Its notes list "SMS OTP Protection": Android 17 "delays programmatic access to OTP messages by three hours for most apps" | Release notes |
+| 26 March 2026 | Beta 3, Platform Stability: "The API surface is now locked" | Release notes |
+| 16 April 2026 | Beta 4, the "last scheduled beta" | Release notes |
+| 1 June 2026 | Beta 4.1 | Release notes |
+| 31 August 2026 | Google Play: new apps and app updates must target Android 16 (API level 36) or higher, with an extension on request to 1 November 2026 | Target API level page |
+| Your own release date | Your first build with `targetSdk` 37 starts the delay for its users on Android 17 | Behaviour changes page |
+| Not announced | A Google Play requirement to target API level 37 | The target API level page lists none |
 
-"Standard-format" matters. The detection is heuristic: a short message containing a 4 to 8 digit code and the usual wording. Every OTP StartMessaging delivers through its pre-approved templates matches that pattern, which is the point. Do not try to write a template that dodges the detector. Operators flag odd OTP wording, and you would be fighting the platform instead of using the two APIs it built for this.
+Android 17 itself is out: Google's Get Android 17 page offers it over the air for Pixel 6 and later. The release notes page as read for this post ends at Beta 4.1, so this post gives no date for the stable release.
 
-## Who Is Affected, and Who Is Not
+Read the two Google Play rows together. Today Play obliges you to target API level 36, not 37, so raising the target to 37 is your own decision and the delay arrives with that release. The Beta 3 notes already invited developers to "publish your Android 17-targeted apps to the Google Play Store", so targeting level 37 has been possible since March 2026. The target API level page gives no date for a Play requirement at level 37, and this post does not guess one. The other handset and regulatory changes due next year are in the [SMS OTP in India 2027 hub](/blog/sms-otp-trends-india).
 
-Meera's app was affected because it had been grandfathered. It shipped before the 2019 Play policy, kept `RECEIVE_SMS` through a permissions declaration form, and never moved. If your app does any of the following, Android 17 breaks your autofill:
+## Who is affected, and who is not?
 
-- Declares `RECEIVE_SMS` or `READ_SMS` and parses the code from the broadcast.
-- Polls `content://sms` after calling the send endpoint.
-- Uses a third-party "auto OTP" library that wraps one of the above.
+You are affected if your app reads the code out of the inbox and targets API level 37. You are not affected if it already uses SMS Retriever or SMS User Consent, or has no autofill at all. Inbox reading takes three forms:
 
-If your app already uses the SMS Retriever API or the SMS User Consent API, nothing changes. Both APIs are provided by Google Play services, both work without any SMS permission, and Android 17 explicitly exempts them because the user, or the message itself, grants the access.
+- The manifest declares `RECEIVE_SMS` or `READ_SMS`, and a receiver parses the code from the `SMS_RECEIVED` broadcast.
+- Code queries the SMS provider (`content://sms`) after asking the backend to send.
+- A third-party "auto OTP" library does one of the two on your behalf.
 
-React Native and Flutter apps are affected in the same way; the platform behaviour sits below the framework. The fix is the same two APIs, reached through a native module or a plugin that wraps them. The server-side changes described below apply to every stack, which is why the backend rules from our [mobile OTP backend guide](/blog/mobile-app-otp-backend-react-native-flutter) still hold: the client never calls the SMS gateway directly.
+What happens to a plain OTP SMS on an Android 17 phone then depends on the build:
 
-One more group is affected without knowing it: apps that read the OTP from the notification shade using a `NotificationListenerService`. That path depends on the default SMS app posting a notification, which it still does on Android 17, but Play policy treats notification scraping of OTPs the same way it treats `READ_SMS`. Do not migrate to it.
+| Your build | Plain OTP SMS on an Android 17 phone | What to do |
+|---|---|---|
+| Uses SMS Retriever or SMS User Consent, no SMS permission | Unchanged | Nothing |
+| Reads the inbox, targets API level 36 or lower | Not delayed, going by Google's text: the standard-message rule is for apps targeting level 37 | Migrate before the release that raises the target |
+| Reads the inbox, targets API level 37 or higher | Withheld for three hours | Do not ship that release until the migration is in it |
 
-## How the SMS Retriever API Works
+Say an app reads the inbox and its current release targets API level 36. On an Android 17 phone its autofill keeps working for a plain OTP message. The team then raises `targetSdk` to 37 for an unrelated reason and changes nothing else. From that release, on the same phones, the broadcast does not arrive while the code is valid, the field stays empty and the user types the code by hand. Nothing fails loudly: there is no crash and no error, only a slower login.
 
-The SMS Retriever API lets your app receive exactly one SMS, the one addressed to it, without any permission and without the user doing anything. The trick is in the message. The SMS must be no longer than 140 bytes, must contain the one-time code, and must end with an 11-character hash that identifies your app. Google Play services sees the hash, matches it against the app that called `startSmsRetriever()`, and hands that app the full message body. No other app gets it, and the user never sees a permission prompt.
+Three more cases are worth a line each:
 
-Older guides show a `<#>` prefix at the start of the message. Current Google documentation no longer requires it; only the trailing hash matters. Keep the prefix out, it wastes bytes and confuses DLT template reviewers.
+- **Apps with an SMS permission for another purpose.** Google Play's exception list includes uses such as "SMS-based money management". Holding the permission under an exception is not the same as being exempt from the delay: Google's sentence exempts "certain apps such as the default SMS assistant app, connected device companion apps, etc.", and says no more about which apps those are.
+- **React Native and Flutter apps.** The rule sits in the platform, below the framework, so check the native modules and plugins your app pulls in. The server side does not change: the app still talks to your backend, and [your backend calls the OTP API](/blog/send-otp-any-framework#react-native-and-flutter).
+- **Notification listeners.** Reading the code from the SMS notification is not a way round the delay, and that door closed a release earlier. Android 15's Behavior changes: all apps page (`developer.android.com/about/versions/15/behavior-changes-all`, read on 25 December 2026) says: "Android will stop untrusted apps that implement a NotificationListenerService from reading unredacted content from notifications where an OTP has been detected."
 
-The hash is derived from your package name and your signing certificate, so it is stable for a given build but different between debug, upload and Play App Signing keys. Compute it once per signing key:
+## Which API replaces inbox reading: fixed message or your own template?
+
+If you cannot edit the SMS text, use the SMS User Consent API, which costs the user one tap. If you can add your 11-character app hash to the text, use the SMS Retriever API, which costs none. Google's comparison page, Which API should I use? (`developers.google.com/identity/sms-retriever/choose-an-api`, read on 24 December 2026), draws the line in the same place: SMS Retriever when you control the message, SMS User Consent when you do not.
+
+| Who writes your OTP SMS | Can the app hash be added? | Android API | User taps |
+|---|---|---|---|
+| The StartMessaging OTP API: one fixed message | No | SMS User Consent | 1 |
+| Any provider that sends a fixed or shared template | No | SMS User Consent | 1 |
+| A provider that sends your own template (in India, on your own DLT header and template) | Yes, if the registered text carries the hash | SMS Retriever | 0 |
+| You do not know yet | Unknown | SMS User Consent, because it needs nothing added to the message | 1 |
+
+Every OTP sent through our API is this text, shown with a sample code:
+
+```text
+Your OTP is 482913. Do not share this code with anyone. Powered by Start Messaging.
+```
+
+You cannot change the wording or the sender name, which is what lets you send without your own DLT registration. So an app hash cannot be appended, a WebOTP domain line cannot be appended, and the SMS Retriever API cannot be used with these messages. `templateId` from older integrations is still accepted by `POST /otp/send` and has no effect, and no field adds text to the message. Sending on your own DLT header and templates is available on request; it is not part of the self-serve OTP API.
+
+The fixed message carries what SMS User Consent asks of the text on Google's comparison page, a 4 to 10 character alphanumeric code with at least one number. The page's other condition is about the phone, not the message: the sender must not be in the user's contacts. The [OTP autofill guide for Android, iOS and web](/blog/otp-autofill-android-ios-sms-retriever) lists the requirement of every mechanism in one table, iOS and browsers included, and this post does not repeat it.
+
+## How do you migrate, step by step?
+
+The migration is five steps: find the inbox-reading code, build the API your message allows, remove the permissions, test on an Android 17 image, and roll out with a metric that would show a miss.
+
+### Step 1: Find every place the app reads the inbox
+
+Two searches from the project root cover your own sources:
 
 ```bash
-# Export the signing cert, hex-encode it, hash it with the package name, take 11 chars
-keytool -exportcert -alias upload -keystore release.keystore | xxd -p | tr -d "[:space:]" > cert.hex
-echo -n "in.meerapay.app " | cat - cert.hex | sha256sum | tr -d "[:space:]-" | xxd -r -p | base64 | cut -c1-11
+grep -rnE "READ_SMS|RECEIVE_SMS" app/src/main/AndroidManifest.xml
+grep -rnE "SMS_RECEIVED|Telephony\.Sms|content://sms" app/src
 ```
 
-The output looks like `FA+9qCX9VSu`. Store it as a server-side config value per build variant. Google also publishes an `AppSignatureHelper` class that computes the same value at runtime on the device; use it during development to confirm the value, never in production, because the server has to know the hash before the SMS is sent.
+The first prints the permission lines, the second every receiver filter and provider query. A library can add the permission without a line in your own manifest, so also open the Merged Manifest tab in Android Studio and search it for the same two permission names.
 
-A message that satisfies the Retriever looks like this:
+### Step 2: With a fixed message, build SMS User Consent
 
-```text
-483921 is your MeeraPay login code. Valid 5 minutes. FA+9qCX9VSu
-```
-
-That is 71 bytes in GSM-7, well under the limit, and matches the "standard OTP format" that Android 17 withholds from everyone except the app whose hash it carries.
-
-## The Server Side: Getting the Hash Into the Message
-
-This is where Indian apps have to make a decision, because the hash has to be inside the SMS body, and who controls the body depends on how you send.
-
-StartMessaging offers two routes for OTP SMS in India. The DLT-free route sends through StartMessaging's own pre-approved DLT templates. You post the phone number and the code, and the message text is StartMessaging's. That route exists so that a startup can send its first OTP in five minutes with no entity registration, no header, and no template approval. The cost of that convenience is that the template text is fixed. You cannot append your app hash to it, so the SMS Retriever API cannot match it. On that route, use the SMS User Consent API described below; it needs nothing special in the message.
-
-The second route is your own DLT template. If your business already holds a Principal Entity ID and a registered header, you register a template whose text ends with a variable, and pass the hash as that variable on every send. StartMessaging's send endpoint accepts a `templateId` for DLT routes and a `variables` object that carries the OTP plus any custom placeholders your template defines.
-
-Register the template text with the hash slot at the end:
-
-```text
-{#var#} is your MeeraPay login code. Valid 5 minutes. {#var#}
-```
-
-Then send through the API. The request below is a plain HTTP call from your backend; no client library is needed:
+With a StartMessaging OTP the server request needs no change. This is the whole send call, as the API reference gives it:
 
 ```bash
 curl -X POST https://api.startmessaging.com/otp/send \
-  -H "X-API-Key: sm_live_xxxxxxxxxxxxxxxx" \
   -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -H "X-Idempotency-Key: $(uuidgen)" \
   -d '{
-    "phoneNumber": "+919876543210",
-    "templateId": "1107161234567890123",
-    "variables": {
-      "otp": "483921",
-      "appHash": "FA+9qCX9VSu"
-    },
-    "idempotencyKey": "login-7f3a8c-20261106-1"
+    "phoneNumber": "+919876543210"
   }'
 ```
 
-Your backend generates the six-digit code, stores its hash with an expiry, and sends it in `variables.otp`. The second placeholder carries the app hash; name it the way you named it when the template was set up in your StartMessaging dashboard, and confirm the placeholder names there before you ship. The `idempotencyKey` stops a retried request from sending a second SMS, which matters more than usual here because a duplicate message with the same hash confuses the Retriever on the device.
+The response carries `data.requestId`, and the code the user submits goes to `POST /otp/verify` with that id, as the [OTP verification flow](/blog/otp-verification-flow) lays out. The whole flow, a small backend plus an Android Views screen that calls it, is built in the [Kotlin Android tutorial](/blog/send-otp-kotlin-android).
 
-Three details decide whether the DLT reviewer approves the template. The hash variable is a free-text variable, and under the 2026 variable tagging rules it should be tagged as alphanumeric with a maximum length of 11. The whole message, with a six-digit code and the hash filled in, must stay under 140 bytes; count it after substitution, not before. And the text must still read as a transactional OTP, because the same wording also has to pass Android's "standard format" detection. Our [DLT template variable rules](/blog/dlt-template-variables-rules-india) post covers the tagging in detail.
+On the device, the full Kotlin class for SMS User Consent is in the autofill guide linked above, so it is not copied here. Three rules from Google's pages decide whether it works:
 
-Verification does not change at all. When the user submits the code, your backend calls `POST /otp/verify` with the `otpRequestId` from the send response and the code the user typed. The platform APIs on the phone only change how the code gets into the text field.
+1. **Listen first, send second.** Google's overview says: "An SMS message received prior to starting SMS User Consent will not be forwarded to your app."
+2. **Pass `null` as the sender filter.** The sender of this SMS is not yours to choose.
+3. **Keep the field editable.** The user can decline the prompt, and the SMS may arrive on a different device from the one running the app.
 
-## Client Implementation in Kotlin
+### Step 3: With your own template, add the app hash and use SMS Retriever
 
-The client flow has three steps: start the Retriever before you request the OTP, register a receiver for the single broadcast Play services will send, and parse the code out of the message. The order matters. If you call the send endpoint first and the SMS arrives before the Retriever is listening, the message is lost to your app and the user types it by hand.
+This step applies only when your provider sends text you control. Google's server guide (`developers.google.com/identity/sms-retriever/verify`, read on 24 December 2026) sets three requirements for the message: it must be no longer than 140 bytes, contain a one-time code, and include an 11-character hash string that identifies your app. The page lists no `<#>` prefix, which older tutorials show at the start of the message. A message that fits looks like this:
 
-Add the dependency:
-
-```kotlin
-// build.gradle.kts (app)
-dependencies {
-    implementation("com.google.android.gms:play-services-auth-api-phone:18.1.0")
-}
+```text
+Your login code is 482913. It is valid for 5 minutes. FA+9qCX9VSu
 ```
 
-Start the Retriever, then call your backend:
+That is 65 bytes: 53 characters of text, one space and the 11-character hash, each a single byte. `FA+9qCX9VSu` is the sample hash from Google's page, not a real app's.
 
-```kotlin
-// LoginViewModel.kt
-import com.google.android.gms.auth.api.phone.SmsRetriever
+The hash is the first 11 characters of the base64-encoded SHA-256 of your package name, a space, and your signing certificate as lower-case hex. Two commands compute it:
 
-fun requestOtp(context: Context, phone: String) {
-    val client = SmsRetriever.getClient(context)
-    client.startSmsRetriever()
-        .addOnSuccessListener {
-            // Listening for up to 5 minutes. Only now ask the backend to send.
-            viewModelScope.launch { api.sendOtp(phone) }
-        }
-        .addOnFailureListener { e ->
-            // Play services unavailable or outdated: fall back to manual entry
-            Log.w("Otp", "SMS Retriever unavailable: ${e.message}")
-            viewModelScope.launch { api.sendOtp(phone) }
-        }
-}
+```bash
+# 1. The signing certificate as one lower-case hex string
+keytool -exportcert -alias upload -keystore release.keystore | xxd -p | tr -d "[:space:]" > cert.hex
+
+# 2. Package name, one space, the hex, then SHA-256, base64, first 11 characters
+printf '%s ' com.example.myapp | cat - cert.hex | sha256sum | tr -d "[:space:]-" | xxd -r -p | base64 | cut -c1-11
 ```
 
-Receive the message. On Android 13 and later the receiver must be registered with the `SEND_PERMISSION` constant so that only Play services can trigger it:
+Both commands were run for this post on macOS, in zsh 5.9 and in bash 3.2, against a throwaway keystore, and the result matched an independent SHA-256 computation of the same string. Google's page folds the steps into one pipeline that feeds the hex through a command substitution. In bash that pipeline returned the same value. In zsh, the default shell on macOS, the substitution did not read the pipe: the command hung waiting on standard input, and with standard input closed it printed a wrong hash and no error. Google's page also warns that its pipeline gives no error when `keytool` fails, so run the `keytool` part by itself first.
+
+Three more points from the same page:
+
+- **One hash per signing certificate.** A debug build and a release build are signed with different certificates, so their hashes differ.
+- **Play app signing.** If you use app signing by Google Play, the page says to download your app signing certificate from the App signing section of the Play console, import it into a temporary keystore and compute the hash from that.
+- **Never compute it on the client.** Google's sample app has an `AppSignatureHelper` class that prints the value on a device. The page says to remove it once you have the hash and not to use hash strings computed on the client in your messages.
+
+In India, a template you control means a DLT registration of your own, and the hash has to be part of the registered text, as fixed words or in a variable slot, within the [DLT template variable rules](/blog/dlt-template-variables-rules-india). The value is the same on every message for one signing certificate, so only test builds need a different one. This post did not take such a template through DLT approval; ask your provider how they register it.
+
+The client is a small class with the same shape as the consent reader, minus the prompt:
 
 ```kotlin
-// OtpSmsReceiver.kt
+// SmsRetrieverOtpReader.kt
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import androidx.activity.ComponentActivity
 import androidx.core.content.ContextCompat
+import androidx.core.os.BundleCompat
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
 import com.google.android.gms.auth.api.phone.SmsRetriever
 import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Status
 
-class OtpSmsReceiver(private val onCode: (String) -> Unit) : BroadcastReceiver() {
+/**
+ * Reads one OTP SMS through the SMS Retriever API.
+ * Works only for a message that carries this app's 11-character hash.
+ * Create it as a property of the Activity.
+ */
+class SmsRetrieverOtpReader(
+    private val activity: ComponentActivity,
+    private val onCode: (String) -> Unit,
+    private val onTimeout: () -> Unit = {},
+) : DefaultLifecycleObserver {
 
-    override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != SmsRetriever.SMS_RETRIEVED_ACTION) return
-        val extras = intent.extras ?: return
-        val status = extras.get(SmsRetriever.EXTRA_STATUS) as? Status ?: return
+    // One run of 4 to 6 digits that is not part of a longer number.
+    private val codePattern = Regex("""(?<!\d)\d{4,6}(?!\d)""")
 
-        when (status.statusCode) {
-            CommonStatusCodes.SUCCESS -> {
-                val body = extras.getString(SmsRetriever.EXTRA_SMS_MESSAGE) ?: return
-                // First 4 to 8 digit run is the code. Keep the regex strict.
-                Regex("""\b(\d{4,8})\b""").find(body)?.groupValues?.get(1)?.let(onCode)
-            }
-            CommonStatusCodes.TIMEOUT -> {
-                // 5 minutes passed with no matching SMS. Leave the field editable.
+    private val receiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != SmsRetriever.SMS_RETRIEVED_ACTION) return
+            val extras = intent.extras ?: return
+            val status = BundleCompat.getParcelable(
+                extras, SmsRetriever.EXTRA_STATUS, Status::class.java
+            ) ?: return
+
+            when (status.statusCode) {
+                CommonStatusCodes.SUCCESS -> {
+                    // The whole message, hash included. The first match is the code.
+                    val sms = extras.getString(SmsRetriever.EXTRA_SMS_MESSAGE).orEmpty()
+                    codePattern.find(sms)?.value?.let(onCode)
+                }
+                CommonStatusCodes.TIMEOUT -> onTimeout() // five minutes, no matching SMS
             }
         }
     }
 
-    companion object {
-        fun register(context: Context, receiver: OtpSmsReceiver) {
-            ContextCompat.registerReceiver(
-                context,
-                receiver,
-                IntentFilter(SmsRetriever.SMS_RETRIEVED_ACTION),
-                SmsRetriever.SEND_PERMISSION,
-                null,
-                ContextCompat.RECEIVER_EXPORTED
-            )
-        }
+    init {
+        activity.lifecycle.addObserver(this)
+    }
+
+    override fun onCreate(owner: LifecycleOwner) {
+        ContextCompat.registerReceiver(
+            activity,
+            receiver,
+            IntentFilter(SmsRetriever.SMS_RETRIEVED_ACTION),
+            SmsRetriever.SEND_PERMISSION, // only Google Play services may send to this receiver
+            null,
+            ContextCompat.RECEIVER_EXPORTED,
+        )
+    }
+
+    override fun onDestroy(owner: LifecycleOwner) {
+        activity.unregisterReceiver(receiver)
+    }
+
+    /** Starts listening, then runs [thenSend]. Call it once per OTP, resends included. */
+    fun listen(thenSend: () -> Unit) {
+        SmsRetriever.getClient(activity)
+            .startSmsRetriever()
+            .addOnCompleteListener { thenSend() } // send even if listening failed
     }
 }
 ```
 
-Register the receiver when the OTP screen appears and unregister when it leaves. In an Activity that is `onStart` and `onStop`; in Jetpack Compose use a `DisposableEffect` keyed on the screen, as shown in our [Compose OTP tutorial](/blog/send-otp-jetpack-compose). The Ktor and Retrofit client code for the send and verify calls is unchanged from the [Kotlin OTP guide](/blog/send-otp-kotlin-android); only the Retriever wiring is new.
+It needs `com.google.android.gms:play-services-auth-api-phone` at 18.3.1, the version on Google's SMS Retriever page on 24 December 2026, and AndroidX Core 1.10.0 or later for the compat helpers. Four details come from that page and from Android's own behaviour changes:
 
-Two mistakes show up in almost every first implementation. The first is starting the Retriever after the network call returns, which loses the race on fast networks like Jio in a metro. The second is a greedy regex that picks up a number from the brand name or the expiry ("Valid 5 minutes" is not the code). Anchor the pattern to word boundaries and prefer the first match.
+1. **Five minutes.** `startSmsRetriever` waits that long for one matching message, then the receiver gets `TIMEOUT`.
+2. **`SEND_PERMISSION` goes on the receiver only.** Google's page says the setting is available in Google Play services version 19.8.31 or higher, and tells you not to add the permission to your app: it "should only be used to detect the intent is from the SMS Retriever API on the broadcast receiver". Google's own sample sets it as the `android:permission` attribute of a `receiver` element in the manifest; the class above passes it to `registerReceiver`, which does the same job.
+3. **An export flag is required** for a receiver registered in code once the app targets Android 14 (API level 34) or higher. It has to be `RECEIVER_EXPORTED` here, because the broadcast comes from Google Play services, which is another app.
+4. **Put the code before the hash.** A hash can contain digits, and the class takes the first run of 4 to 6 digits it finds.
 
-## Fallback: The SMS User Consent API
+In an Activity, create the reader as a property and call `listen` with your send call inside it, on first load and on every resend. In Jetpack Compose, keep the reader in the Activity that hosts your [Compose OTP screen](/blog/send-otp-jetpack-compose) and pass the code down as state. If the Retriever times out, the fallback is the editable field: SMS User Consent cannot be started afterwards to pick up a message that has already arrived.
 
-The User Consent API is the right choice when the message cannot carry your hash, which is the case on the DLT-free route, and the right fallback when the Retriever times out. It works without permissions too, but the user sees a one-tap system prompt: "Allow MeeraPay to read this message?" with the SMS preview. One tap and your app receives the body.
+### Step 4: Remove the permissions and the old receiver
 
-```kotlin
-// Start listening before the send call, optionally filtering by sender
-SmsRetriever.getClient(context).startSmsUserConsent(null)
+Delete the `READ_SMS` and `RECEIVE_SMS` lines from the manifest, the receiver registered for `SMS_RECEIVED`, and any query against `content://sms`. Neither Google Play services API needs an SMS permission. Run the two searches from step 1 again; they should print nothing.
 
-// In a receiver registered for SmsRetriever.SMS_RETRIEVED_ACTION:
-CommonStatusCodes.SUCCESS -> {
-    val consentIntent = extras.getParcelable<Intent>(SmsRetriever.EXTRA_CONSENT_INTENT)
-    consentIntent?.let { consentLauncher.launch(it) }   // ActivityResultLauncher<Intent>
-}
+### Step 5: Test on an Android 17 image, then on a phone
 
-// In the ActivityResult callback:
-if (result.resultCode == Activity.RESULT_OK) {
-    val body = result.data?.getStringExtra(SmsRetriever.EXTRA_SMS_MESSAGE)
-    body?.let { Regex("""\b(\d{4,8})\b""").find(it)?.groupValues?.get(1) }?.let(onCode)
-}
-```
-
-The sender filter argument accepts a phone number prefix. Indian transactional SMS arrives from a six-character header like `AX-MERAPY` rather than a number, so pass `null` and rely on the system's OTP detection, which only offers messages that look like one-time codes anyway.
-
-The trade-off is one extra tap. Meera's team measured it: autofill completion with the Retriever was 96 percent of OTP screens; with User Consent it was 91 percent, and manual entry on devices without Play services was the rest. Both beat the 74 percent they had seen on the grandfathered `READ_SMS` path once Android 17 betas entered the fleet, because a withheld SMS is worse than a prompt.
-
-Decide per route. If you send on the DLT-free route, ship User Consent only and keep the code simple. If you send through your own DLT template with the hash, ship the Retriever first and User Consent as the timeout fallback. Never ship both listeners at once for the same send; Play services delivers the message to whichever you started last, and the other one times out.
-
-## iOS 26, Emulator Testing and a Rollout Checklist
-
-iOS went the opposite direction in the same year. iOS 26 extends one-time-code AutoFill to third-party chat, mail and browser apps, so a code that arrives in Messages is offered above the keyboard in more places. Nothing changes for native apps: keep `textContentType = .oneTimeCode` on the field and keep the message in the "483921 is your code" shape that iOS recognises. The same template serves both platforms, which is why the hash sits at the end rather than the start.
-
-Test the Android change before Play auto-updates your users. Create an emulator with the Android 17 system image, install a debug build whose hash you computed from the debug keystore, and inject messages from the terminal:
+Google's Get Android 17 page describes the emulator route: in Android Studio's Device Manager, create a virtual device from a supported Pixel definition and download the Android 17 system image. Choose an image that includes Google Play, because both APIs are part of Google Play services. The emulator console can inject an SMS, and its documentation defines the sender as an arbitrary numeric string, so use digits and not an alphabetic header:
 
 ```bash
-# Send a fake OTP SMS into the running emulator (emulator console on port 5554)
-adb -s emulator-5554 emu sms send AXMERAPY "483921 is your MeeraPay login code. Valid 5 minutes. <debug-hash>"
+# A plain OTP message: the fixed text with a sample code
+adb -s emulator-5554 emu sms send 5550100 "Your OTP is 482913. Do not share this code with anyone. Powered by Start Messaging."
+
+# A Retriever-format message: replace the last word with your debug build's hash
+adb -s emulator-5554 emu sms send 5550100 "Your login code is 482913. It is valid for 5 minutes. FA+9qCX9VSu"
 ```
 
-With the old `READ_SMS` build the field stays empty for three hours, which you can confirm by querying `content://sms` from the app and watching the row appear after the window. With the Retriever build the field fills within a second. Run the same test on an Android 16 image to be sure the new code path did not regress older devices, which are still the majority of the Indian fleet.
+The outcomes below are what Google's text predicts. They were not observed for this post, which is why they are worded as expectations.
 
-| Rollout step | Owner | Done when |
+| Build on the Android 17 image | Message injected | Expected result |
 |---|---|---|
-| Compute hash for debug, upload and Play App Signing keys | Android | Three values in server config, per variant |
-| Decide route: own DLT template with hash, or DLT-free with User Consent | Backend | Template approved, or consent flow built |
-| Replace `READ_SMS` and `RECEIVE_SMS` with Retriever or Consent | Android | Permissions removed from manifest |
-| Start listener before the send call, stop on screen exit | Android | No lost-race reports in staging |
-| Keep message under 140 bytes after substitution | Backend | Length check in the send path |
-| Test on Android 17, 16 and 13 emulators | QA | Autofill works on all three |
-| Monitor OTP screen completion rate per Android version | Analytics | Dashboard split by API level |
+| Old inbox-reading build, `targetSdk` 36 | Plain OTP message | The receiver gets it at once |
+| Old inbox-reading build, `targetSdk` 37 | Plain OTP message | No broadcast, and no row from the SMS provider, for three hours |
+| New build with SMS User Consent | Plain OTP message | A consent prompt, then the field fills after one tap |
+| New build with SMS Retriever | Message ending in that build's hash | The field fills with no prompt |
 
-The last row is the one teams skip. Android 17 reaches a fraction of devices at a time through OEM updates, so the regression appears as a slow decline in completion rate rather than a cliff. Split the metric by API level and you will see the fix land as the 17 cohort climbs back to parity. Our [OTP SMS deliverability checklist](/blog/otp-sms-deliverability-checklist) has the rest of the delivery-side monitoring.
+An emulator message never passes through an operator, so finish with a real SMS on a real phone. Through our API each delivered test message costs ₹0.25, and more than 3 OTPs to one number in 5 minutes answers `400 RATE_LIMIT_EXCEEDED`, so pace the runs.
+
+For the rollout itself, this is the list to tick off:
+
+| Rollout step | Done when |
+|---|---|
+| Search the manifest, the merged manifest and the code for inbox reading | Nothing declares `READ_SMS` or `RECEIVE_SMS`, and nothing registers for `SMS_RECEIVED` or queries `content://sms` |
+| Pick the API by who writes the message | Fixed message: SMS User Consent. Your own template: SMS Retriever |
+| Retriever only: one hash per signing certificate | The server knows the debug and the production values |
+| Retriever only: keep the message within 140 bytes | The send path checks the length after the code and hash are filled in |
+| Start listening before the send call | The backend is called only from the listener's completion callback |
+| Keep manual entry | The field accepts typing in every state |
+| Measure OTP screen completion by Android version and by app version | The first release with `targetSdk` 37 shows no drop on Android 17 |
+
+The last row matters because of how this change arrives. A missed code path fails only where two things are true together, Android 17 on the phone and `targetSdk` 37 in the build, so a metric split by one of them alone can hide it. Delivery problems are a separate list, in the [OTP SMS deliverability checklist](/blog/otp-sms-deliverability-checklist). When the SMS does not arrive at all, no autofill API helps; that case needs a second channel such as an [email fallback](/blog/sms-otp-email-fallback-architecture).
+
+## What is still unknown, and what was not run?
+
+Four points are not settled by Google's pages, and nothing in this post was run on a phone or an emulator.
+
+- **How Android decides that an SMS contains an OTP.** The pages say "SMS messages containing an OTP" and publish no pattern. Plan as if every code message is caught, the fixed StartMessaging text included.
+- **The full list of exempt apps.** Google's sentence ends in "etc." If your app holds an SMS permission for a permitted purpose, do not assume it is covered.
+- **When Google Play will require API level 37.** The target API level page lists level 36 from 31 August 2026 and nothing later.
+- **A switch for testing.** The pages read for this post name no developer option or `adb` command that shortens or turns off the delay for a test build.
+
+What was done: Google's pages were read on 24 and 25 December 2026, and the API call was checked against our API reference. The two hash commands were run on macOS against a throwaway keystore. The two searches in step 1 were run on macOS against a sample manifest and one Kotlin file written for the purpose, not against a real app project, so they show that the patterns match and nothing about any codebase. What was not done: the Kotlin class was written against Google's documentation and was not compiled or run, no build was installed on an Android 17 phone or emulator, no phone maker's build was checked, and the three-hour delay itself was not observed. Treat step 5 as part of the work, not as a formality.
 
 ## Frequently Asked Questions
 
 **Q: Does Android 17 block OTP SMS completely?**
 
-A: No. The message is delivered to the phone and shown in the default SMS app immediately. What Android 17 does is withhold it from other apps for three hours: the `SMS_RECEIVED` broadcast is not sent to them and content-provider queries filter it out. Apps using the SMS Retriever API or the SMS User Consent API receive the message normally because those paths are explicitly exempt.
+A: No. The message reaches the phone and the user can read it in the messaging app as before. What changes is other apps' access to it: for most apps targeting API level 37 or higher, the broadcast is withheld and SMS provider queries are filtered for three hours. Google points those apps to the SMS Retriever or SMS User Consent API.
 
-**Q: Can I use the SMS Retriever API with StartMessaging's DLT-free OTP route?**
+**Q: Can I use the SMS Retriever API with a StartMessaging OTP?**
 
-A: Not with the Retriever, because the DLT-free route uses StartMessaging's pre-approved template text and the 11-character app hash cannot be appended to it. Use the SMS User Consent API on that route; it needs nothing special in the message and costs the user one tap. If you register your own DLT template with a trailing variable and send with `templateId` plus the hash in `variables`, the Retriever works.
+A: No. The Retriever hands over only a message that contains your 11-character app hash, and every StartMessaging OTP is one fixed message that cannot carry it. Use the SMS User Consent API, which needs nothing added to the message and costs the user one tap.
 
-**Q: Will my existing READ_SMS permission keep working on older Android versions?**
+**Q: Is my app affected if it does not target API level 37 yet?**
 
-A: On Android 16 and earlier the permission still functions, but Google Play policy has restricted it to default SMS and backup apps since 2019, so a store review can reject the app regardless of Android version. Migrating to the Retriever or User Consent API removes the permission from the manifest and fixes both the policy risk and the Android 17 behaviour at once.
+A: Not for a plain OTP message, going by Google's text: that delay is for most apps targeting Android 17 (API level 37) or higher. Messages in the SMS Retriever or WebOTP format are delayed for apps other than the intended one whatever the target level. Google Play's SMS permission policy also lists account authentication through broad SMS access as an invalid use, so migrate before you raise the target.
 
-**Q: Does the app hash change when I publish through Play App Signing?**
+**Q: Does the app hash change with Play app signing?**
 
-A: Yes. The hash is derived from the package name and the certificate that signs the installed APK. Play App Signing re-signs your upload with Google's key, so the hash on users' devices is computed from that certificate, not your upload key. Compute and configure one hash per signing identity: debug, upload (for internal testing tracks) and the Play App Signing certificate for production.
+A: The hash is computed from the package name and the signing certificate, so it changes whenever the certificate does. Google's SMS Retriever server guide says that with app signing by Google Play you download the app signing certificate from the Play console and compute the hash from that. A debug build signed with another key has a different hash.
+
+**Q: When will Google Play require apps to target API level 37?**
+
+A: Google's target API level page, read on 24 December 2026, requires API level 36 for new apps and app updates from 31 August 2026 and gives no date for level 37. Until Google publishes one, the delay starts with your own decision to raise `targetSdk`.
 
 ---
 
-Meera's OTP screen on the Android 17 Pixel now fills in 1.2 seconds, the `READ_SMS` permission is gone from the manifest, and the Play review that had flagged it for two years closed itself. Her backend still sends the same six-digit code through the same `POST /otp/send` call; the only new byte on the wire is an eleven-character hash at the end of a DLT template. If your app reads OTPs from the inbox today, the Android 17 cohort is already in your fleet. Start sending through the StartMessaging [OTP API](/otp-api) at ₹0.25 per OTP with no DLT registration required, wire up the User Consent API this sprint, and [create your account](https://app.startmessaging.com/register) to test the flow before the next OEM update lands.
+There is no calendar deadline here: the trigger is your first release with `targetSdk` 37. Run the two searches from step 1 today, and if they print anything, build the consent flow before that release. To send test codes, [create an account](https://app.startmessaging.com/register).

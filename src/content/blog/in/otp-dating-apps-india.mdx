@@ -1,8 +1,8 @@
 ---
-title: "OTP for Dating Apps in India"
-description: "OTP design for dating apps in India: phone verification, ghost-account defence, paid-feature unlock, safe meet-up confirmations and DPDP-friendly patterns."
+title: "OTP for Dating Apps in India: What a Phone Check Can Stop"
+description: "OTP for dating apps in India: what phone verification stops, what needs a selfie check, reused phone numbers, safe meet-ups, the two-hour rule, and the cost."
 publishedAt: "2026-05-01"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: use-cases
 country: "in"
 author: "StartMessaging Team"
@@ -17,66 +17,111 @@ relatedSlugs:
   - "otp-matrimony-apps-india"
   - "otp-classifieds-olx-india"
   - "otp-data-privacy-india"
+  - "sim-swap-fraud-india-otp-developer-defence-guide"
 featured: false
+summary: "A dating app OTP shows that someone holds a phone number. It slows down bulk accounts and protects login, but it cannot show a name, an age or a real photo, so fake profiles need a selfie check and reporting as well. Ask for a second proof when a dormant account returns, because numbers get reassigned."
 ---
 
+A dating app OTP proves one thing: the person signing up holds that mobile number now. It makes bulk fake accounts dearer and protects login. It says nothing about name, age, photos or intent, so a catfish with a working SIM passes it. In India each delivered SMS code costs ₹0.25.
 
-Dating apps in India navigate fraud, privacy and trust simultaneously.
-        OTP-verified phones stand up the trust foundation; the app layers the
-        rest of the safety story on top.
+This page is for people building dating apps. It sorts out which risks a code covers, then handles three cases special to dating: a number that has changed hands, a first meeting, and a complaint about a fake profile. The examples use the StartMessaging [OTP API](/otp-api). If an unexpected dating app code reached your phone, the first question at the end is for you.
 
+## What can an OTP stop in a dating app?
 
-## Why Dating Apps Need OTP
+It stops the cheap attacks and leaves the personal ones.
 
+| Risk | Does an OTP help? | What does the job |
+|---|---|---|
+| One person making hundreds of accounts | Partly. Each account needs a number that receives SMS | OTP, plus limits per device and per IP |
+| Stolen or borrowed photos | No | A video selfie compared with the profile photos |
+| Someone under 18 | No. A SIM shows no age | An age check, and removal when it is reported |
+| Someone else logging in to an account | Yes, on a new device | OTP, plus a second proof after a long gap |
+| A banned person coming back | A little. A new SIM is enough | Device signals and face matching |
 
-- Reduce fake-profile creation.
-- Anchor account-recovery flows.
-- Gate paid features against chargebacks.
-- Enable optional safe-meet flows.
+The largest apps treat the face as a separate check. Tinder's [FAQ on its Face Check](https://policies.tinder.com/faq-mandatory-liveness-check/intl/en-GB/), read on 25 December 2026, says the video selfie is used to "check against your profile photos, reduce fraud and help ensure that no other profile is using your likeness". No phone code can compare a face, so do not label a profile "verified" when only the number was checked.
 
+## Which flows need a code?
 
+Four, and each should be rare after the first day.
 
-## OTP Flows in Dating Apps
+| Flow | Trigger | Detail |
+|---|---|---|
+| Sign-up | A new number is entered | Before any profile or photo is uploaded |
+| New device | A known number signs in from a phone you have not seen | Before chats and matches load |
+| Number change | The user edits the mobile number | One code to the new number, and a second proof of the account |
+| Account deletion | The user asks to delete the account | So that a session left open on another device cannot erase the account |
 
+Every code goes out as the same SMS: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." It does not name your app. For dating that helps the user, since a message preview on a shared or visible phone gives nothing away. It also means your screen must say what the code is for.
 
-- Sign-up phone OTP.
-- New-device login OTP.
-- Premium-purchase OTP step-up.
-- Account-deletion OTP.
-- Optional safe-meet OTP at the date.
+A code lasts 5 minutes, allows 3 tries and works once. A fourth OTP to one number in 5 minutes is refused with `400 RATE_LIMIT_EXCEEDED`, so show a resend timer of 30 to 60 seconds.
 
+**Keep the number out of the product.** Use it for login and never show it to a match. Do not offer "find people from your contacts" either, because it tells a relative or colleague that someone uses the app.
 
+## What happens when a phone number changes hands?
 
-## Catfishing and Fraud Defences
+The new owner can receive the old owner's login code, and with it private chats and photos. This is the most serious gap in phone-only login for a dating app.
 
+Prepaid numbers lapse when they go unused, and operators give them to someone else. TRAI's Sixth Amendment to the consumer protection regulations, of 21 February 2013, bars deactivating a prepaid connection until it has gone 90 days without use. The Supreme Court's [order of 30 October 2023](https://api.sci.gov.in/supremecourt/2021/13468/13468_2021_3_45_47839_Judgement_30-Oct-2023.pdf) records TRAI's statement that a number deactivated for non-usage, or given up on request, is not allocated to a new subscriber for at least 90 days after that. Both were read on 25 December 2026.
 
-- Per-IP, per-device sign-up [rate limits](/blog/otp-rate-limiting-guide).
-- Reverse-image search on profile photos.
-- SIM-swap red flag → step-up before profile-edit.
-- Number masking when revealing contact info.
+Three rules close the gap.
 
+1. **Put an age on the check.** If an account has been idle for 90 days and signs in from a new device, a correct code is not enough.
+2. **Ask for a second proof.** A code to the verified email, or a fresh selfie matched against the profile.
+3. **If the second proof fails, start a new account.** Do not show the old name, photos or chats, not even as a hint. Hide the old profile, and let its owner recover it by email.
 
+The same rules help against a [SIM swap](/blog/sim-swap-fraud-india-otp-developer-defence-guide), where the number moves to a fraudster's SIM on purpose. Collect a verified email at sign-up, or there will be no second proof to ask for.
 
-## Safe-Meet OTPs
+## Should two people swap OTPs at a first meeting?
 
-Optional pattern for first dates: at the start of the meeting, both
-        users tap "safe-meet"; system issues each user an OTP they
-        share with each other. Mutual confirmation gives the app a verified
-        timestamped meeting marker for safety / SOS features.
+No. The SMS tells people never to share the code, and a dating app should not train them to do it with a stranger.
 
+If you want a "we have met" marker for a safety feature, build it on your own screens. Each person's app shows a QR code, the other person scans it, and both phones record the time. It sends no SMS, and your screen can explain what is being recorded. Make it optional for each person, because a record that two people met is sensitive in itself, and do not present it as safety: it shows only that two phones were together.
 
-## DPDP Act Considerations
+## What do Indian rules ask of a dating app?
 
+Two sets of rules matter most here, and neither names an OTP. This is informational content, not legal advice.
 
-- Sensitive personal data (location, sexual orientation) requires careful consent.
-- Right-to-erasure on account deletion must be honoured promptly.
-- Data-minimisation — store only what features need.
+**Fake profiles and intimate images: two hours.** Rule 3(2)(b) of the IT Rules, 2021 covers a complaint about content that shows a person in nudity or a sexual act, or is "in the nature of impersonation in an electronic form", including morphed images. An intermediary, which an app that hosts users' profiles is likely to be, must take "all reasonable and practicable measures" to remove it. The limit was twenty-four hours until the [amendment notified as G.S.R. 120(E)](https://egazette.gov.in/WriteReadData/2026/269993.pdf) replaced it with "two hours", in force from 20 February 2026 (read on 25 December 2026). A profile built from someone else's photos can fall inside that wording. The person complaining may not have an account, so take the complaint without a login, and staff it at night.
 
+**Personal data: from 13 May 2027.** The Digital Personal Data Protection Act, 2023 gives users a right to erasure in section 12. Rule 8(3) of the DPDP Rules, 2025 also has you keep personal data and processing logs for at least one year before they are erased. So deletion should take the profile out of the app at once and leave a locked record that runs out its year. The Act has no separate class for sensitive data such as orientation or location, and its duties cover all of it. Anyone under 18 is a child under the Act, which bans tracking and targeted advertising directed at children: an adults-only app should remove such accounts and not try to collect a parent's consent. The [OTP data privacy guide](/blog/otp-data-privacy-india) covers the notice and the logs.
 
+## What does phone verification cost?
 
-## FAQ
+₹6,500 a month for an app with 20,000 sign-ups, on the assumptions below. A bot on an open sign-up form can cost more than that.
 
-[StartMessaging](/dlt-free-otp) handles dating-app
-        sign-up and step-up OTPs at scale; multi-provider failover keeps
-        [delivery rates](/blog/otp-delivery-rates-india) high during sale-day premium upgrades.
+| Code | Assumption for one month | OTPs | Cost at ₹0.25 |
+|---|---|---|---|
+| Sign-up | 20,000 new people, one code each | 20,000 | ₹5,000 |
+| New device | 5,000 sign-ins | 5,000 | ₹1,250 |
+| Number change and deletion | 1,000 requests | 1,000 | ₹250 |
+| **Total** | | **26,000** | **₹6,500** |
 
+Only delivered codes are charged, and verifying is free. Razorpay's fee, 2% plus GST on that fee or about ₹24 on ₹1,000, is added when you top up the prepaid wallet, and nothing else is added at checkout. Our per-number limit does not stop a script that uses a new number each time: 50,000 such codes, if delivered, would cost ₹12,500. Cap sends per device, per IP and per hour on your side. The [OTP rate limiting guide](/blog/otp-rate-limiting-guide) has the counters.
+
+## In what order should you build it?
+
+1. Finish KYC and mobile verification on the StartMessaging account. Approval usually takes 1 to 2 business days, and the API answers `403` until then.
+2. Put the limits and the code on sign-up, before any upload.
+3. Collect and verify an email, then add the 90-day rule for returning accounts.
+4. Build the complaint form and the two-hour rota before you spend on growth.
+5. Add the selfie check, and only then a "verified" badge.
+
+Measure the share of sign-up codes that are never verified (a jump usually means a bot), returning accounts stopped at the second proof, and minutes from complaint to removal. Apps where a parent or sibling runs the profile have a different problem, covered in [OTP for matrimony apps](/blog/otp-matrimony-apps-india). If you hold a wallet or coins, read [OTP for fintech](/blog/otp-fintech-india) too.
+
+## Frequently Asked Questions
+
+**Q: Why did I get a Tinder or Bumble OTP that I did not ask for?**
+
+A: Someone typed your number into the app, by mistake or on purpose. Without the code they cannot finish signing up with your number, so do not give it to anyone, including a caller who says they are from support. If you think an account already uses your number or photos, report it through the app's own help page.
+
+**Q: Does OTP verification stop fake profiles on dating apps?**
+
+A: Only the bulk ones. It makes each account need a number that can receive SMS. A person with one SIM and someone else's photos passes it, so pair the code with a selfie check, limits per device and a fast way to report.
+
+**Q: Will the OTP SMS show the name of the dating app?**
+
+A: Not through the StartMessaging OTP API. Every code is one fixed message that names no app, which also keeps the user's choice private on a visible phone. Say what the code is for on your own screen.
+
+---
+
+Ship sign-up with limits first, then the rule for dormant accounts, because that is the gap that exposes real people. [Create a StartMessaging account](https://app.startmessaging.com/register) to start the KYC.

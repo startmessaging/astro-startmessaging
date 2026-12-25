@@ -41,7 +41,7 @@ Because every commercial SMS on an Indian network must use a registered header a
 
 Vi's DLT portal puts the practical effect in one line: "Once the template is registered, only the variable part of template can be changed".
 
-StartMessaging is itself DLT-registered, and OTPs sent through the API go out on its registered templates and sender IDs. Regulation 3(2), as substituted by the same amendment, bars any sender "who is not registered with any Access Provider" from making a commercial communication, and the regulations define the sender to include the owner of the header that was used. A provider that sends under its own registration therefore has to control what goes out under its header. The route types and how to judge them are covered in [how OTP SMS without DLT works](/blog/how-non-dlt-otp-sms-works-india).
+StartMessaging is itself DLT-registered, and OTPs sent through the API go out as one approved message under its registered sender. Regulation 3(2), as substituted by the same amendment, bars any sender "who is not registered with any Access Provider" from making a commercial communication, and the regulations define the sender to include the owner of the header that was used. A provider that sends under its own registration therefore has to control what goes out under its header. The route types and how to judge them are covered in [how OTP SMS without DLT works](/blog/how-non-dlt-otp-sms-works-india).
 
 ## What can and cannot be sent on a DLT-free OTP route?
 
@@ -50,9 +50,9 @@ Only an OTP in the provider's wording can be sent; the table gives the answer fo
 | Message | Can you send it? | Why | Source |
 |---|---|---|---|
 | Login, sign-up or password-reset OTP in the provider's wording | Yes | The header and template are already registered by the provider. You supply the code. | StartMessaging API docs |
-| OTP that also states its validity in minutes | Yes | A second pre-approved template carries the minutes as a variable. | StartMessaging |
+| OTP that also states its validity in minutes | No | Every OTP goes out as one approved message. The code is valid for 5 minutes, but the text does not say so, and `variables.expiry` from older integrations is accepted and has no effect. | StartMessaging API docs |
 | Your own sentence or a custom template | No | Only registered content templates may be used, the fixed part is hash-checked, and only the variable part can change after registration. | TCCCPR 2018, Schedule-I, items 4 and 6; Vi DLT portal FAQ |
-| Your app or brand name in the text | No | From 4 December 2026 neither template has a name variable, and wording outside a variable is fixed. | StartMessaging; TCCCPR 2018, Schedule-I, item 4 |
+| Your app or brand name in the text | No | From 4 December 2026 the message has no name variable, and wording outside a variable is fixed. | StartMessaging; TCCCPR 2018, Schedule-I, item 4 |
 | Your brand as the sender ID | No | A header is "assigned to an individual, business or legal entity", and a template is linked to one header. This route uses a shared sender ID. | TCCCPR 2018, regulation 2 (Header); Second Amendment 2025, regulation 17 |
 | Order confirmation, delivery or payment update | No | These are transactional or service messages, and each needs a content template registered for that content. | Second Amendment 2025, regulations 2(f) and 2(g); TCCCPR 2018, Schedule-I, item 6 |
 | Promotional or marketing SMS | No | Promotional content needs a template for promotion, and promotional text mixed into any other message makes the whole message promotional. | Second Amendment 2025, regulation 2(d); TCCCPR 2018, Schedule-I, item 6 |
@@ -61,11 +61,11 @@ Where an operator's FAQ and the regulation differ, this post follows the regulat
 
 ## Can I use a custom template or add my app name?
 
-No to both. Messages go out on two pre-approved templates: a plain OTP message, and an OTP message that also states how many minutes the code is valid for. The first takes one variable, `otp`. The second takes `otp` and `expiry`.
+No to both. Every OTP goes out as one pre-approved message: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." It takes one variable, the code.
 
 The wording around those variables is not yours to edit, and the reason is in how the regulation defines a template. A "Content Template for Transaction", which is the regulation's name for the template type used for transactional and service messages, has a fixed part, "common across all commercial communications sent to different recipients", and a variable part. A sentence of your own is new fixed content, which makes it a new template that a registered sender must register against a header.
 
-The app name was offered on this route earlier. From 4 December 2026 it is not: neither template carries a name. Posts on this blog dated before 4 December 2026 still show an app-name variable in their code samples. That variable no longer exists, so do not copy it.
+The app name was offered on this route earlier. From 4 December 2026 it is not: the message carries no name. Posts on this blog dated before 4 December 2026 still show an app-name variable in their code samples. That variable no longer exists, so do not copy it.
 
 For your integration this means the user receives the code from a shared sender ID with no brand in the text, so say on your OTP screen that a code is on its way by SMS.
 
@@ -89,8 +89,8 @@ The DLT-free route costs ₹0.25 per OTP with a one-time KYC and no DLT paperwor
 
 - **KYC:** a company registration document or a personal government ID, uploaded once before live sending.
 - **Coverage:** Indian mobile numbers only.
-- **Limits:** 20 requests per second per account, and 3 OTPs per 5 minutes to one mobile number.
-- **Code handling:** your backend generates the code, stores it, and checks what the user types. The API sends the message and does not check codes.
+- **Limits:** 200 requests in 10 seconds on the send endpoint, and 3 OTPs per 5 minutes to one mobile number.
+- **Code handling:** leave out `variables` and the API generates a 6-digit code, or send your own 4 to 6 digit code as `variables.otp`. Check what the user types with `POST /otp/verify` (5 minutes, 3 tries, single use), or check your own code in your own backend.
 
 A complete send request is one call with your API key in the `X-API-Key` header:
 
@@ -98,18 +98,19 @@ A complete send request is one call with your API key in the `X-API-Key` header:
 curl -X POST https://api.startmessaging.com/otp/send \
   -H "Content-Type: application/json" \
   -H "X-API-Key: sm_live_your_api_key_here" \
+  -H "X-Idempotency-Key: $(uuidgen)" \
   -d '{
     "phoneNumber": "+919876543210",
     "variables": { "otp": "482913" }
   }'
 ```
 
-The phone number is in E.164 format and `482913` stands in for the code your backend generated. This request sends the plain OTP message. The request for the expiry template is not covered in this post.
+The phone number is in E.164 format and `482913` stands in for a code your backend generated. Leave out `variables` and the API generates the code instead.
 
 | What you need to send | What it takes today |
 |---|---|
 | Login, sign-up or password-reset OTP, where the provider's wording is acceptable | A DLT-free OTP route |
-| OTP that states its validity in minutes | A DLT-free OTP route, on the expiry template |
+| OTP that states its validity in minutes | Your own DLT registration, with a template that carries the minutes |
 | Your own wording, your app name in the text, or your brand as sender | Your own DLT registration |
 | Order, delivery, payment or appointment messages | Your own DLT registration, with templates registered for that content |
 | Offers and marketing | Your own DLT registration, with a promotional template plus the consent and opt-out duties |
@@ -128,7 +129,7 @@ A: No. Operators may carry only registered content templates, and after registra
 
 **Q: Can I add my brand or app name to an OTP sent without DLT?**
 
-A: Not on StartMessaging's DLT-free route. From 4 December 2026 its two OTP templates carry no app name, and the message arrives from a shared sender ID. A branded header and branded wording need your own registered header and templates.
+A: Not on StartMessaging's DLT-free route. From 4 December 2026 its OTP message carries no app name, and the message arrives from a shared sender ID. A branded header and branded wording need your own registered header and templates.
 
 **Q: Can I send order confirmation SMS without DLT registration?**
 

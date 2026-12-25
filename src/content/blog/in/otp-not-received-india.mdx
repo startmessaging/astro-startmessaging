@@ -1,153 +1,234 @@
 ---
-title: "OTP Not Received? Common Causes and Fixes (India 2026)"
-description: "Diagnose why OTPs are not arriving in India with a full checklist: DND state, DLT mismatches, scrubbing, carrier filters, sender ID issues and device problems."
+title: "OTP Not Received? Common Causes and Fixes (India 2027)"
+description: "OTP not received? Nine checks for your phone, in order, then a developer runbook: read the delivery status, confirm the cause, fix it and stop it returning."
 publishedAt: "2026-04-28"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "otp not received"
   - "otp not coming"
+  - "not receiving otp sms"
+  - "why otp not received"
   - "otp not received india"
-  - "sms otp not arriving"
-  - "fix otp delivery"
-  - "otp delay india"
-  - "why otp not delivered"
+  - "otp not received after sim change"
+  - "otp sms not delivered"
+  - "otp delivery status"
 relatedSlugs:
-  - "otp-delivery-rates-india"
+  - "otp-sms-delivery-failure-india-debugging-guide-2026"
+  - "sms-otp-slow-delivery-fix-india"
+  - "otp-outage-postmortem-template"
   - "otp-sms-deliverability-checklist"
-  - "trai-message-scrubbing-india"
-  - "dlt-template-approval-guide"
-  - "what-is-dnd-sms"
 featured: false
+summary: "No OTP on your phone? Check signal and flight mode, storage, the spam and blocked folders, which SIM is switched on, roaming, and whether the SIM was replaced in the last 24 hours; DND does not block OTPs. Developers: the send response and the message status separate a failed send from an unreachable phone or a hidden SMS."
 ---
 
+OTP not received? If the app works for other people, the difference is your phone or your SIM, so check them first: no signal or flight mode, the SMS filed under spam or a blocked sender, the wrong SIM switched on, or a SIM replaced in the last 24 hours. Then wait a minute and request one new code.
 
-"OTP not received" is one of the top three support
-        complaints for any Indian product that uses phone-number authentication.
-        It is also the most ambiguous: the failure could be on the user's
-        device, on the carrier network, in DLT scrubbing, on your provider, or
-        in your own server code. Being able to triage which one is happening —
-        fast — is the difference between a five-minute fix and a four-hour
-        outage.
+If you are the person waiting for a code, the next section gives nine checks in order, each with its reason. If you are the developer whose users say "OTP not coming", the rest is a runbook built on the three things an [OTP API](/otp-api) can tell you: the send response, the delivery `status` and the `failureReason`. This post is the hub of our troubleshooting series, so each cause gets a short section and a link to the post that fixes it.
 
+## OTP not received on your phone? Nine checks, in order
 
-This guide is an ordered checklist, starting with the fastest checks
-        and progressing to the deeper ones. Use it both in production triage
-        and in your support team's response macros.
+Work down the list from the top: the first checks take seconds on the phone in your hand, and the later ones involve your mobile operator or the app that sent the code.
 
+Start with one test that splits the problem in two. Ask someone to send you an ordinary text. If that does not arrive either, the fault is with the phone, the SIM or the operator (checks 1 to 7). If it arrives and only one app's code is missing, the phone can receive SMS, but a friend's text does not rule out a blocked sender (check 2), the spam folder (check 4) or a mistyped number (check 5). Go through those three, then look at the app's side (checks 8 and 9). Jio's help page draws the same line: when other messages arrive and the OTP from one bank or app does not, it says the issue may lie with that bank or app (read on 24 December 2026).
 
-## First — 60-Second User-Side Checks
+### On the phone
 
-Before debugging your stack, ask the user:
+1. **Signal and flight mode.** Look for network bars beside the SIM your number is on, and switch flight mode on and off once. An SMS code travels over the mobile network, not over the internet: Apple's support page for message problems (published 18 November 2026) says an SMS needs a mobile network connection, or Wi-Fi Calling switched on. While a phone is unreachable, the operator's SMS centre holds the message and tries again until its validity period ends (3GPP TS 23.040, the SMS specification), so a code can turn up after it has expired.
+2. **Storage and blocked senders.** Free some space if the phone is warning about storage: Google's Messages help says the app "may not send or receive messages until more space is available" (read on 24 December 2026). Then open your block list. If you once blocked the sender the code comes from, perhaps to stop its promotional texts, the code is being filed with your blocked messages. Unblock that sender.
+3. **DND: leave it alone.** A Do Not Disturb registration does not block OTPs, on any operator. TRAI's regulation says the block-promotions preference "shall block only promotional types of Commercial Communications" and "shall not block transaction and service type" ([consolidated TCCCPR text](https://www.trai.gov.in/sites/default/files/2026-11/CR_10112026.pdf), Schedule II, read on 24 December 2026). Login and bank OTPs fall in those two unblocked types, so switching DND off changes nothing. Our explainer on [DND in SMS](/blog/what-is-dnd-sms) has the full table.
+4. **Spam and filtered folders.** The code may be on the phone already. In Google Messages, suspected spam can be hidden in the "Spam & blocked" folder. On an iPhone, tap Filters in Messages and look under Unknown Senders and Spam; Apple's Text Message Filter can also sort messages from unknown senders into Transactions and Promotions. Apple's page on unknown senders (published 14 April 2026) says screening is off by default in iOS 26 and that verification codes still notify by default, but a filter you switched on in an earlier version stays on. Other SMS apps and caller-ID apps keep a spam tab of their own.
 
+### On the SIM and the network
 
+5. **The SIM your number is on.** The code goes to the number you typed and arrives only on the SIM that holds it. On a dual-SIM phone, check in settings that this SIM or eSIM is switched on; Apple's page lists a phone line that is turned off among the things to check. If that SIM sits in another phone, the code is there. Read the number on the app's screen too: one wrong digit sends your code to a stranger.
+6. **Roaming.** Abroad, an Indian SIM receives SMS only while international roaming is active, and a TRAI regulation of 30 September 2020 keeps roaming "inactive by default for all consumers" until you ask for it. Activating it can cost money: Airtel's roaming terms, for example, list a ₹118 activation fee for prepaid customers, valid for 28 days (read on 24 December 2026). Check the price in your operator's app first, or go to check 9. Our post on [OTPs that do not arrive abroad](/blog/international-otp-not-delivering) covers travellers and foreign numbers.
+7. **A new SIM, or a port, in the last few days.** After a SIM replacement, SMS is switched off for a day by rule. The Ministry of Communications' [press release of 17 August 2023](https://pib.gov.in/PressReleasePage.aspx?PRID=1949957) on the Department of Telecommunications' KYC reforms says "there will be bar of 24 hours on outgoing & incoming SMS facilities" when a SIM is replaced, and Jio's help page says that after a SIM change "your incoming and outgoing SMS service will remain barred for 24 hours" (read on 24 December 2026). Vi's blog post on SIM card rules (21 February 2024) describes the same block. No resend gets through that bar, so wait it out or use another channel. If you are moving to another operator, TRAI's [number portability FAQ](https://trai.gov.in/faqcategory/mobile-number-portability) says porting takes 3 working days inside a service area and 5 between two (up to 15 in Jammu and Kashmir, Assam and the North East), and that the switch happens at night with "no service period for a maximum period of 4 hours". Any delay to SMS after that window is not documented publicly.
 
-- Phone has cellular signal? Aeroplane mode off? Roaming on if travelling?
-- Could the OTP be in the "Spam" or "Promotional" folder? Some Android skins and iOS auto-categorise commercial SMS.
-- Is the SIM blocked? Out-of-credit prepaid SIMs sometimes refuse inbound SMS.
-- Is the SIM new (recently swapped or ported)? There can be a 24-hour delay before SMS resumes.
-- Try voice OTP fallback if your provider supports it.
+### In the app
 
+8. **Wait a full minute before pressing Resend.** Tapping again does not make an SMS travel faster, and it has two costs. Services cap the codes one number can ask for: our own API allows 3 to one number in 5 minutes, and Firebase Authentication documents 5 SMS to one number in 4 hours (its limits page, read on 24 December 2026), so repeated taps can lock you out. And each resend is a new code. Many apps accept only the newest one, so an earlier SMS that arrives late shows as a wrong code. Use the code from the latest message, once. If you are already locked out, read what to do about [OTP rate limit errors](/blog/otp-rate-limit-error-fix).
+9. **Use the app's other channel, then its support.** If the app offers the code on WhatsApp, by email or through an authenticator app, take it. None of those depends on the SMS path, so they work with a barred SIM, without roaming and past a spam filter. If nothing works, write to the app's support team with your number and the time you tried. Your operator can help only when ordinary texts are failing too.
 
+## Quick diagnosis for developers: what does the delivery status say?
 
-## Server-Side Issues
+Two facts place almost every complaint: whether your send call returned a `messageId`, and what the API reports for that message now. The examples use the StartMessaging SMS OTP API. With another provider, read the same two things from its send response and its delivery report.
 
+Find the attempt in your logs by phone number and time, then ask for its status with the `messageId` from the send response.
 
-- **Did your code call `/otp/send`?** Check your application log for a successful 201 response with `data.otpRequestId` and `data.messageId`.
-- **Wallet balance.** `INSUFFICIENT_BALANCE` in the error means you ran out of credit. Top up.
-- **Rate limited.** 429 means provider throttled you, or your own per-phone limiter blocked the send.
-- **Wrong phone format.** 400 means E.164 was malformed. Validate `+91` + 10 digits before calling.
+```bash
+curl https://api.startmessaging.com/messages/9fce002c-1519-422e-bff0-843a27dd3f0d \
+  -H "X-API-Key: sm_live_your_api_key_here"
+```
 
+This is the sample response from the API reference, for a message that was delivered.
 
+```json
+{
+  "success": true,
+  "statusCode": 200,
+  "requestId": "req_78d5d703df2b44da",
+  "timestamp": "2026-12-22T10:57:04.120Z",
+  "data": {
+    "id": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+    "phoneNumber": "+919876543210",
+    "status": "delivered",
+    "renderedContent": "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.",
+    "failureReason": null,
+    "costAmount": "0.2500",
+    "createdAt": "2026-12-22T10:56:59.894Z",
+    "deliveredAt": "2026-12-22T10:57:02.310Z"
+  }
+}
+```
 
-## DLT and Template Mismatches
+Four fields carry the diagnosis: `status`, `failureReason`, `createdAt` and `deliveredAt`. `sent` means the SMS was handed to the operator. From there a message ends as `delivered` (it reached the phone) or as `failed` (it did not, and `failureReason` says why). One that is still `sent` has no final report from the operator yet. `failureReason` is a sentence written for people: for example, that the recipient is unreachable (switched off or out of coverage), that message service is barred on the number, or that the phone's memory is full. The reference does not list its values, so log the string as it arrives and do not branch on it. There are no delivery webhooks on the SMS API, so you poll this endpoint.
 
-On Indian routes, DLT mismatch is the single most common cause of
-        invisible failures. Check:
+| What you see | Likely cause | Where to look |
+|---|---|---|
+| No `messageId` for the attempt | Your send call failed, or was never made | Status and `error.code` of `POST /otp/send` in your logs (cause 4) |
+| `status` is `failed`, and the reason says the recipient is unreachable or the number is barred | The phone was switched off or out of coverage, or SMS is barred on the number | `failureReason`, then the user's answers to checks 1, 6 and 7 (cause 1) |
+| `status` is still `sent` | The operator has not reported a final state yet | Poll again later; meanwhile ask the user checks 1, 6 and 7 (cause 1) |
+| `status` is `delivered`, the user sees nothing | Spam or blocked folder, another SIM, a mistyped number, or the user is waiting for autofill | `phoneNumber` in the response, then the handset (cause 2) |
+| `400 RATE_LIMIT_EXCEEDED` for one number | More than 3 OTPs to that number in 5 minutes | Send logs for that number (cause 3) |
+| Resend returns success with the header `Idempotent-Replayed: true`, and no new SMS | The resend reused the first idempotency key | The key your resend route sends (cause 3) |
+| `delivered`, but verify answers `410 OTP_EXPIRED` | The SMS arrived after the 5-minute validity | `createdAt` against `deliveredAt` (cause 5) |
+| Complaints cluster on one operator | The route into that operator | Outcomes grouped by operator (cause 6) |
+| Verify answers `400 OTP_INVALID` after a resend | Two codes on the phone, the older one typed | Sends per tap in your logs (cause 7) |
+| `status` is `failed` with any other reason | The number is invalid or inactive, the phone's memory is full, the network had a temporary fault, or the operator rejected the message | `failureReason` (cause 8) |
 
+## Why was the OTP not received? Eight causes, most likely first
 
+A missing OTP comes from one of eight places, and the send response and the delivery status tell you which. No operator or regulator publishes how often each one occurs, and we publish no figures of our own, so the order below is reasoning, not measurement. It assumes the common complaint, where one user or a few are stuck while most logins work, which points at the handset before it points at your code. If every user fails from the same minute, start at cause 4.
 
-- The sender ID matches the registered ID for this category.
-- The template ID corresponds to a TRAI-approved template, exact variables included.
-- PE-ID is active (not suspended for previous violations).
+### 1. The phone could not be reached
 
+An SMS cannot be delivered while the phone is switched off, out of coverage or barred from SMS. The message is `sent` at first and may end as `failed` with a `failureReason` that says so; while it is still `sent`, the operator has not reported a final state yet.
 
+**Confirm:** `status` is `failed` and the reason says the recipient is unreachable (switched off or out of coverage) or that message service is barred on the number, or `status` is still `sent` minutes later. The reason does not say what took the phone off the network or what barred the number, so ask the user checks 1, 6 and 7: no coverage or flight mode, abroad without roaming, a SIM replaced within the last 24 hours, or a port in progress. The barring reason itself adds that in many cases the recipient has not kept enough balance and incoming services are suspended, so ask about a lapsed recharge too. A user on Wi-Fi with no mobile signal is a case of its own, covered in our post on [Wi-Fi calling and OTP delivery](/blog/wifi-calling-vowifi-otp-delivery-india).
 
-See our 
-        [DLT template approval guide](/blog/dlt-template-approval-guide) 
-        and 
-        [template variable rules](/blog/dlt-template-variables-rules-india) 
-        for the deep dives.
+**Fix:** nothing on your server delivers an SMS to a phone that is off the network. Do not resend automatically: each send counts toward the limit of 3 in 5 minutes, and a new SMS to a phone in the same state ends the same way. Offer another channel and say why on the screen. An undelivered message costs nothing, because the ₹0.25 is charged only when the operator confirms delivery.
 
+### 2. The SMS arrived and the user cannot see it
 
-## TRAI Message Scrubbing
+`delivered` is the operator's confirmation that the message reached the handset. It says nothing about the folder it landed in, the SIM it landed on or whether anyone looked.
 
-Operators run a scrubber that silently drops messages that fail
-        compliance checks. Reasons include:
+**Confirm:** `status` is `delivered` with a `deliveredAt` inside the code's validity, and `phoneNumber` in the response is the number the user believes they typed. Then ask where they are looking:
 
+- **A spam, blocked or filtered folder** (check 4). What a sender can do about filtering is in our guide to [OTPs going to spam](/blog/otp-going-to-spam-fix).
+- **The other SIM,** or an eSIM line that is switched off. Our [eSIM and dual-SIM debugging guide](/blog/esim-dual-sim-otp-not-delivered-india) has the questions to ask.
+- **Nowhere,** because they expect the app to fill the code in. Autofill depends on how the input field is built, and with a fixed message text not every method works; see [OTP autofill on Android and iOS](/blog/otp-autofill-android-ios-sms-retriever).
 
+**Fix:** show the number the code went to, partly masked, with an Edit link, and add one line under the field asking the user to open their messages and look in spam.
 
-- Body deviates from the registered template (extra spaces count).
-- Template category is wrong (transactional vs service-implicit).
-- Sender ID is suspended or de-registered.
-- Body contains banned keywords for the category.
+### 3. A resend loop hit the per-number limit
 
+A user who asks for a fourth code inside 5 minutes gets a refusal, not a fourth SMS.
 
+**Confirm:** the send log for that number shows `400` with `error.code` `RATE_LIMIT_EXCEEDED`, which the reference defines as more than 3 OTPs to one number in 5 minutes. There is a quieter version: your Resend button reuses the first idempotency key, so the API returns the first response again with the header `Idempotent-Replayed: true` and sends nothing.
 
-See 
-        [our complete scrubbing breakdown](/blog/trai-message-scrubbing-india)
-        .
+**Fix:** wait out the window, because no retry succeeds inside it. Give every resend a new key and put a timer on the button; our tutorial on a [server-side resend timer](/blog/otp-resend-cooldown-implementation) has the code, and the rate-limit runbook linked in check 8 covers every limit and its response.
 
+### 4. Your send call never succeeded
 
-## Carrier-Side Failures
+If there is no `messageId`, no SMS exists to trace.
 
+**Confirm:** find the response to `POST /otp/send` for that attempt. Anything other than `201` is the answer, and `error.code` names it:
 
-- Operator outage. Check carrier status pages and Twitter for similar complaints.
-- Single-route degradation. A multi-provider OTP API will retry on another route automatically.
-- Throttling on a sender ID flagged for previous abuse.
-- Recipient's number ported recently — there is a 24-hour stabilisation window.
+- `400 VALIDATION_ERROR`: the number is not an Indian mobile in `+91` format.
+- `400 INSUFFICIENT_BALANCE`: the wallet holds less than the price of one OTP. Every user fails from one moment; read `GET /wallet/balance`.
+- `400 OTP_SEND_FAILED`: the SMS could not be sent. You are not charged, and a failed send frees its idempotency key, so a repeat is a fresh attempt.
+- `401 UNAUTHORIZED`: the API key is missing or invalid, or the request came from an IP outside the key's allow list.
+- `403 FORBIDDEN`: mobile verification or KYC is not finished on the account.
+- `429 RATE_LIMIT_EXCEEDED`: more than 200 requests in 10 seconds. Wait for `Retry-After`.
 
+**Fix:** correct the request, and make your app report the failure. A screen that says "code sent" after a failed call leaves the user waiting for an SMS that was never created. Every code above is from the [SMS OTP API reference](/docs/sms/send-sms).
 
+### 5. The code arrived after it expired
 
-## Device-Side Issues
+A late code looks like a missing one, because by the time it lands the user has given up or asked for another.
 
+**Confirm:** subtract `createdAt` from `deliveredAt`, and look for `410 OTP_EXPIRED` on verify. A code is valid for 5 minutes.
 
-- Truecaller / Hiya / similar apps marking the SMS as spam.
-- Inbox filtering — Indian Android skins (MIUI, OneUI) heavily auto-categorise commercial SMS.
-- Storage full — older Android phones drop new SMS when storage is exhausted.
-- Auto-delete by some battery-saver apps that mistake SMS for marketing.
+**Fix:** you cannot speed up an operator's queue from your server. Offer the second channel after a wait and keep the resend timer at 30 to 60 seconds; the causes of delay are in [why OTP delivery is slow](/blog/otp-delivery-delay-fix). Our API docs state no delivery-time figure.
 
+### 6. Failures cluster on one operator
 
+When users on one operator complain and users on the others do not, the fault is on the path into that operator, not in your request.
 
-## A Production Triage Checklist
+**Confirm:** group delivery outcomes by operator. `GET /messages/:id` does not name the recipient's operator, so that label comes from your own lookup.
 
+**Fix:** the per-operator query, the DLT and routing causes and the escalation steps are in [OTPs failing on Jio, Airtel or Vi](/blog/otp-failing-jio-airtel-vi).
 
-- Find the request in your logs by phone, `otpRequestId` or `messageId`.
-- Confirm `/otp/send` returned 201.
-- Poll `GET /messages/:id` with the `messageId` — queued? sent? delivered? failed?
-- If failed: read the failure code. Provider docs map codes to causes.
-- Run the same number through a different sender ID or different provider as a control.
-- If a single-number issue: ask the user to clear the SMS spam folder and retry, or fall back to voice OTP.
-- If a carrier-wide spike: failover routing should kick in automatically with a multi-provider API.
+### 7. Two codes arrived and the user typed the older one
 
+Each successful send is a new OTP with its own `requestId`, and an app that verifies against the newest request rejects the earlier code.
 
+**Confirm:** two `messageId` values for one tap, seconds apart, and `400 OTP_INVALID` on verify.
 
-## Tools That Help
+**Fix:** one idempotency key per OTP, reused on every retry of that OTP. The diagnosis by same code or different code is in [duplicate OTP fixes](/blog/duplicate-otp-issue-fix).
 
+### 8. The message failed for another reason
 
-- A multi-provider OTP API (like  [StartMessaging](/dlt-free-otp)) — automatic failover when a route is degraded.
-- A status dashboard with P50 / P95 by carrier, surfaced in your own monitoring (Datadog, Grafana, etc.). See  [OTP monitoring & SLOs guide](/blog/otp-monitoring-slos-error-budgets) .
-- Voice OTP fallback for the &lt;5% of cases where SMS fails persistently.
-- A clear "resend" UX with a 30-second cooldown, not a spammable button.
+`failed` means the message was not delivered, and `failureReason` says why. An unreachable or barred phone is cause 1; the other reasons fall into three groups.
 
+**Confirm:** read the reason and check whether it repeats across numbers.
 
+- **About one number:** it is invalid, not allocated or not active, or the phone's memory is full. Check the number with the user, or point them to check 2.
+- **About the network:** the destination network was temporarily unreachable, or a lookup timed out. These reasons ask you to retry after some time.
+- **About the message:** the operator rejected it. If you send through another provider on your own DLT registration, a failure that comes back at once, every time, with the same reason is the signature of a DLT scrubbing rejection of the header, the template or the PE-TM chain. Our [debugging guide for OTP delivery failures in India](/blog/otp-sms-delivery-failure-india-debugging-guide-2026) covers that path.
 
-## FAQ
+**Fix:** act on the group the reason falls in. On StartMessaging every OTP goes out as one approved message on our registration, so there is no DLT record of yours to check: when a rejection or a reason you cannot act on repeats across numbers, send us the `messageId` and the reason. A failed message is not charged.
 
-Tired of fighting DLT and per-operator delivery quirks? 
-        [StartMessaging absorbs all of it](/dlt-free-otp) 
-        — multi-provider failover, real-time DLR — at Rs
-        0.25 per OTP, no monthly fees.
+DND is absent from this list on purpose. A DND preference does not block an OTP (check 3), so do not ask users to deactivate it. The one exception is a sender's own mistake: an OTP template registered as promotional, or carrying promotional text, is treated as a promotional message and blocked for DND users, which the Jio, Airtel and Vi post above explains.
 
+This is informational content, not legal advice.
+
+## How do you tell it is fixed?
+
+It is fixed when the affected user's next first-attempt code is delivered inside its validity and verified, and the share of users who finish verification is back where it was. Check these in order.
+
+1. **The user's next code completes.** `GET /messages/:id` shows `delivered`, and `POST /otp/verify` returns `verified: true` for that `requestId`.
+2. **A cold test passes.** Send one OTP to a handset of your own that has not been used for testing in the last 5 minutes. It costs ₹0.25 if it is delivered and nothing if it is not.
+3. **The stuck state is handled.** Put a test phone in flight mode, request a code, and confirm that your OTP screen offers the other channel when the timer ends, with no endless spinner.
+4. **The ratio recovers.** Verified OTPs divided by sent OTPs, per day, returns to its level before the complaints. It is the one figure that moves when an SMS is delivered and never read.
+5. **Refusals fall.** `400 RATE_LIMIT_EXCEEDED` on send becomes rare again, because users who get a code or a clear message stop tapping Resend.
+
+## How do you stop it recurring?
+
+You stop it recurring by recording every attempt, pacing resends on the server, and putting the nine checks where the user is stuck: on the OTP screen.
+
+- **Log every attempt.** Store `requestId`, `messageId`, the number, the send status and each delivery status with its time. A support agent can then answer "where is my code" in one lookup.
+- **Poll on a widening interval.** Ask for the status after 2, 5 and 10 seconds and stop at `delivered` or `failed`. Polling shares the limit of 1,200 requests a minute per IP with your sends.
+- **Pace resends on the server.** A 30 to 60 second timer plus a count of sends per number keeps users under 3 in 5 minutes.
+- **Coach on the OTP screen.** When a code has not been verified by the end of your timer, show the masked number with an Edit link, a line about the spam folder, and a note that a SIM replaced in the last 24 hours cannot receive SMS yet.
+- **Offer a second channel that your code chooses.** Email reaches every user, and a WhatsApp authentication template reaches users who are on WhatsApp. Our SMS OTP API has no voice OTP and does not switch channel or provider for you, so the fallback is a decision in your own code.
+- **Give support three questions.** What time did you try, which number did you enter, and are other texts arriving? The answers map onto the diagnosis table above.
+
+## Frequently Asked Questions
+
+**Q: Why is my OTP not coming on my phone?**
+
+A: Start with the phone and the SIM: no mobile signal, low storage, the message filed under spam or a blocked sender, the wrong SIM switched on, roaming not active abroad, or a SIM replaced in the last 24 hours. Fix what you find, wait a minute, then request one new code. If ordinary texts arrive and one app's code does not, contact that app's support.
+
+**Q: Does DND block OTP messages?**
+
+A: No. TRAI's regulation says the DND preference blocks only promotional communication and "shall not block transaction and service type" messages, which is where OTPs fall. Turning DND off will not bring a missing code.
+
+**Q: Why am I not receiving OTP SMS after changing my SIM?**
+
+A: Because SMS is barred for 24 hours after a SIM replacement. The Ministry of Communications' press release of 17 August 2023 states the bar on outgoing and incoming SMS, and Jio's help page gives the same 24 hours (read on 24 December 2026). Wait for the day to pass, or ask the app for the code by email or on WhatsApp.
+
+**Q: How long should I wait before requesting another OTP?**
+
+A: Wait at least a minute. Every request is a new code, services limit how many codes one number can ask for (3 in 5 minutes on StartMessaging), and an earlier code that arrives late may no longer be accepted. Use the newest SMS only.
+
+**Q: How do I check whether an OTP SMS was delivered?**
+
+A: Ask your OTP provider for the message's delivery status. On StartMessaging, `GET /messages/:id` returns `status` (`initiated`, `queued`, `sent`, `delivered` or `failed`) and a `failureReason` for a failed message. There are no SMS delivery webhooks, so you poll that endpoint with the `messageId` from the send response.
+
+---
+
+Stop debugging and write to your provider when a message to a phone that is switched on, in India and in coverage shows `failed` or never gets a final status, or when one failure reason repeats across numbers. Send the `messageId`, the time and the `failureReason`, because only the provider can see the route. To read these statuses on your own traffic, [create a StartMessaging account](https://app.startmessaging.com/register).

@@ -1,8 +1,8 @@
 ---
-title: "OTP Bombing Attacks in India: How to Protect Your API Before It Costs You ₹1 Lakh a Day"
-description: "How OTP bombing attacks drain Indian budgets, and how to stop them with Redis rate limiting, device fingerprinting, CAPTCHA gating and phone validation."
+title: "OTP Bombing Attack in India: Protect Your OTP API (2027)"
+description: "Stop an OTP bombing attack on your send endpoint: what the API already caps, then a tested Node.js guard with a challenge, per-number and per-IP counters."
 publishedAt: "2026-07-19"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: "guides"
 country: "in"
 author: "StartMessaging Team"
@@ -18,507 +18,329 @@ keywords:
 relatedSlugs:
   - "sms-pumping-fraud-india-otp-detection-prevention"
   - "otp-bot-attacks-traffic-pumping"
-  - "otp-rate-limiting-guide"
   - "otp-security-best-practices"
   - "prevent-otp-fraud"
 featured: false
-image: "/blog/images/otp-bombing-api-protection-india-developer-guide-2026.webp"
+summary: "OTP bombing abuses your send-OTP route to flood one phone or to drain your SMS wallet. The StartMessaging API caps one number at 3 codes in 5 minutes and send requests at 200 in 10 seconds. Your route adds the rest: number checks, a Turnstile challenge, per-IP counters and a daily budget."
 ---
 
-Ananya's phone buzzed 47 times in 90 seconds. Each notification was an OTP — from food delivery apps, payment wallets, e-commerce platforms, and ride-hailing services she had accounts with. None of them were initiated by her. Three hundred kilometres away, a developer named Rohan stared at his startup's SMS dashboard. His OTP send volume had spiked from the usual 800 per hour to 38,000 in the past 45 minutes. His wallet balance, prepaid at ₹0.25 per OTP, had dropped by ₹9,500 before he noticed. Ananya was the harassment victim. Rohan was the financial victim. Both were targets of OTP bombing — an attack that is now industrialised, automated, and specifically targeting Indian API endpoints. In February 2026, Cyble Research and Intelligence Labs identified India as one of the primary regional concentrations of OTP bombing campaigns, cataloguing approximately 843 vulnerable API endpoints exposed to these tools. This guide shows you what OTP bombing actually is, how attackers find your endpoint, the real cost math, and a four-layer defence stack with production-ready Node.js code.
+An OTP bombing attack is a script calling your send-OTP endpoint repeatedly, to flood one person's phone with codes or to run thousands of numbers through it and empty your SMS wallet. Four checks before the send stop it: number validation, a challenge, counters (3 codes per number in 5 minutes, 20 per IP in 10) and a daily budget.
 
----
+This post has one job: building that guard in Node.js in front of the StartMessaging [OTP API](/otp-api), for a signup or login route that sends codes to numbers in India. It takes about an hour. When the attacker is paid a share of the SMS fee, the attack is SMS pumping: [SMS pumping fraud in India](/blog/sms-pumping-fraud-india-otp-detection-prevention) is the incident runbook, and [OTP bot attacks and traffic pumping](/blog/otp-bot-attacks-traffic-pumping) is the short explainer.
 
-## What OTP Bombing Actually Is — And Why Developers Get It Wrong
+You need:
 
-Most developers conflate two different attacks under the label "OTP bombing." The distinction matters because the defences differ.
+- Node.js 18 or later, Express 5 and `ioredis`
+- Redis, or a compatible server such as Valkey
+- A Cloudflare Turnstile widget on your OTP form, with its secret key
+- A StartMessaging API key (`sm_live_...`) on an account with KYC approved, which usually takes 1 to 2 business days
 
-**SMS flooding (user harassment):** An attacker targets a single phone number by triggering OTP sends from dozens of different applications simultaneously. The victim's phone is flooded with messages. The attacker's goal is harassment or distraction — sometimes used as a smokescreen while executing account takeover on one of those services. The attacker does not need access to your specific API; they use publicly available OTP bombing tools that catalogue hundreds of unprotected endpoints across Indian apps.
+## What the API stops and what it leaves to your route
 
-**API abuse (endpoint exploitation):** An attacker targets your specific `/send-otp` endpoint, hitting it with thousands of requests using different phone numbers. The goal is to drain your SMS wallet, crash your OTP delivery pipeline, or — in revenue-share arrangements — profit from termination fees. This is the attack that costs you ₹1 lakh a day.
+The API caps how many codes one number can receive and how fast its send endpoint can be called. It cannot tell your users apart, because every request reaches it from your server, so anything counted per user is yours to build. These are the protections the [SMS OTP API reference](/docs/sms/send-sms) documents:
 
+| Documented limit | What it does against bombing | What it leaves open |
+|---|---|---|
+| 3 OTPs to one mobile number in 5 minutes, then `400 RATE_LIMIT_EXCEEDED` | Caps the flood on one victim through your account | 12 × 3 = 36 codes an hour and 288 × 3 = 864 a day to that number |
+| 200 requests in 10 seconds on `POST /otp/send`, then `429` with `Retry-After` | Caps how fast codes can be requested | 20 a second, which is 72,000 an hour, to numbers that never repeat |
+| 1,200 requests a minute per IP across all endpoints | Counts your server's address | It never sees your users' addresses |
+| 3 tries, 5 minutes and a single use per code on `POST /otp/verify` | Stops a code being guessed | Nothing on the send side |
+| An IP allow list on the API key: any other address gets `401 UNAUTHORIZED` | A leaked key cannot be used from elsewhere | Requests that arrive through your own route |
+| A prepaid wallet: an empty one answers `400 INSUFFICIENT_BALANCE` | New sends stop once the balance is below the price of one OTP; codes already on their way are still charged | So do your real users' logins |
+
+The reference lists no spend cap, no abuse detection and no alert on the SMS API. Everything in the four steps below runs on your own server and is advice for your own endpoint, not a StartMessaging feature.
+
+The two forms of bombing cost you differently. In the harassment form your route is one of many that a tool calls for a single victim, and your share is at most 864 codes a day, ₹216 if every one is delivered. In the wallet form the script never repeats a number, so the per-number cap never fires. Each delivered OTP costs ₹0.25, and these rows assume every message is delivered:
+
+| Requests the script gets through your route | OTPs an hour | Cost an hour | Cost over 8 unattended hours |
+|---|---|---|---|
+| 1 a second | 3,600 | 3,600 × ₹0.25 = ₹900 | ₹7,200 |
+| 5 a second | 18,000 | 18,000 × ₹0.25 = ₹4,500 | ₹36,000 |
+| 20 a second, the API's send limit | 72,000 | 72,000 × ₹0.25 = ₹18,000 | ₹1,44,000 |
+
+The rates are illustrative and the wallet balance, plus the codes already on their way, is the real ceiling. The tools are real. [Cyble Research and Intelligence Labs](https://cyble.com/blog/sms-otp-bombing-campaign-targeting-multiple-regions/) studied about 20 of the most active bombing-tool repositories in a report dated 11 February 2026 (read on 24 December 2026) and catalogued about 843 API endpoints in their target lists. Iran had 61.68% of them and India was second with 16.96%, about 143 endpoints. Cyble calls its figures "indicative trends rather than definitive totals". It also found that 58% of the tools randomise the User-Agent header, so blocking by User-Agent stops little, and its first two recommendations are rate limiting and a CAPTCHA.
+
+## Step 1: Refuse numbers before they cost anything
+
+Normalise what the user typed to `+91` and a ten-digit mobile number, and refuse everything else before any other work is done. An Indian mobile number is ten digits starting with 6, 7, 8 or 9, so the pattern below accepts only those; a landline written as `+911123456789` stops here. The API makes the final check either way: it accepts Indian mobile numbers in `+91` format only and answers `400 VALIDATION_ERROR` for anything else.
+
+Create the project first:
+
+```bash
+mkdir otp-guard && cd otp-guard
+npm init -y && npm pkg set type=module
+npm install express ioredis
 ```
-SMS Flooding (Harassment)            API Abuse (Exploitation)
-┌──────────────────────────┐         ┌──────────────────────────┐
-│ Attacker targets ONE     │         │ Attacker targets YOUR    │
-│ victim's phone number    │         │ send-otp endpoint        │
-│                          │         │                          │
-│ Triggers OTPs from       │         │ Sends thousands of       │
-│ 50+ different apps       │         │ requests with different  │
-│                          │         │ phone numbers            │
-│ Goal: Harass the victim  │         │ Goal: Drain your wallet  │
-│ Cost to you: 1 OTP       │         │ Cost to you: ₹25,000/hr+ │
-└──────────────────────────┘         └──────────────────────────┘
-```
 
-Both attacks exploit the same vulnerability: an unprotected OTP send endpoint. The Cyble February 2026 report found that the tools used for these attacks are no longer simple Python scripts. They are cross-platform desktop applications with GUI interfaces and Telegram-integrated bots that allow attackers to orchestrate campaigns with a few clicks. Some tools support configurable delays, proxy rotation, and target list imports — essentially industrialised OTP abuse.
-
----
-
-## How Attackers Find Your Endpoint
-
-The reconnaissance phase is embarrassingly simple. Here is what attackers look for and what a vulnerable Express.js handler looks like:
-
-### The Discovery Checklist Attackers Use
-
-1. **Unauthenticated routes:** The `/send-otp` or `/api/auth/otp` endpoint accepts a phone number and sends an OTP with no prior authentication, session token, or device binding.
-2. **No CAPTCHA:** The endpoint has no challenge-response mechanism. A bot can POST directly without solving anything.
-3. **No IP throttling:** The endpoint returns `200 OK` to 1,000 requests from the same IP in the same minute.
-4. **Predictable error messages:** The endpoint returns different responses for "number already registered" versus "new number," allowing attackers to enumerate valid accounts.
-5. **Client-side-only validation:** Phone number format checks exist only in the frontend; the backend accepts anything.
-
-### A Vulnerable Handler (Do Not Ship This)
+Then put the two checks that cost nothing in one file, starting with the number:
 
 ```javascript
-// ❌ VULNERABLE — this is what attackers look for
-app.post('/api/send-otp', async (req, res) => {
-  const { phone } = req.body;
+// guard.js (part 1 of 2): the checks that cost nothing. Node.js 18 or newer.
+const SITEVERIFY =
+  process.env.TURNSTILE_VERIFY_URL ?? 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
 
-  // No rate limiting
-  // No CAPTCHA verification
-  // No IP check
-  // No phone number validation
-
-  const otp = Math.floor(100000 + Math.random() * 900000);
-  await smsProvider.send(phone, `Your OTP is ${otp}`);
-  await db.otps.create({ phone, otp, expiresAt: Date.now() + 300000 });
-
-  res.json({ success: true, message: 'OTP sent' });
-});
-```
-
-This handler is the default pattern in dozens of Indian startup codebases. It accepts any phone number, sends an OTP immediately, and returns a success response. No friction, no cost control, no abuse prevention. An attacker script can call this endpoint 10,000 times per hour with rotating phone numbers and drain your entire prepaid SMS wallet overnight.
-
----
-
-## The Cost Math: Why This Is a ₹1 Lakh Problem
-
-At the OTP rates most Indian developers pay, the financial damage accumulates fast. Here is the arithmetic using real attack scales reported by Cyble and observed by Indian SMS providers:
-
-| Attack Intensity | Requests/Hour | Cost per OTP | Hourly Cost | Daily Cost (24 hrs) |
-| :--- | :--- | :--- | :--- | :--- |
-| Low (single bot) | 5,000 | ₹0.25 | ₹1,250 | ₹30,000 |
-| Medium (distributed) | 50,000 | ₹0.25 | ₹12,500 | ₹3,00,000 |
-| High (coordinated) | 1,00,000 | ₹0.25 | ₹25,000 | ₹6,00,000 |
-| Weekend unattended | 4,00,000+ | ₹0.25 | ₹1,00,000 | ₹24,00,000 |
-
-The "weekend unattended" scenario is the nightmare case — and it is real. [SMS pumping fraud attacks](/blog/sms-pumping-fraud-india-otp-detection-prevention) commonly target Saturday nights and public holidays when engineering teams are offline. A startup with a ₹50,000 prepaid SMS wallet can have it emptied before anyone checks the dashboard on Monday morning.
-
-Beyond the direct SMS cost, there are secondary damages:
-
-- **DLT scrubbing fees:** Every OTP sent through a [DLT-registered route](/blog/dlt-registration-india-developer-guide) incurs telecom operator fees on top of the SMS delivery charge. You pay twice for fraudulent messages.
-- **Delivery pipeline degradation:** A flood of bot-triggered OTPs can saturate your SMS provider's queue, delaying delivery to legitimate users and tanking your [OTP delivery rates](/blog/otp-delivery-rates-india).
-- **User trust damage:** If a user's phone is flooded with your OTPs as part of a harassment campaign, they associate your brand with spam.
-
----
-
-## Layer 1: Phone Number Rate Limiting with Redis
-
-This is the minimum viable defence. Without per-number rate limiting, your endpoint is an open wallet. The implementation uses a Redis sliding window to enforce a maximum of 3 OTP sends per phone number per hour.
-
-### Sliding Window vs Fixed Window
-
-A **fixed window** resets at the top of each hour. An attacker can send 3 OTPs at 10:59 and 3 more at 11:01, getting 6 sends in 2 minutes. A **sliding window** tracks the actual timestamps of recent sends, so the limit is always enforced over the trailing 60-minute period. Use sliding windows for OTP rate limiting — the marginal Redis cost is negligible and the protection is meaningfully better.
-
-```javascript
-// otp-rate-limiter.js — Sliding window rate limiting with Redis
-const Redis = require('ioredis');
-const redis = new Redis(process.env.REDIS_URL);
-
-const MAX_OTP_PER_NUMBER_PER_HOUR = 3;
-const WINDOW_MS = 3600000; // 1 hour
-const MIN_INTERVAL_MS = 60000; // 60 seconds between sends
-
-async function checkPhoneRateLimit(phoneNumber) {
-  const key = `otp:ratelimit:phone:${phoneNumber}`;
-  const now = Date.now();
-
-  // Remove entries outside the sliding window
-  await redis.zremrangebyscore(key, 0, now - WINDOW_MS);
-
-  // Check how many sends are in the current window
-  const count = await redis.zcard(key);
-
-  if (count >= MAX_OTP_PER_NUMBER_PER_HOUR) {
-    return {
-      allowed: false,
-      reason: 'Maximum OTP requests reached for this number. Try again later.',
-      retryAfter: Math.ceil(WINDOW_MS / 1000),
-    };
-  }
-
-  // Check minimum interval between sends
-  const lastSend = await redis.zrange(key, -1, -1, 'WITHSCORES');
-  if (lastSend.length === 2) {
-    const lastTimestamp = parseInt(lastSend[1]);
-    const elapsed = now - lastTimestamp;
-    if (elapsed < MIN_INTERVAL_MS) {
-      const waitSeconds = Math.ceil((MIN_INTERVAL_MS - elapsed) / 1000);
-      return {
-        allowed: false,
-        reason: `Please wait ${waitSeconds} seconds before requesting another OTP.`,
-        retryAfter: waitSeconds,
-      };
-    }
-  }
-
-  // Record the send
-  await redis.zadd(key, now, `${now}`);
-  await redis.expire(key, Math.ceil(WINDOW_MS / 1000));
-
-  return { allowed: true, remainingSends: MAX_OTP_PER_NUMBER_PER_HOUR - count - 1 };
-}
-
-module.exports = { checkPhoneRateLimit };
-```
-
-### Integrating into Your Express Handler
-
-```javascript
-const { checkPhoneRateLimit } = require('./otp-rate-limiter');
-
-app.post('/api/send-otp', async (req, res) => {
-  const { phone } = req.body;
-
-  // Layer 1: Phone number rate limit
-  const rateCheck = await checkPhoneRateLimit(phone);
-  if (!rateCheck.allowed) {
-    return res.status(429).json({
-      error: rateCheck.reason,
-      retryAfter: rateCheck.retryAfter,
-    });
-  }
-
-  // ... remaining layers and OTP send logic
-});
-```
-
-This single check stops the bulk of OTP bombing attacks. An attacker cycling through a list of phone numbers can only hit each number 3 times per hour, making large-scale harassment campaigns impractical. For a deeper dive into rate limiting patterns, see our [OTP rate limiting guide](/blog/otp-rate-limiting-guide).
-
----
-
-## Layer 2: IP + Device Fingerprinting
-
-Per-number rate limiting protects individual phone numbers, but an attacker with a list of 10,000 numbers can still trigger 30,000 OTPs per hour. Layer 2 limits how many OTP requests a single source can make, regardless of the phone numbers used.
-
-### IP Rate Limiting Alone Is Not Enough
-
-Sophisticated attackers rotate through hundreds of proxy IPs. A per-IP limit of 10 requests per hour is easily bypassed by cycling through a residential proxy pool. IP limits catch unsophisticated bots but fail against determined attackers.
-
-### Combine IP with Device Fingerprinting
-
-A device fingerprint combines browser characteristics (screen resolution, installed fonts, WebGL renderer, timezone, language settings) into a stable identifier. Unlike IP addresses, fingerprints are harder to rotate because they require actually changing the browser or device environment.
-
-```javascript
-// Combined IP + fingerprint rate limiter
-async function checkSourceRateLimit(ipAddress, deviceFingerprint) {
-  const now = Date.now();
-  const hourWindow = 3600000;
-
-  // Per-IP limit: max 10 OTP requests per hour
-  const ipKey = `otp:ratelimit:ip:${ipAddress}`;
-  await redis.zremrangebyscore(ipKey, 0, now - hourWindow);
-  const ipCount = await redis.zcard(ipKey);
-
-  if (ipCount >= 10) {
-    return {
-      allowed: false,
-      reason: 'Too many requests from this network. Try again later.',
-    };
-  }
-
-  // Per-fingerprint limit: max 15 OTP requests per day
-  if (deviceFingerprint) {
-    const fpKey = `otp:ratelimit:fp:${deviceFingerprint}`;
-    await redis.zremrangebyscore(fpKey, 0, now - 86400000); // 24-hour window
-    const fpCount = await redis.zcard(fpKey);
-
-    if (fpCount >= 15) {
-      return {
-        allowed: false,
-        reason: 'Too many requests from this device. Try again tomorrow.',
-      };
-    }
-
-    await redis.zadd(fpKey, now, `${now}`);
-    await redis.expire(fpKey, 86400);
-  }
-
-  // Record IP usage
-  await redis.zadd(ipKey, now, `${now}`);
-  await redis.expire(ipKey, 3600);
-
-  return { allowed: true };
+/** '+919876543210' for the common ways of typing an Indian number, or null. */
+export function normaliseIndianMobile(input) {
+  const typed = String(input ?? '').replace(/[\s()-]/g, '');
+  const match = typed.match(/^(?:\+91|91|0)?([6-9]\d{9})$/);
+  return match ? `+91${match[1]}` : null;
 }
 ```
 
-### Session Binding for Additional Context
+Spaces, a leading `0`, a bare `91` and the full `+91` form all become one key, which matters in Step 3: without it `98765 43210` and `+919876543210` would be counted as two numbers.
 
-Bind OTP requests to an active session token. If an attacker does not have a valid session (because they never loaded your page or app), the request is rejected before the OTP is even generated. This technique pairs well with [HMAC session binding](/blog/otp-security-best-practices) for verification integrity.
+A login route can go one step further. A number that has no account with you has no reason to receive a login code, so on login send only to numbers that already have an account, and give every caller the same answer either way. The route in Step 4 does this with a `purpose` field. A signup route cannot use the rule, because every signup is a number you have not seen, so there the next two steps carry the load.
 
-```javascript
-// Middleware: require a valid session before OTP send
-function requireSession(req, res, next) {
-  const sessionToken = req.cookies?.otpSession || req.headers['x-otp-session'];
+## Step 2: Check a Turnstile token before any counter is touched
 
-  if (!sessionToken) {
-    return res.status(401).json({
-      error: 'Invalid session. Please reload the page and try again.',
-    });
-  }
+Make the caller prove that a browser loaded your page: the form obtains a token from the Turnstile widget, and your server confirms it with Cloudflare before it counts or sends anything. A script that posts straight to your route has no token.
 
-  // Validate session token (HMAC-signed, time-bound)
-  const isValid = verifySessionToken(sessionToken);
-  if (!isValid) {
-    return res.status(401).json({ error: 'Session expired. Please reload.' });
-  }
+Cloudflare's [server-side validation page](https://developers.cloudflare.com/turnstile/get-started/server-side-validation/) (read on 24 December 2026) gives the contract: `POST` the `secret` and the `response` token to the siteverify address, with `remoteip` optional, and read `success` in the JSON reply. It says "Each token is valid for 300 seconds (5 minutes) after generation" and "Tokens are intended for single use", and a token is at most 2,048 characters.
 
-  next();
-}
-```
-
----
-
-## Layer 3: CAPTCHA Gating
-
-CAPTCHA is the most effective single defence against automated OTP bombing because it breaks the automation loop entirely. The question is not whether to add CAPTCHA — it is where to place it without destroying the user experience for India's mobile-first audience.
-
-### When to Gate: Initial Send vs Resend
-
-| Scenario | Gate the Initial Send? | Gate the Resend? |
-| :--- | :--- | :--- |
-| Low-risk (informational app) | No — use invisible challenge | Yes — after 2nd resend |
-| Medium-risk (e-commerce, food delivery) | Invisible challenge (Turnstile) | Yes — after 1st resend |
-| High-risk (fintech, payments) | Yes — always | Yes — always |
-
-For most Indian consumer apps, the optimal pattern is: invisible CAPTCHA on the initial send, visible CAPTCHA on the second resend attempt. This preserves the tap-and-go experience that Indian mobile users expect while blocking automated abuse.
-
-### Server-Side Turnstile Verification
+Add the check to the same file:
 
 ```javascript
-const TURNSTILE_SECRET = process.env.TURNSTILE_SECRET_KEY;
+// guard.js (part 2 of 2)
 
-async function verifyCaptcha(token, remoteIp) {
-  const response = await fetch(
-    'https://challenges.cloudflare.com/turnstile/v0/siteverify',
-    {
+/** True only when Cloudflare confirms the token. */
+export async function passedChallenge(token, ip) {
+  if (typeof token !== 'string' || token.length === 0 || token.length > 2048) return false;
+  try {
+    const response = await fetch(SITEVERIFY, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        secret: TURNSTILE_SECRET,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        secret: process.env.TURNSTILE_SECRET_KEY,
         response: token,
-        remoteip: remoteIp,
+        remoteip: ip,
       }),
+      signal: AbortSignal.timeout(5000),
+    });
+    const result = await response.json();
+    return result.success === true;
+  } catch {
+    return false; // no answer from the checker: refuse, and the user can try again
+  }
+}
+```
+
+The check runs before the counters for a reason. Counters are keyed on the phone number, so anyone who can reach them can use up a stranger's allowance and lock that person out of your login. With the challenge first, a refused request touches no counter.
+
+Three things keep the challenge from costing you real users:
+
+- Load the widget when the login page opens, not when the user taps Send, so the token is ready by the time the number is typed.
+- Ask for a new token on every send and resend, because a token works once.
+- Show progress while the request runs, so nobody taps Send twice.
+
+A native app needs one more step. Cloudflare's mobile implementation page (`developers.cloudflare.com/turnstile/get-started/mobile-implementation`, read on 25 December 2026) says "For native mobile applications, Turnstile does not run natively", and has you load the widget in a WebView inside the app. The other route is the platform's app attestation, Play Integrity on Android or App Attest on iOS, which this post does not cover.
+
+## Step 3: Count per number, per IP and against a daily budget
+
+Run every send through five counters that are checked together, so a request is recorded only when all of them have room. The limiter is `rate-limit.js` from our [OTP rate limiting guide](/blog/otp-rate-limiting-guide), used unchanged: one Lua script on Redis sorted sets, which parallel requests cannot race. Copy that file into the project. This post adds only the keys it passes in.
+
+| Counter | Limit | What it stops |
+|---|---|---|
+| Number, 30 seconds | 1 | Rapid taps and the simplest resend loop |
+| Number, 5 minutes | 3 | The same figure the API enforces, so the user meets your message and not a refused request |
+| Number, 24 hours | 10 | The harassment form: 10 × ₹0.25 = ₹2.50 a day for one victim, down from ₹216 |
+| IP address, 10 minutes | 20 | One machine walking through many numbers |
+| Daily budget, 24 hours | 4,000 by default | The wallet form, whatever addresses and numbers it uses |
+
+The budget counter is the one the rate limiting guide does not have. It is a circuit breaker in rupees: decide what a bad day may cost and divide by the price. Say an app sends 2,000 OTPs on a normal day. A budget of 4,000 is twice that, and it caps the worst day at 4,000 × ₹0.25 = ₹1,000 where the table above reached ₹18,000 an hour. When it fills, the route answers `503` and logs an alert, because a ceiling that trips silently only hides the attack.
+
+The 30-second counter is the plainest possible resend wait. The version with waits of 30, 60 and 120 seconds and a countdown the server controls is in our [OTP resend timer tutorial](/blog/otp-resend-cooldown-implementation).
+
+## Step 4: Send one OTP and give every caller the same answer
+
+The route runs the three checks in order of cost, then makes one call to `POST /otp/send` and answers `202 OTP_REQUESTED` whether or not an SMS went out. Leaving out `variables` makes the API generate the 6-digit code, so your server never holds it.
+
+```javascript
+// server.js: the guarded send route. Express 5.
+import { randomUUID } from 'node:crypto';
+import express from 'express';
+import { redis, takeSlot } from './rate-limit.js'; // the limiter from the rate limiting guide
+import { normaliseIndianMobile, passedChallenge } from './guard.js';
+
+const API = process.env.STARTMESSAGING_API_URL ?? 'https://api.startmessaging.com';
+const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
+// The most OTPs you agree to pay for in 24 hours: ₹1,000 ÷ ₹0.25 = 4,000.
+const DAILY_BUDGET = Number(process.env.OTP_DAILY_BUDGET ?? 4000);
+// One answer for every accepted request, whether or not an SMS went out.
+const ACCEPTED = { code: 'OTP_REQUESTED' };
+
+// Replace with a lookup in your own user table.
+const accountExists = async (phone) => (await redis.sismember('app:phones', phone)) === 1;
+
+const refuse = (res, status, code, seconds) => {
+  if (seconds) res.set('Retry-After', String(seconds));
+  return res.status(status).json(seconds ? { code, retryAfter: seconds } : { code });
+};
+
+const app = express();
+app.use(express.json({ limit: '4kb' })); // room for a 2,048-character token
+// Behind a load balancer, say how many proxies to trust, or req.ip is the balancer's address.
+app.set('trust proxy', Number(process.env.TRUSTED_PROXIES ?? 0));
+
+app.post('/auth/otp/send', async (req, res) => {
+  // Step 1: a number the API cannot send to stops here.
+  const phone = normaliseIndianMobile(req.body?.phone);
+  if (!phone) return refuse(res, 400, 'PHONE_INVALID');
+
+  // Step 2: a script that posts straight to this route has no token.
+  if (!(await passedChallenge(req.body?.challengeToken, req.ip))) {
+    return refuse(res, 403, 'CHALLENGE_FAILED');
+  }
+
+  // Step 3: every counter has room, or nothing is recorded.
+  const slot = await takeSlot([
+    { name: 'number', key: `otp:number:30s:${phone}`, windowMs: MINUTE / 2, max: 1 },
+    { name: 'number', key: `otp:number:5m:${phone}`, windowMs: 5 * MINUTE, max: 3 },
+    { name: 'number', key: `otp:number:24h:${phone}`, windowMs: DAY, max: 10 },
+    { name: 'ip', key: `otp:ip:10m:${req.ip}`, windowMs: 10 * MINUTE, max: 20 },
+    { name: 'budget', key: 'otp:budget:24h', windowMs: DAY, max: DAILY_BUDGET },
+  ]);
+  if (!slot.allowed) {
+    const seconds = Math.ceil(slot.retryAfterMs / 1000);
+    if (slot.limit === 'budget') {
+      console.error('ALERT: daily OTP budget of %d reached', DAILY_BUDGET);
+      return refuse(res, 503, 'OTP_SEND_PAUSED', seconds);
     }
-  );
+    console.warn('OTP send refused by the %s limit for %d s', slot.limit, seconds);
+    return refuse(res, 429, 'TOO_MANY_OTP_REQUESTS', seconds);
+  }
 
-  const result = await response.json();
-  return result.success === true;
-}
+  // Login only: a number with no account gets the same answer and no SMS.
+  if (req.body?.purpose === 'login' && !(await accountExists(phone))) {
+    return res.status(202).json(ACCEPTED);
+  }
 
-// In your OTP handler
-app.post('/api/send-otp', requireSession, async (req, res) => {
-  const { phone, captchaToken } = req.body;
-
-  // Layer 3: CAPTCHA verification
-  const captchaValid = await verifyCaptcha(captchaToken, req.ip);
-  if (!captchaValid) {
-    return res.status(403).json({
-      error: 'CAPTCHA verification failed. Please try again.',
+  // Step 4: one OTP. The API generates the code, and this server never sees it.
+  let response;
+  let result;
+  try {
+    response = await fetch(`${API}/otp/send`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': process.env.STARTMESSAGING_API_KEY,
+        'X-Idempotency-Key': randomUUID(),
+      },
+      body: JSON.stringify({ phoneNumber: phone }),
+      signal: AbortSignal.timeout(15_000),
     });
+    result = await response.json();
+  } catch (error) {
+    console.error('OTP send got no answer:', error.name);
+    return refuse(res, 504, 'OTP_SEND_UNCONFIRMED');
   }
 
-  // ... rate limiting, phone validation, OTP send
+  if (response.ok) {
+    // Keep the request id on the server, against the number, for POST /otp/verify.
+    await redis.set(`otp:request:${phone}`, result.data.requestId, 'EX', 300);
+    return res.status(202).json(ACCEPTED);
+  }
+  const code = result?.error?.code;
+  if (response.status === 400 && code === 'RATE_LIMIT_EXCEEDED') {
+    // The API's own cap fired first: 3 OTPs to one number in 5 minutes.
+    return refuse(res, 429, 'TOO_MANY_OTP_REQUESTS', 300);
+  }
+  if (response.status === 429) {
+    // This server called the API too fast: 200 requests in 10 seconds.
+    return refuse(res, 503, 'OTP_SEND_PAUSED', Number(response.headers.get('retry-after')) || 10);
+  }
+  if (code === 'INSUFFICIENT_BALANCE') console.error('ALERT: the OTP wallet is empty');
+  console.error('OTP send failed:', response.status, code);
+  return refuse(res, 502, 'OTP_SEND_FAILED');
 });
+
+app.listen(Number(process.env.PORT ?? 3001));
 ```
 
-### UX Considerations for India's Mobile-First Users
+Four decisions in the route are worth keeping when you adapt it:
 
-Indian users on ₹8,000–₹15,000 smartphones with intermittent 4G connectivity face real friction from CAPTCHA challenges. Key optimisations:
+1. **One answer.** A sent code and a login request for a number with no account both get `202 OTP_REQUESTED`, so the route cannot be used to list your users. The two paths still differ in time, because only one calls the API. If that matters to you, answer first and send afterwards.
+2. **The request id stays on the server.** `data.requestId` is stored for 5 minutes, the life of the code, and your verify route reads it from there when it calls `POST /otp/verify`. The browser never chooses which request is verified.
+3. **Two statuses for one error code.** `RATE_LIMIT_EXCEEDED` with `400` means the number must wait 5 minutes. With `429` it means this server is calling too fast. Our runbook for [OTP rate limit errors](/blog/otp-rate-limit-error-fix) covers both.
+4. **One attempt, one key.** The sample does not retry, so a timeout is reported as `504`. Retrying safely needs the same [idempotency key](/blog/idempotency-keys-otp) on every attempt.
 
-- **Use Cloudflare Turnstile or hCaptcha invisible mode** — they run the challenge in the background without user interaction for 95%+ of legitimate traffic.
-- **Avoid reCAPTCHA v2 image selection** — it causes [15–30% drop-off on mobile](/blog/otp-dropoff-signup-conversion-india-fix-2026) according to Indian e-commerce conversion data.
-- **Preload the CAPTCHA script** when the user navigates to the login/signup page, not when they tap "Send OTP." This eliminates the delay on low-bandwidth connections.
-- **Show a clear loading indicator** — Indian users on slow networks may see a blank pause after tapping "Send OTP" while the CAPTCHA challenge runs. A spinner with "Verifying…" text prevents rage-taps that trigger duplicate requests.
+If Redis is down, `takeSlot` throws and the route answers `500` without sending. Keep that default: a guard that fails open is the unprotected route again. The JSON body limit is 4 kb for a reason too: a Turnstile token can be 2,048 characters, and with a 2 kb limit Express would answer `413` before the guard saw it.
 
----
+## Run it and check the result
 
-## Layer 4: Phone Number Validation Before Send
+Start Redis, set `STARTMESSAGING_API_KEY`, `TURNSTILE_SECRET_KEY` and `REDIS_URL`, run `node server.js`, and send a request with a token copied from your form's widget:
 
-Every OTP that fires costs money. Validating the phone number before triggering the SMS send is the cheapest defence — it costs zero per check and eliminates invalid, non-Indian, and known-fraudulent numbers from ever consuming an SMS credit.
-
-### Reject Non-Indian and Invalid Prefixes
-
-Indian mobile numbers follow a strict format: +91 followed by 10 digits, where the first digit is 6, 7, 8, or 9. Landline numbers and special service numbers should not receive OTPs.
-
-```javascript
-function validateIndianMobile(phoneNumber) {
-  // Normalise: remove spaces, dashes, leading 0
-  let cleaned = phoneNumber.replace(/[\s\-()]/g, '');
-
-  // Handle common Indian input formats
-  if (cleaned.startsWith('0')) cleaned = '+91' + cleaned.slice(1);
-  if (cleaned.startsWith('91') && !cleaned.startsWith('+91')) {
-    cleaned = '+' + cleaned;
-  }
-  if (/^[6-9]\d{9}$/.test(cleaned)) cleaned = '+91' + cleaned;
-
-  // Validate E.164 format for Indian mobile
-  const indianMobileRegex = /^\+91[6-9]\d{9}$/;
-
-  if (!indianMobileRegex.test(cleaned)) {
-    return {
-      valid: false,
-      reason: 'Please enter a valid Indian mobile number.',
-      normalised: null,
-    };
-  }
-
-  return { valid: true, reason: null, normalised: cleaned };
-}
+```bash
+curl -i -X POST http://localhost:3001/auth/otp/send \
+  -H "Content-Type: application/json" \
+  -d '{"phone": "98765 43210", "challengeToken": "TOKEN_FROM_THE_WIDGET"}'
 ```
 
-### Block Known Fraud Patterns
+A first request answers `202`. These are the answers the route gave when it was tested:
 
-Certain number ranges are disproportionately used in OTP bombing campaigns. Maintain a blocklist of prefixes and specific numbers flagged from your own delivery logs:
+| Request | Answer |
+|---|---|
+| A phone that is not ten digits starting with 6 to 9, such as `5876500013` or `+911123456789` | `400 PHONE_INVALID` |
+| A token of 2,048 characters, in a request body of 2,090 bytes | Passed to the checker; a token of 2,049 characters answers `403 CHALLENGE_FAILED` |
+| No token, or a token the checker rejects | `403 CHALLENGE_FAILED`, and the number's allowance is untouched |
+| A valid first request | `202 OTP_REQUESTED` and one call to the API |
+| The same number again inside 30 seconds | `429 TOO_MANY_OTP_REQUESTS` with `Retry-After: 30` |
+| A 21st number from one address inside 10 minutes | `429` with `Retry-After: 600` |
+| `"purpose": "login"` for a number with no account | `202 OTP_REQUESTED` and no call to the API |
+| 50 parallel requests for one number | 1 accepted and 1 call to the API |
+| A sixth number with `OTP_DAILY_BUDGET=5` | `503 OTP_SEND_PAUSED` with `Retry-After: 86400` and an alert in the log |
+| The API answers `400 RATE_LIMIT_EXCEEDED` | `429` with `Retry-After: 300` |
+| The API answers `429` with `Retry-After: 7` | `503 OTP_SEND_PAUSED` with `Retry-After: 7` |
 
-```javascript
-// Blocklist: numbers flagged from past attacks
-const BLOCKED_PREFIXES = new Set([
-  // Add prefixes identified from your delivery logs
-  // with zero verification rates
-]);
+`guard.js` and `server.js` pass `node --check`. They were run on 25 December 2026 with Node.js 26.4, Express 5.3, ioredis 6.2 and a local Valkey 9.1. The StartMessaging API and Cloudflare's siteverify were replaced by local stubs that return the documented responses, so no SMS was sent and no real Turnstile token was checked. Run it once against your own key and widget before you rely on it.
 
-const BLOCKED_NUMBERS = new Set([
-  // Specific numbers from past incidents
-]);
+### Problems you will hit
 
-async function checkFraudList(phoneNumber) {
-  // Check exact number blocklist
-  if (BLOCKED_NUMBERS.has(phoneNumber)) {
-    return { allowed: false, reason: 'This number cannot receive OTPs.' };
-  }
+| Symptom | Cause | Fix |
+|---|---|---|
+| Every user is refused with `429` at the same moment | `req.ip` is your load balancer's address, so all users share one counter | Set `TRUSTED_PROXIES` to the number of proxies in front of the app |
+| Users on one office or campus network are refused | Many people share one public address | Raise the per-IP figure for your largest shared network and keep the challenge |
+| `403` for everyone | A wrong secret key, or tokens that are older than 300 seconds or already used | Check the key, and ask the widget for a new token after each submit |
+| `503 OTP_SEND_PAUSED` on a busy day with no attack | The budget is below your real traffic | Size it from your busiest day, not your average one |
+| The API answers `401 UNAUTHORIZED` after a deploy | The new server's address is outside the key's IP allow list | Add the address before you switch traffic |
+| A user is told to wait although they asked once | Someone else requested codes for their number | Look for the source address in your log; the challenge and the per-IP counter limit how often it can happen |
 
-  // Check prefix blocklist
-  const prefix = phoneNumber.slice(0, 7); // +91XXXX
-  if (BLOCKED_PREFIXES.has(prefix)) {
-    return { allowed: false, reason: 'This number cannot receive OTPs.' };
-  }
+## Going to production
 
-  // Check if this number has been used in recent bombing (0 verifications)
-  const recentSends = await redis.get(`otp:history:${phoneNumber}:sends`);
-  const recentVerifies = await redis.get(`otp:history:${phoneNumber}:verifies`);
+Before real traffic, close the paths around the guard and decide who is told when it fires.
 
-  if (parseInt(recentSends) > 5 && parseInt(recentVerifies) === 0) {
-    return { allowed: false, reason: 'This number cannot receive OTPs.' };
-  }
+**Keep the key on the server.** The getting-started page says an API key belongs on your server, never in a website or a mobile app. A key shipped inside an app lets a script call the API directly and skip every check here. An IP allow list on the key narrows what a leaked key can do.
 
-  return { allowed: true };
-}
-```
+**Treat the wallet as the last ceiling.** The wallet is prepaid, so a balance sized to a few days of normal use limits the worst case without any code. Read `GET /wallet/balance` from a scheduled job (the endpoint allows 60 calls a minute per key) and alert when `otpsRemaining` falls faster than your normal day.
 
-### The Complete Protected Handler
+**Watch sends against verifications.** A bombing run leaves codes that nobody enters. Count sends and successful verifications in each window and alert when they drift apart. The SMS pumping runbook linked at the top has a tested monitor that does this, with the response plan for when the alert is real; our post on [OTP monitoring and SLOs](/blog/otp-monitoring-slos-error-budgets) explains why verify success is a good early sign and a poor target.
 
-Here is the full handler with all four layers integrated:
+**Do not explain the refusal to the caller.** One generic code for every counter gives a script nothing to tune against. The reason goes in your log.
 
-```javascript
-const express = require('express');
-const { checkPhoneRateLimit } = require('./otp-rate-limiter');
-const { checkSourceRateLimit } = require('./source-rate-limiter');
-const { verifyCaptcha } = require('./captcha');
-const { validateIndianMobile, checkFraudList } = require('./phone-validator');
-
-app.post('/api/send-otp', requireSession, async (req, res) => {
-  const { phone, captchaToken, fingerprint } = req.body;
-
-  // Layer 4: Phone validation (cheapest check first)
-  const phoneCheck = validateIndianMobile(phone);
-  if (!phoneCheck.valid) {
-    return res.status(400).json({ error: phoneCheck.reason });
-  }
-
-  const normalisedPhone = phoneCheck.normalised;
-
-  // Layer 4b: Fraud list check
-  const fraudCheck = await checkFraudList(normalisedPhone);
-  if (!fraudCheck.allowed) {
-    // Return generic error — do not reveal the blocklist
-    return res.status(400).json({ error: 'Unable to send OTP. Try again later.' });
-  }
-
-  // Layer 3: CAPTCHA verification
-  const captchaValid = await verifyCaptcha(captchaToken, req.ip);
-  if (!captchaValid) {
-    return res.status(403).json({ error: 'Verification failed. Please try again.' });
-  }
-
-  // Layer 2: IP + device fingerprint rate limit
-  const sourceCheck = await checkSourceRateLimit(req.ip, fingerprint);
-  if (!sourceCheck.allowed) {
-    return res.status(429).json({ error: sourceCheck.reason });
-  }
-
-  // Layer 1: Per-phone-number rate limit
-  const phoneRateCheck = await checkPhoneRateLimit(normalisedPhone);
-  if (!phoneRateCheck.allowed) {
-    return res.status(429).json({
-      error: phoneRateCheck.reason,
-      retryAfter: phoneRateCheck.retryAfter,
-    });
-  }
-
-  // All layers passed — generate and send OTP
-  const otp = generateSecureOtp();
-  await storeOtp(normalisedPhone, otp, req.sessionId);
-  await smsProvider.send(normalisedPhone, `Your OTP is ${otp}. Valid for 5 min.`);
-
-  res.json({
-    success: true,
-    message: 'OTP sent successfully.',
-    remainingSends: phoneRateCheck.remainingSends,
-  });
-});
-```
-
-Note the ordering: the cheapest checks (phone validation, fraud list) run first. CAPTCHA and rate limiting — which involve network calls or Redis queries — run only after the phone number has passed basic validation. This ordering minimises compute cost per rejected request.
-
----
-
-## Platform-Level Protection: What Your SMS Provider Should Do
-
-App-layer defences are essential, but they only cover your own endpoint. A comprehensive defence also needs platform-level controls from your SMS provider. When [evaluating OTP providers](/blog/best-otp-api-india), look for:
-
-- **Automatic abuse detection:** The provider monitors traffic patterns across all customers and flags anomalous sends before they reach the carrier network.
-- **Per-number and per-IP rate limiting at the API level:** Server-side enforcement that cannot be bypassed by client-side manipulation.
-- **Spend caps with automated pause:** Configurable daily limits that halt OTP sends when breached, preventing overnight wallet drain.
-- **Direct operator routing:** Eliminates the intermediary aggregator layer where [grey-route](/blog/direct-route-vs-grey-route-sms-india-otp-delivery) revenue-sharing exploits occur.
-
-StartMessaging implements edge-level abuse filtering that drops sends to flagged number ranges before they hit the operator network. This means fewer bot-triggered OTPs reach the delivery pipeline — and fewer show up on your bill. Spend alerts notify you via webhook or email when daily costs exceed your configured threshold, and you can set hard caps that automatically pause sends. Pair these platform controls with the four app-layer defences above and you cover 99%+ of the OTP bombing attack surface. [Get started with StartMessaging](https://app.startmessaging.com/register) — OTP delivery starts at ₹0.25 per message with [no DLT registration hassle](/dlt-free-otp).
-
----
+**Review the rest of the flow.** Rate limits are one item in our [OTP security best practices](/blog/otp-security-best-practices), and SMS codes have weaknesses that no send-side guard touches, listed in [is OTP secure?](/blog/is-otp-secure-strengths-weaknesses).
 
 ## Frequently Asked Questions
 
-**Q: Is OTP bombing illegal in India?**
+**Q: What is an OTP bombing attack?**
 
-A: Yes. OTP bombing can be prosecuted under multiple provisions of Indian law. Section 66 of the Information Technology Act, 2000 covers computer-related offences including causing damage by sending excessive electronic messages. Section 66A (though partially struck down by the Supreme Court in 2015) and the broader IT Act provisions on denial-of-service still apply. Harassment-style OTP bombing — flooding a victim's phone — can also be charged under Section 354D (stalking) of the Indian Penal Code if the intent is to harass. The DPDP Act 2023 adds a layer: phone numbers are personal data, and processing them without consent (which OTP bombing does) creates [DPDP compliance exposure](/blog/dpdp-act-sms-otp-india-developer-compliance-guide-2027).
+A: It is the abuse of an app's send-OTP endpoint by a script. In one form the tool calls many apps at once for a single phone number, to harass its owner with codes. In the other it sends your endpoint thousands of different numbers, so that you pay for every delivered SMS.
 
-**Q: Can my SMS provider block OTP bombing automatically?**
+**Q: Does StartMessaging block OTP bombing for me?**
 
-A: Partially. A good provider can detect anomalous traffic patterns (sudden spikes in sends to numbers with zero verification, sends from flagged IP ranges) and block or throttle at the API level. However, no provider can fully protect you if your endpoint itself has no rate limiting — the requests still reach your server, consume compute resources, and may trigger sends before the provider's filters kick in. Provider-level controls are Layer 5 in your defence stack, not a replacement for Layers 1–4.
+A: Partly. The API refuses a fourth OTP to one number inside 5 minutes with `400 RATE_LIMIT_EXCEEDED` and limits each of send and verify to 200 requests in 10 seconds. It sees your server's address, not your users', and the reference lists no spend cap or abuse detection, so the challenge, the per-IP counter and the budget are yours.
 
-**Q: How do I detect if I am being bombed right now?**
+**Q: How do I know my OTP endpoint is being bombed right now?**
 
-A: Monitor three signals in real time: (1) a sudden spike in OTP send volume without a corresponding spike in verifications — your send-to-verify ratio will collapse below 30%; (2) a surge in requests from a small number of IP addresses or a single ASN; (3) OTP requests for phone numbers that have never appeared in your user database before. Set up [monitoring with Slack or PagerDuty alerts](/blog/otp-monitoring-slos-error-budgets) tied to these signals. The Node.js monitoring code in our [SMS pumping fraud guide](/blog/sms-pumping-fraud-india-otp-detection-prevention) provides a production-ready implementation.
+A: Three things move together: sends rise while verifications do not, a few IP addresses ask for many different numbers, and the wallet balance from `GET /wallet/balance` falls faster than usual. Refusals from your own counters and `400 RATE_LIMIT_EXCEEDED` answers from the API rise at the same time.
 
-**Q: Does implementing all four layers significantly slow down the OTP send flow for legitimate users?**
+**Q: Will a CAPTCHA slow down login for real users?**
 
-A: No. The phone validation check (Layer 4) is a synchronous string operation — sub-millisecond. The Redis rate limit checks (Layers 1 and 2) add 2–5ms each. The CAPTCHA verification (Layer 3) adds 100–300ms, but if you use an invisible challenge (Cloudflare Turnstile), this happens in the background while the user types their phone number. Total added latency for a legitimate user is under 350ms — imperceptible when the user is waiting for an SMS to arrive.
+A: It adds one server-to-server call to Cloudflare and one Redis script before the send. Load the widget with the page so the token is ready when the user taps Send, and request a new token for each resend, because a Turnstile token is valid for 300 seconds and works once.
 
-**Q: What about WhatsApp OTP as an alternative to SMS for bombing protection?**
+**Q: Is WhatsApp OTP safer from bombing than SMS OTP?**
 
-A: WhatsApp OTP does not eliminate the bombing vector — an attacker can still hit your endpoint and trigger WhatsApp authentication sends, and Meta bills every delivered one to your WhatsApp Business Account. However, WhatsApp has stronger built-in anti-spam mechanisms at the platform level, which can throttle automated sends more aggressively than SMS networks. The trade-off is coverage: not all Indian users have WhatsApp active on their primary number, especially in [tier-3 and rural segments](/blog/whatsapp-otp-india-developer-guide-authentication-template-sms-fallback). A multi-channel strategy with SMS as the primary channel and WhatsApp as fallback, switched by your own backend (StartMessaging does not route between channels automatically) and combined with the four layers above, is the most resilient approach.
+A: No. A script that reaches your route triggers a WhatsApp authentication message just as it triggers an SMS, and Meta bills those messages to your WhatsApp Business Account. The guard in front of the send is the same for both channels; our [WhatsApp OTP guide](/blog/whatsapp-otp-india-developer-guide-authentication-template-sms-fallback) covers the template side.
 
 ---
 
-OTP bombing is a solved problem at the engineering level. The four layers — phone number rate limiting, IP and device fingerprinting, CAPTCHA gating, and phone number validation — cover the attack surface comprehensively. The real risk is not technical complexity; it is shipping without these defences because the default "send OTP on POST" handler works fine in development. Implement the layers in the order described (cheapest checks first), monitor your send-to-verify ratio, and set spend alerts. If you want a provider that fights OTP abuse alongside your own defences, [StartMessaging](https://app.startmessaging.com/register) includes built-in traffic filtering, spend caps, and direct operator routing that eliminates the intermediary layer attackers exploit.
+Put the number check and the counters in front of your send route first, add the challenge, then set the budget from your busiest day. Bombing floods a phone with codes nobody asked for; the call that talks a user into reading one out is a different attack, covered in [OTP flows that resist social engineering](/blog/otp-social-engineering-smishing-prevention-india-developer-2026). To see the API's limits answer on your own key, [create a StartMessaging account](https://app.startmessaging.com/register).

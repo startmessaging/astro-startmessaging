@@ -1,8 +1,8 @@
 ---
-title: "OTP for E-Commerce: Login, Payment, Delivery"
-description: "How Indian e-commerce platforms use OTP for login, payment verification, COD confirmation, and delivery. Volume patterns, peak handling, and cost optimization."
+title: "OTP for E-Commerce in India: Login, COD, Delivery and Cost"
+description: "OTP for e-commerce in India: which codes a store sends at login, COD checkout, delivery and returns, which the bank sends, monthly cost, and sale-day limits."
 publishedAt: "2026-01-26"
-updatedAt: "2026-07-02"
+updatedAt: "2026-12-25"
 category: use-cases
 country: "in"
 author: "StartMessaging Team"
@@ -20,328 +20,130 @@ relatedSlugs:
   - "otp-food-delivery-logistics"
   - "cash-on-delivery-otp-verification-india-ecommerce-cod-fraud"
 featured: false
+summary: "An Indian online store sends four OTPs of its own: at login, on a cash on delivery order, at the door, and on returns or refund changes. The customer's bank sends the payment OTP. At ₹0.25 per delivered code, a store with 5,000 orders a day spends about ₹1,20,000 a month, most of which can be trimmed."
 ---
 
+An OTP in an Indian e-commerce store does four jobs that are yours: login, confirming a cash on delivery (COD) order, recording the handover at the door, and protecting returns and refunds. The fifth, the payment OTP, comes from the customer's bank. Each delivered code costs ₹0.25, so 16,000 codes a day is ₹1,20,000 a month.
 
-India's e-commerce market is projected to exceed $200 billion by 2027, driven by hundreds
-        of millions of smartphone users making purchases daily. At every step of the buyer
-        journey -- from account creation to final delivery -- OTP verification plays a critical
-        role in building trust and preventing fraud. For platforms serving Indian consumers, a
-        reliable OTP system is not optional; it is foundational infrastructure.
+This playbook is for founders and developers deciding which of those codes to send. It takes each one with its trigger, message and timing, then works out the bill for a store with 5,000 orders a day, shows how to cut it, and checks a sale-day rush against the rate limits. The examples use the StartMessaging [OTP API](/otp-api). Other sectors are on our [use cases](/use-cases) page.
 
+## Which OTPs does an online store need?
 
-This guide covers every major OTP use case in Indian e-commerce, realistic volume
-        estimates, how to handle peak traffic during sale events, and strategies to keep your SMS
-        costs manageable as you scale.
+Four at most, and many stores need two. The table shows who sends each code and what it proves.
 
+| Code | Trigger | Who sends it | What it proves |
+|---|---|---|---|
+| Login or sign-up | The shopper enters a mobile number | You | The person at the screen holds that number now |
+| Payment | The shopper pays by card, UPI or net banking | The bank or wallet, never you | The account holder approved the payment |
+| COD confirmation | A COD order is placed | You | The number on the order is real and its owner wants the order |
+| Delivery | The rider reaches the address | You, or the courier | Someone holding the buyer's phone was there at the handover |
+| Return pickup or refund change | The pickup agent arrives, or refund details change | You | The account holder is present, or is the one asking |
 
-## Why OTP Matters for E-Commerce
+One fact shapes all of them. Through the StartMessaging OTP API every code goes out as the same fixed SMS: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." It carries no store name, order number or amount. The screen that asks for the code has to say what it is for, and your server has to remember which order the code belongs to.
 
-Indian consumers overwhelmingly prefer mobile-first shopping experiences. Unlike
-        email-based authentication common in Western markets, phone number verification via OTP
-        is the default trust mechanism in India. There are several reasons for this:
+## Login and sign-up: the code you send most
 
+Login is the largest OTP line in most stores, because it runs on every new session and not only on orders.
 
+- **Trigger:** the shopper submits a 10-digit Indian mobile number.
+- **Message:** the fixed SMS above, with a 6-digit code the API generates.
+- **Timing:** the code is valid for 5 minutes, allows 3 tries and works once. Put a resend timer of 30 to 60 seconds on the screen, because a fourth OTP to one number inside 5 minutes is refused with `400 RATE_LIMIT_EXCEEDED`.
 
-- **Universal mobile penetration:** Over 800 million smartphone users in India have active mobile numbers, making SMS the most accessible verification channel.
-- **Low email adoption for commerce:** Many first-time online shoppers in tier-2 and tier-3 cities do not use email regularly, but they do respond to SMS.
-- **Fraud prevention:** OTP verification ties accounts to real phone numbers, reducing fake account creation, promo abuse, and fraudulent orders.
-- **Regulatory expectations:** Payment gateways and RBI guidelines require additional authentication factors for many transaction types.
+Three habits keep this flow clean.
 
+1. **Let people browse first.** Ask for the number at checkout or at the wishlist, not on the home page. A code sent to someone who was only looking is a code wasted.
+2. **Keep the session.** A shopper who stays signed in on their own phone for 30 days needs one code a month. Ask again before you show saved addresses on a new device.
+3. **Use one idempotency key per code.** If a send times out, repeating it with the same `X-Idempotency-Key` returns the first response, with no second SMS and no second charge. A press of "Resend" is a new code and needs a new key.
 
+If shoppers leave at the code screen, the cause is usually on that screen. Our guide to [OTP drop-off at signup](/blog/otp-dropoff-signup-conversion-india-fix-2026) works through it.
 
-For a deeper look at how different industries leverage OTP, visit our 
-        [industry use cases](/use-cases) page.
+## Payment OTP: the bank's job, not yours
 
+You do not send the payment OTP. When a shopper pays by card or net banking, the bank or wallet that holds the money runs the check, and UPI is approved in the shopper's own UPI app.
 
-## Login and Signup Verification
+RBI's [Directions on authenticating digital payments](https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=12898), read on 25 December 2026, require "at least two distinct factors of authentication" for every domestic digital payment unless it is exempted. They set no rupee amount above which this begins, and they place responsibility for the mechanism on the issuer, which is the bank or non-bank that maintains the customer's account. SMS OTP is one factor on their list, beside PIN, fingerprint and others. The exemptions sit in an annexure and cover cases such as small-value contactless card payments.
 
-The first OTP a customer encounters is during account creation or login. In Indian
-        e-commerce, phone-number-based login has largely replaced traditional email/password
-        flows.
+Your work is the handover. Send the shopper to the gateway, keep the cart alive while they are away, and confirm the order from the gateway's server-side notice and not from the browser coming back. Do not put a store OTP in front of the payment page as a habit: it adds a second code to the same minute, and the two SMS are easy to confuse.
 
-### How It Works
+## COD confirmation: one code before the parcel ships
 
+Send this code the moment a COD order is placed, and release the order to the warehouse only after it is verified. It stops orders on mistyped, made-up or borrowed numbers. It does nothing about a real buyer who later changes their mind.
 
-- User enters their 10-digit mobile number on the login or signup screen.
-- The platform calls the OTP API to send a 4-6 digit code via SMS.
-- User enters the code within a 5-10 minute validity window.
-- On successful verification, the session is created or the account is registered.
+COD is a large share of orders at some sellers. In its [IPO announcement of 9 December 2025](https://nsearchives.nseindia.com/corporate/ADV_INE0VDM01015_09DEC2025.pdf), read on 25 December 2026, Meesho says 72.00% of its shipped orders were COD in the six months to 30 September 2025, and that 75.85% of COD shipments were delivered against 96.39% of prepaid ones. That is one marketplace and not a national rate.
 
+We do not quote a percentage by which OTP cuts returns, because we have not found a primary source for one. The [cash on delivery OTP guide](/blog/cash-on-delivery-otp-verification-india-ecommerce-cod-fraud) has the order states, the Node.js routes, a break-even sum and a way to measure your own result.
 
-### Volume Estimates
+## Delivery, returns and refunds: codes at the door
 
-A mid-sized e-commerce platform with 500,000 monthly active users can expect roughly
-        150,000 to 200,000 login OTPs per month. During sale events, this number can spike 3-5x
-        within a few hours.
+A doorstep code records that someone with the buyer's phone was present when the parcel changed hands. It does not show what was in the box.
 
-### Best Practices
+The design matters here, because the SMS says "Do not share this code with anyone" and the usual routine has the buyer read the code to the rider. The version that agrees with the message has the buyer type the code on their own phone, in your app or on the order page, and your server then tells the rider's app to close the delivery. Send it when the rider is at the door, since the code lasts 5 minutes.
 
+If the courier already sends its own delivery code, do not add yours. The [food delivery and logistics playbook](/blog/otp-food-delivery-logistics) compares the designs and has the code for tying an OTP to one order.
 
-- Keep OTP validity short (5 minutes) to reduce window for interception, but long enough for users on slow networks.
-- Implement rate limiting: no more than 3-5 OTP requests per phone number per hour to prevent abuse.
-- Use idempotency keys to prevent duplicate sends when users tap the button multiple times.
-- Show a clear countdown timer so users know when they can request a resend.
+Returns use the same pattern in two places:
 
+- **At pickup.** The buyer confirms on their own phone while the agent is there. That settles "the agent never came" against "nobody was home". Take a photo of the item as well, because the code says nothing about its condition.
+- **When refund details change.** Ask for a fresh code before a refund goes to a new bank account or UPI ID. This is the step that protects a customer whose session was left open on someone else's phone.
 
+## What does OTP cost for a store with 5,000 orders a day?
 
-StartMessaging's [OTP API](/features) supports idempotent sends out of
-        the box, so duplicate requests within the validity window return the same OTP without
-        incurring additional cost.
+About ₹1,20,000 a month if you send every code, and about ₹37,500 after two changes. The volumes are our assumptions, so put your own in their place.
 
+| Code | Assumption | Codes a day | Codes in 30 days | Cost at ₹0.25 |
+|---|---|---|---|---|
+| Login | 8,000 logins a day | 8,000 | 2,40,000 | ₹60,000 |
+| COD confirmation | Half of 5,000 orders | 2,500 | 75,000 | ₹18,750 |
+| Delivery | Every order | 5,000 | 1,50,000 | ₹37,500 |
+| Return pickup | One order in ten | 500 | 15,000 | ₹3,750 |
+| **Total** | | **16,000** | **4,80,000** | **₹1,20,000** |
 
-## Payment and COD Verification
+Now make two changes. Keep shoppers signed in, so that three logins in four need no code: login falls to 60,000 codes, or ₹15,000. Let the courier send the delivery code: that line goes to zero. What is left is 60,000 + 75,000 + 15,000 = 1,50,000 codes, or ₹37,500.
 
-Payment verification is where OTP directly impacts revenue and fraud rates. India's
-        e-commerce has two distinct payment flows that rely on OTP:
+A code is charged only when the operator confirms delivery, and verifying is free, so these figures are ceilings for the volumes shown. The wallet is prepaid with no monthly fee. Razorpay's fee, 2% plus GST on that fee or about ₹24 on ₹1,000, is added when you top up, and nothing else is added at checkout; the [pricing page](/pricing) has the current figures. At several lakh codes a month, also price a route on your own DLT registration with volume slabs, using our [OTP API pricing comparison](/blog/otp-api-pricing-comparison-india).
 
-### Online Payment OTP
+## Will the OTP step hold on a sale day?
 
-When customers pay using credit cards, debit cards, or net banking, the payment gateway
-        (Razorpay, Paytm, PhonePe) triggers a bank-issued OTP for transaction authorization.
-        This is mandated by RBI for transactions above certain thresholds. While this OTP is
-        sent by the bank, e-commerce platforms need to design their checkout flow to handle the
-        OTP entry seamlessly without losing the customer.
+Only if you plan for the request limits. The API accepts 200 requests in 10 seconds on send and on verify, and 1,200 requests a minute per IP across all endpoints. One login is two requests, a send and a verify, so 1,200 a minute is at most 600 logins a minute, before any resends.
 
-### Cash on Delivery (COD) Verification
+Say a sale opens at midnight and 30,000 shoppers sign in by OTP in the first 10 minutes. That is 60,000 requests in 10 minutes, or 6,000 a minute: five times the limit, and the API answers `429` with a `Retry-After` header.
 
-COD still accounts for 40-50% of e-commerce orders in India. The challenge with COD is
-        fake orders -- people placing orders with no intention of accepting delivery. OTP
-        verification at the time of order placement significantly reduces this:
+1. **Move the logins earlier.** Ask shoppers to sign in and save an address the day before, then keep those sessions through the sale. This removes most of the peak.
+2. **Queue what is left.** Send from a queue at a steady rate, show the shopper a waiting state, and honour `Retry-After`. The [OTP rate limit guide](/blog/otp-rate-limit-error-fix) has the retry logic.
+3. **Ask for a higher limit in advance.** Our [limits page](/limits) says an increase is available on request.
+4. **Check the wallet.** `GET /wallet/balance` returns `otpsRemaining`. A send with too little balance fails with `400 INSUFFICIENT_BALANCE`, and midnight is a bad time to find out.
+5. **Limit the login page itself.** Cap sends per device and per IP on your side. A public form that sends SMS attracts bots on ordinary days too.
 
+## In what order should you build it?
 
+Start with login, because the later codes reuse the same two calls.
 
-- Customer selects COD as the payment method.
-- Platform sends an OTP to the registered mobile number.
-- Customer must enter the OTP to confirm the order.
-- Only verified orders proceed to fulfillment.
+1. Create the account and finish KYC and mobile verification. Approval usually takes 1 to 2 business days, and the API answers `403` until then.
+2. Build login with `POST /otp/send` and `POST /otp/verify`, a resend timer and a long session.
+3. Add COD confirmation with a pending state that keeps the order out of the warehouse.
+4. Ask your courier what delivery code it already sends before you build one.
+5. Add the return and refund codes last.
 
+Then watch four numbers from your own data: the share of sends that end `delivered` (poll `GET /messages/:id`, since the SMS API has no delivery webhooks), codes sent per completed login, COD orders confirmed out of COD orders placed, and `429` responses during a sale. Sellers on ONDC have extra steps, covered in the [ONDC guide for sellers and logistics](/blog/ondc-sms-otp-verification-sellers-logistics-india), and stores that also lend or hold balances should read [OTP for fintech](/blog/otp-fintech-india).
 
+## Frequently Asked Questions
 
-Platforms that implement COD OTP verification typically see a 25-40% reduction in fake
-        orders and return-to-origin (RTO) rates. For a platform processing 10,000 COD orders per
-        day, even a 30% RTO reduction can save lakhs in logistics costs monthly.
+**Q: How many OTPs does an e-commerce store send per month?**
 
+A: Multiply it out from your own orders. With 5,000 orders a day, 8,000 logins, COD on half the orders, a doorstep code on every order and returns on one in ten, it is 16,000 codes a day or 4,80,000 in 30 days. Longer sessions cut the login share, which is half of that.
 
-## Delivery Confirmation OTP
+**Q: Does COD OTP verification reduce fake orders?**
 
-Delivery OTP has become standard practice across major Indian e-commerce and logistics
-        platforms. It solves a simple but expensive problem: proving that the package was handed
-        to the right person.
+A: It stops orders placed on numbers the buyer does not hold, because no code is entered and nothing ships. It does not stop a genuine buyer from refusing the parcel. The mix differs by store, so hold back a slice of COD orders for a month and compare delivered rates.
 
-### The Flow
+**Q: Can the OTP SMS show my store's name or the order number?**
 
+A: Not through the self-serve OTP API, where every code is one fixed message with a fixed sender. That is what lets you send without your own DLT registration. Show the order on the screen beside the code field. Sending on your own DLT header and templates is available on request.
 
-- When the delivery agent is near the drop location, the system sends an OTP to the customer.
-- The customer shares this OTP with the delivery agent verbally.
-- The agent enters the OTP in their app to mark the delivery as complete.
+**Q: How long should a delivery OTP stay valid?**
 
+A: A code checked with `POST /otp/verify` lasts 5 minutes, so send it when the rider is at the door. If you need longer, send your own 4 to 6 digit code as `variables.otp` and check it in your own backend with the expiry you choose, counting each try in one atomic step before the compare.
 
-### Why This Matters
+---
 
-
-- **Eliminates false delivery claims:** Without OTP, agents could mark orders as delivered without actually handing them over, leading to customer complaints and replacement costs.
-- **Reduces disputes:** The OTP creates an auditable proof of handoff, reducing he-said-she-said disputes between customers and logistics partners.
-- **Improves customer satisfaction:** Customers feel more secure knowing their package cannot be marked delivered without their involvement.
-
-
-
-A platform handling 50,000 deliveries per day generates 50,000 delivery OTPs daily, or
-        roughly 1.5 million per month. At 
-        [Rs 0.25 per OTP with StartMessaging](/pricing), that is Rs 3.75 lakhs
-        per month -- a fraction of the cost saved by preventing even a small percentage of
-        delivery disputes.
-
-
-## Return and Refund Verification
-
-Returns are a significant cost center for e-commerce. OTP verification during the return
-        process adds accountability and reduces fraudulent return attempts.
-
-### Return Pickup OTP
-
-When a return pickup is scheduled, an OTP is sent to the customer. The pickup agent must
-        collect this OTP to confirm they received the returned item. This prevents scenarios
-        where agents claim they attempted pickup but the customer was unavailable.
-
-### Refund Authorization OTP
-
-For high-value refunds, some platforms send an additional OTP before processing the
-        refund to the customer's bank account or wallet. This adds a layer of verification to
-        prevent unauthorized refund claims.
-
-
-Together, return and refund OTPs can account for 5-10% of a platform's total OTP volume,
-        depending on the return rate.
-
-
-## Volume Patterns and Peak Handling
-
-E-commerce OTP traffic is not uniform. Understanding the patterns helps you plan capacity
-        and budget effectively.
-
-### Daily Patterns
-
-
-- **Morning (8-10 AM):** Login OTPs spike as users check order status and browse during commute.
-- **Afternoon (12-2 PM):** Moderate activity during lunch breaks.
-- **Evening (7-11 PM):** Peak shopping and ordering window. Expect 40-50% of daily OTP volume in this window.
-- **Delivery hours (10 AM - 8 PM):** Steady stream of delivery confirmation OTPs throughout the day.
-
-
-### Seasonal Peaks
-
-Indian e-commerce has well-known traffic spikes that require advance planning:
-
-
-
-- **Festive season (Oct-Nov):** Diwali sales (Big Billion Days, Great Indian Festival) can push OTP volumes to 5-10x normal levels. A platform sending 100,000 OTPs on a normal day might need to handle 500,000-1,000,000 during a flash sale.
-- **Republic Day / Independence Day sales:** 2-3x normal volume.
-- **End-of-season sales:** 2-4x normal volume.
-- **Monthly paydays (25th-5th):** 20-30% higher than mid-month averages.
-
-
-
-StartMessaging's infrastructure is built to handle burst traffic without degradation. Our
-        API processes OTP requests with sub-second delivery even during peak loads, so your
-        customers are never waiting during checkout. Learn more about our 
-        [platform capabilities](/features).
-
-
-## Cost Optimization Strategies
-
-At scale, OTP costs become a meaningful line item. Here are proven strategies to optimize
-        without compromising user experience:
-
-### 1. Reduce Unnecessary OTP Sends
-
-
-- Use device fingerprinting or trusted device tokens to skip OTP for returning users on recognized devices.
-- Implement session persistence so users are not asked to re-verify on every app open.
-- Cache OTP verifications for a reasonable period (e.g., 30 days on a trusted device).
-
-
-### 2. Optimize Resend Behavior
-
-
-- Use idempotent OTP requests: if a user requests a resend within the validity window, do not generate a new OTP and do not incur a new SMS charge.
-- Implement progressive delays between resend attempts (30s, 60s, 120s) to reduce impatient rapid-fire requests.
-
-
-### 3. Right-Size OTP Validity
-
-
-- Login OTPs: 5 minutes is sufficient for most users.
-- Delivery OTPs: These can be valid for 30-60 minutes since the delivery agent and customer need time to coordinate.
-- COD confirmation OTPs: 10 minutes gives users enough time during checkout.
-
-
-### 4. Volume-Based Pricing
-
-At [Rs 0.25 per OTP](/pricing), StartMessaging offers some of the most
-        competitive pricing in India. For a platform sending 1 million OTPs per month, that is Rs
-        2.5 lakhs -- compared to Rs 5-7 lakhs with providers charging Rs 0.50-0.70 per SMS. Over
-        a year, the savings add up to Rs 30-50 lakhs.
-
-
-## Implementation with StartMessaging
-
-Integrating OTP into your e-commerce platform with StartMessaging takes minutes, not
-        days. Here is what a typical integration looks like:
-
-### Quick Start
-
-
-- Sign up at  [app.startmessaging.com](https://app.startmessaging.com)  and get your API key.
-- Add funds to your wallet (start with as little as Rs 500 for testing).
-- Call the send OTP endpoint with the customer's phone number.
-- Verify the OTP when the customer submits the code.
-
-
-### Key Features for E-Commerce
-
-
-- **Sub-second delivery:** OTPs reach customers in under 2 seconds, keeping your checkout conversion rates high.
-- **Idempotent sends:** Built-in deduplication prevents double charges on retry.
-- **Automatic fallback:** If one SMS provider fails, traffic is automatically routed to a backup provider with no action required from you.
-- **Delivery tracking:** Real-time status updates via API and dashboard so you know exactly when each OTP was delivered.
-
-
-
-Explore the full [OTP API documentation](/otp-api) to see request and
-        response formats, or check out how 
-        [fintech companies](/blog/otp-fintech-india) and 
-        [logistics platforms](/blog/otp-food-delivery-logistics) use OTP
-        differently.
-
-
-### Sample Cost Calculation
-
-For a mid-sized e-commerce platform processing 5,000 orders per day:
-
-      <div>
-      <table>
-        <thead>
-          <tr>
-            <th>OTP Type</th>
-            <th>Daily Volume</th>
-            <th>Monthly Volume</th>
-            <th>Monthly Cost (Rs 0.25)</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td>Login/Signup</td>
-            <td>8,000</td>
-            <td>240,000</td>
-            <td>Rs 60,000</td>
-          </tr>
-          <tr>
-            <td>COD Verification</td>
-            <td>2,500</td>
-            <td>75,000</td>
-            <td>Rs 18,750</td>
-          </tr>
-          <tr>
-            <td>Delivery Confirmation</td>
-            <td>5,000</td>
-            <td>150,000</td>
-            <td>Rs 37,500</td>
-          </tr>
-          <tr>
-            <td>Returns/Refunds</td>
-            <td>500</td>
-            <td>15,000</td>
-            <td>Rs 3,750</td>
-          </tr>
-          <tr>
-            <td>**Total**</td>
-            <td>**16,000**</td>
-            <td>**480,000**</td>
-            <td>**Rs 1,20,000**</td>
-          </tr>
-        </tbody>
-      </table>
-      </div>
-
-At Rs 1.2 lakhs per month for nearly half a million OTPs, the cost is a tiny fraction
-        of the fraud losses and disputes that OTP verification prevents.
-
-
-## FAQ
-
-**How many OTPs does a typical Indian e-commerce platform send per month?**
-
-A mid-sized platform processing 5,000 orders per day typically sends 400,000–500,000 OTPs per month across login, COD verification, delivery confirmation, and returns. During festive sales, this can spike to 2–3 million in a single month.
-
-**Does COD OTP verification actually reduce fake orders?**
-
-Yes. Platforms that implement COD OTP verification consistently report 25–40% reduction in fake orders and return-to-origin (RTO) rates. Since logistics costs for failed deliveries can be ₹100–300 per order, the savings significantly outweigh the OTP cost of ₹0.25.
-
-**How do I handle OTP during flash sales when traffic spikes 5–10x?**
-
-Choose an OTP provider with auto-scaling infrastructure. StartMessaging handles burst traffic without rate limiting or degradation. Use idempotent OTP requests to avoid duplicate sends when users tap buttons multiple times during slow page loads.
-
-**Should I use the same OTP validity period for all use cases?**
-
-No. Login OTPs should expire in 5 minutes. Delivery confirmation OTPs can be valid for 30–60 minutes since the agent and customer need coordination time. COD verification OTPs during checkout should last about 10 minutes. Shorter validity improves security while longer validity reduces customer friction in appropriate contexts.
+Build the login code first and keep the session long, then add COD confirmation. [Create a StartMessaging account](https://app.startmessaging.com/register) and submit the KYC now, so that approval is not what you wait for.

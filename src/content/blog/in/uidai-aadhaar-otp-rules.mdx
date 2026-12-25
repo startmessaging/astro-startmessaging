@@ -1,89 +1,153 @@
 ---
-title: "UIDAI Aadhaar OTP Rules for Indian Apps"
-description: "How UIDAI Aadhaar OTP works for Indian apps: KUA and Sub-AUA licensing, the virtual ID flow, purpose limitation, allowed use cases, and the DPDP Act overlap."
+title: "UIDAI Aadhaar OTP Rules for Indian Apps: What Is Allowed"
+description: "UIDAI Aadhaar OTP rules for apps: UIDAI sends the code, only approved entities may request it, what AUA and KUA mean, and what other apps can use in its place."
 publishedAt: "2026-05-06"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: compliance
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "uidai aadhaar otp"
   - "aadhaar otp api"
-  - "kua license"
   - "aadhaar otp rules"
+  - "kua license"
+  - "aua kua sub-aua"
   - "aadhaar virtual id"
+  - "aadhaar offline verification"
 relatedSlugs:
+  - "rbi-video-kyc-otp-verification-india"
+  - "digilocker-eaadhaar-kyc-flow-india-developers"
   - "otp-data-privacy-india"
-  - "dpdp-act-otp-compliance-india"
-  - "otp-fintech-india"
-  - "otp-nbfc-loan-apps-india"
+  - "dpdp-act-sms-otp-india-developer-compliance-guide-2027"
 featured: false
+summary: "An Aadhaar OTP is generated and sent by UIDAI to the mobile number registered with Aadhaar. No SMS provider can send one, and only an entity UIDAI has appointed may request it. A private app needs a law of Parliament or a government-approved purpose behind it. Other apps can use offline verification, or an ordinary OTP for the phone number."
 ---
 
+A UIDAI Aadhaar OTP is generated and sent by UIDAI itself, to the mobile number registered with Aadhaar. Your app cannot send one, and neither can any SMS provider. Only an entity that UIDAI has appointed may ask for it, and only for a purpose the law allows. Most private apps do not qualify and should use offline verification.
 
-Aadhaar OTP is the UIDAI-issued one-time password used for
-        identity verification. It is structurally separate from your
-        application OTP. This guide explains how it works and how to
-        integrate it correctly.
+This post sets out who may use Aadhaar OTP, how a request works, what an approved entity has to do, and what everyone else can use. It is read from UIDAI's regulations, its OTP API document and the Aadhaar Act on 25 December 2026. If all you need is to confirm that a user holds a phone number, that is an ordinary [SMS OTP](/otp-api) and none of the Aadhaar rules apply to it.
 
+> This is informational content, not legal advice.
 
-## Overview
+## Who sends an Aadhaar OTP, and who can ask for one?
 
+UIDAI sends it, and a requesting entity asks for it. The [authentication regulations](https://uidai.gov.in/images/The_Aadhaar_Authentication_and_Offline_Verifications_Regulations_2021-_Clean_copy-30122025.pdf), in UIDAI's copy updated to 15 December 2025, describe a one-time pin "sent to the mobile number and/ or e-mail address of the Aadhaar number holder registered with the Authority". They name these roles:
 
-- Aadhaar OTP issued by UIDAI infrastructure.
-- Requires KUA or Sub-AUA license.
-- Used for KYC, eSign, e-NACH consent.
-- Distinct from your app's SMS OTP layer.
+| Role | What it may do |
+|---|---|
+| AUA (Authentication User Agency) | Use the Yes/No service: is this person who they say they are? |
+| KUA (e-KYC User Agency) | An AUA that also receives e-KYC data such as name, address and photograph |
+| Sub-AUA, Sub-KUA | Use the same services through an existing AUA or KUA, with UIDAI's approval |
+| ASA (Authentication Service Agency) | Carries requests over a secure link to UIDAI's database |
+| OVSE (Offline Verification Seeking Entity) | Checks an Aadhaar document offline, with no OTP and no link to the database |
 
+So "Aadhaar OTP API" does not mean something you sign up for with a card. A company that offers you one is an AUA or KUA, or works through one, and you would need approval as its Sub-AUA or Sub-KUA. Regulation 14(1)(ga) says it must "obtain approval from the Authority" before appointing you. Ask for that approval in writing.
 
+## How does an Aadhaar OTP request work?
 
-## KUA / Sub-AUA Licensing
+It is two calls to UIDAI with the user in between. This is the flow in UIDAI's [OTP Request API](https://uidai.gov.in/images/resource/aadhaar_otp_request_api_2_5.pdf), version 2.5, dated August 2019, which was the version on its site when we read it.
 
+1. The user enters an Aadhaar number or a Virtual ID in the approved app and agrees to the check.
+2. The app's server, through its AUA, sends UIDAI a digitally signed XML request.
+3. UIDAI generates the code and sends it to the registered mobile number, email address or both.
+4. The user types the code into the app.
+5. The app sends the code in a second call, the authentication request.
+6. UIDAI answers Yes or No, or returns encrypted e-KYC data to a KUA.
 
-- KUA — KYC User Agency, direct UIDAI licensee.
-- Sub-AUA — operates under a parent AUA.
-- Most fintechs use a Sub-AUA arrangement via a regulated AUA.
+Four details affect the product you design:
 
+- **You cannot choose the phone number.** The code goes to the number UIDAI holds, which may not be the one the user signed up with. If there is none, the request fails with error 111, "Aadhaar number does not have mobile number".
+- **Only one code is valid at a time.** A new one cancels the last, so a resend button makes an earlier SMS useless.
+- **UIDAI sets the expiry,** and the message states it.
+- **The user must have asked.** The document says applications "should not initiate OTP request without the resident having to explicitly request the service".
 
+## Is your app allowed to use Aadhaar OTP?
 
-## Aadhaar OTP Flow
+Only if one of three legal routes covers your purpose. Section 4 of the [Aadhaar Act](https://uidai.gov.in/images/Aadhaar_Act_2016_as_amended.pdf) sets two of them and section 7 the third, and regulation 12 limits an appointed entity to those purposes.
 
+| Route | Who it is for | Approval |
+|---|---|---|
+| Section 4(4)(b)(i) or 4(7): a law made by Parliament permits or requires it | Sectors with such a law behind their identity checks | UIDAI appoints the entity |
+| Section 4(4)(b)(ii): a purpose the Central Government prescribes "in the interest of State" | Government bodies and, since January 2025, other entities | A ministry recommends it, MeitY authorises it, UIDAI appoints the entity |
+| Section 7: subsidies, benefits and services paid from public funds | Government schemes | The government concerned requires it; UIDAI appoints the entity |
 
-- User enters Aadhaar number or VID in your app.
-- Backend calls UIDAI `/otp/generate` via your AUA gateway.
-- UIDAI dispatches OTP to the registered mobile.
-- User enters OTP; backend calls UIDAI `/auth` with OTP.
-- UIDAI returns verified KYC data.
+The second route is the one a private company usually asks about. The rules, amended in January 2025, cover digital platforms for good governance, preventing leakage of welfare benefits, innovation and the spread of knowledge, and ease of living. MeitY's guidelines (`swik.meity.gov.in/public/pdf/Guidelines.pdf`) say a company incorporated and registered in India applies to the ministry for its field, which forwards the proposal only if it finds it to be in the interest of the State. The application and its infrastructure must be on-premise or on a Government Community Cloud provider.
 
+Two lines in those guidelines matter for an OTP plan. Use of Aadhaar has to be voluntary, and "Biometric authentication should be the preferred mode of authentication." Expect to justify a proposal built on OTP alone.
 
+Being a fintech is not a route in itself. Banks and NBFCs work under RBI's KYC Directions, which allow Aadhaar OTP e-KYC with limits on the account opened that way; [RBI video KYC and OTP](/blog/rbi-video-kyc-otp-verification-india) has them. A shopping, gaming, delivery or dating app that only wants to know its users are real should plan on the options further down.
 
-## Virtual ID and Masking
+## What must an approved entity do?
 
-UIDAI requires use of VID for most use-cases to avoid storing raw
-        Aadhaar. Masked Aadhaar shows only last four digits for display.
+Tell the user what will be shared, get consent, offer another way, and keep little. These are the duties in the regulations that reach into your code and screens.
 
+| Duty | Regulation | What it means for the product |
+|---|---|---|
+| Say what will be shared, why, and what the alternatives are, in the local language too | 5 | A notice before the Aadhaar field, not a link in the footer |
+| Refuse nobody who declines or cannot authenticate, if they can identify themselves another way | 5(3) | A working second path |
+| Obtain consent and keep a record of it | 6 | A stored consent event for each request |
+| Accept a Virtual ID | 14(1)(cb) | The field takes 16 digits as well as 12 |
+| Never store a Virtual ID | 4A(4) | Not in the database, not in logs |
+| Tell the user about every authentication, successful or not | 10 | A message with your name, time, purpose and the last four digits |
+| Keep logs for two years, then archive them for five or longer if your sector's law says so | 18 | Logs without the Aadhaar number in the request, and never the OTP |
+| Have the systems audited every year by a certified auditor | 14(1)(h) | A standing cost |
 
-## Permitted Use Cases
+A Virtual ID is a 16-digit number that a person generates through UIDAI and uses in place of the Aadhaar number. Offering it first is the simplest way to avoid handling the real one.
 
+The penalties are in the Act. Section 33A allows a civil penalty of up to ₹1 crore for each contravention, and up to ₹10 lakh for each day it continues. Using someone's identity information outside the permitted purpose is an offence under section 40. The [DPDP Act](/blog/dpdp-act-sms-otp-india-developer-compliance-guide-2027) adds its own duties for the same personal data, with its remaining provisions due in force on 13 May 2027.
 
-- KYC for regulated entities.
-- e-Sign of legal documents.
-- e-NACH consent.
-- Specific government-service flows.
+## What can other apps use in its place?
 
+Offline verification, which needs no OTP and no connection to UIDAI's database. The user shows a document that UIDAI has digitally signed, and you check the signature. Section 4(3) of the Act lets a person use Aadhaar this way voluntarily.
 
+| Method | What the user gives you | What you check |
+|---|---|---|
+| Secure QR code | The code on an Aadhaar letter, e-Aadhaar or PVC card | UIDAI's signature in the QR |
+| Paperless Offline e-KYC | A signed file with the last four digits of the number, name, address and photograph | The signature on the file |
+| Verifiable Credential, from the Aadhaar app | All or some of those details, as the user chooses | The signature on the credential |
 
-## DPDP Crossover
+Three rules apply. You need consent, and the information may be used only for the purpose you stated. You may not accept an Aadhaar number or a photocopy as proof without checking the signature (regulation 16C). And since December 2025, an entity that wants to use Paperless Offline e-KYC or the Verifiable Credential through the Aadhaar app must first register with UIDAI as an OVSE (regulation 13A). UIDAI takes applications at `ovse.uidai.gov.in`.
 
-[DPDP Act](/blog/dpdp-act-sms-otp-india-developer-compliance-guide-2027) 2023 places additional purpose-limitation and
-        retention obligations on Aadhaar data. See 
-        [DPDP / OTP guide](/blog/dpdp-act-otp-compliance-india)
-        .
+[DigiLocker](/blog/digilocker-eaadhaar-kyc-flow-india-developers) is another route, where the user shares an issued document from their own account.
 
+## Aadhaar OTP or an ordinary phone OTP?
 
-## FAQ
+They prove different things, so choose by the question you need answered. An Aadhaar OTP shows that a person controls the mobile number registered with an Aadhaar number. A phone OTP shows that a person controls the number they typed into your form.
 
-For the application-side phone-OTP layer (separate from Aadhaar OTP), 
-        [StartMessaging](/dlt-free-otp) provides a clean,
-        DLT-free integration that complements your KUA / Sub-AUA setup.
+| | Aadhaar OTP | Ordinary SMS OTP |
+|---|---|---|
+| Who creates and sends it | UIDAI | You or your SMS provider |
+| Where it goes | The number registered with Aadhaar | The number the user entered |
+| What it proves | A link to an Aadhaar identity | Control of a phone number |
+| Who may use it | Entities appointed by UIDAI | Any business, for its own users |
+| Good for | KYC where the law allows it | Signup, login, password reset |
 
+Most apps need only the second one. The StartMessaging OTP API sends it as one fixed approved message, `Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.`, with [no DLT registration](/dlt-free-otp) of your own, at ₹0.25 per delivered OTP after a one-time KYC. It is not an Aadhaar service. It does not contact UIDAI, it is not e-KYC, and it cannot carry the authentication notice in regulation 10, because the text cannot be changed. Do not describe it to users or auditors as Aadhaar verification. Approving a payment is a third question, with rules of its own in [RBI's Authentication Directions](/blog/rbi-authentication-directions-2025-developer-guide).
+
+Never ask a user to read out, forward or type an Aadhaar OTP outside an approved flow. A form that collects one without being part of a requesting entity's application looks the same as a fraud, and people are told not to share it.
+
+## Frequently Asked Questions
+
+**Q: Can I send an Aadhaar OTP through an SMS API?**
+
+A: No. UIDAI generates the Aadhaar OTP and sends it to the mobile number registered with Aadhaar. An SMS API can send your own login or signup code, which proves control of a phone number and has no connection to Aadhaar.
+
+**Q: What is the difference between an AUA and a KUA?**
+
+A: An AUA receives only a Yes or No answer from UIDAI. A KUA is an AUA that can also receive e-KYC data, such as the person's name, address and photograph. Both are requesting entities appointed by UIDAI, and each can bring in a Sub-AUA or Sub-KUA with UIDAI's approval.
+
+**Q: Can a private company use Aadhaar authentication?**
+
+A: Yes, if a law made by Parliament permits it or the Central Government has approved the purpose. Since January 2025, companies registered in India can apply through the concerned ministry on MeitY's Aadhaar Good Governance portal. On that second route the use has to be voluntary for the person.
+
+**Q: Why did the Aadhaar OTP not reach my user?**
+
+A: It goes only to the mobile number registered with Aadhaar, not to the one they gave your app. If no mobile is registered, UIDAI's API returns error 111, and if it is not verified, error 114. The user has to update the number with UIDAI; your app cannot change it.
+
+**Q: Can I store Aadhaar numbers in my database?**
+
+A: Only within strict limits. UIDAI decides which requesting entities may store the number, storing it for another purpose needs specific permission, and an offline verifier may not collect or store it except as the Act and regulations allow. No entity may store a Virtual ID.
+
+---
+
+Write down the question you need answered before you pick a method. If it is "who is this person by law", talk to a lawyer and an existing KUA. If it is "does this person hold this phone", [create a StartMessaging account](https://app.startmessaging.com/register) and send an ordinary OTP.

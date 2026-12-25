@@ -1,113 +1,196 @@
 ---
-title: "OTP Verification for Gaming & Fantasy Sports Apps in India"
-description: "Why real-money gaming, rummy, and fantasy sports apps in India use phone OTP for KYC, withdrawals, and bonus abuse defense. Patterns and compliance notes."
+title: "OTP Verification for E-Sports and Social Gaming Apps in India"
+description: "OTP verification for e-sports and social gaming apps in India: signup and re-login flows, one reward per number, the fixed SMS, limits and cost at ₹0.25 an OTP."
 publishedAt: "2026-05-09"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: use-cases
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "gaming app otp india"
-  - "fantasy sports otp"
-  - "rummy app phone verification"
-  - "real money gaming kyc"
-  - "gaming app withdrawal otp"
+  - "esports app otp verification"
+  - "online social game phone verification"
   - "fantasy app signup otp"
-  - "rmg india phone verification"
-  - "gaming bonus abuse defense"
-  - "fantasy sports lawful kyc"
+  - "gaming app phone verification india"
+  - "gaming reward abuse otp"
   - "gaming sms otp api india"
+  - "online gaming act 2025 otp"
 relatedSlugs:
   - "prevent-otp-fraud"
   - "otp-fintech-india"
   - "sim-swap-otp-protection-india"
+  - "otp-authentication-real-money-gaming-india-meity-2026-compliance"
 featured: false
+summary: "A gaming app in India uses an OTP for one thing: proving a player controls a phone number at signup and at re-login. Online money games have been prohibited since 1 May 2026, so the flows that remain belong to e-sports and online social games. Each delivered code costs ₹0.25, about ₹0.36 a player a month in the worked example."
 ---
 
+In an Indian gaming app, OTP verification does one job: it proves that a player controls a phone number, at signup and again when a session ends. Since 1 May 2026 only e-sports and online social games may be offered, because online money games are prohibited, so there is no deposit or cash withdrawal left for an OTP to guard.
 
-Real money gaming, rummy, and fantasy sports apps in India operate
-        under intense scrutiny: state regulators, payment partners, and
-        anti-fraud teams all want strong identity signals. Phone OTP is the
-        fastest, cheapest piece of the KYC stack — and it does heavy
-        lifting at three points in the user journey.
+This is the short build guide for that one step on the StartMessaging [OTP API](/otp-api): the two flows, the fixed SMS, one reward per verified number, the limits and the cost. It differs from our longer post on [online gaming OTP and the 2026 Rules](/blog/otp-authentication-real-money-gaming-india-meity-2026-compliance), which reads the Act and the Rules section by section, takes up age verification and step-up codes for prize payouts, and carries the device-limit code. This is informational content, not legal advice.
 
+## What does an OTP verify in a gaming app, and what does it not?
 
-## Why OTP for Gaming Apps
+It verifies that the person signing in can read an SMS sent to that number at that moment, and nothing more.
 
+| An OTP shows | An OTP does not show |
+|---|---|
+| The player can receive messages on this number right now | The player's age |
+| The account is tied to one reachable number | The player's name or identity |
+| A later sign-in comes from someone who holds the number | That the number has not just moved to another SIM |
+| A request reached a real handset, not only a form | That the game itself is lawful |
 
-- Anchors a real identity to every account.
-- Stops bot signups that drain bonus pools.
-- Confirms intent on withdrawal requests.
-- Protects against  [SIM swap takeovers](/blog/sim-swap-otp-protection-india)  when paired with device binding.
+The law decides what kind of game there is to sign in to. The [Promotion and Regulation of Online Gaming Act, 2025](https://egazette.gov.in/WriteReadData/2025/265635.pdf) (Gazette of India, read on 24 December 2026) has been in force since 1 May 2026. Section 5 says no person shall offer an online money game, and section 2(1)(g) defines one as a game played by paying fees, depositing money or other stakes in expectation of winnings, "irrespective of whether such game is based on skill, chance, or both".
 
+Two categories remain. An e-sport is recognised under the National Sports Governance Act, 2025 and registered; it may charge participation fees and pay performance-based prize money, with no bets or stakes. An online social game involves no stakes and may charge a subscription or a one-time access fee. A rummy or fantasy contest with a paid entry and cash winnings matches the words of the prohibited definition, and a version with no stakes, offered for entertainment, is what the social-game definition describes. Which side a particular game falls on is for the Online Gaming Authority of India to determine and for your lawyer to advise on.
 
+Neither the Act nor the [Promotion and Regulation of Online Gaming Rules, 2026](https://egazette.gov.in/WriteReadData/2026/271974.pdf) says anything about OTPs, passwords or verifying a phone number; we searched both texts on 25 December 2026. An OTP is your own security measure. Do not describe it to players, partners or a regulator as KYC, as age verification or as compliance with a rule.
 
-## Signup and First-Time KYC
+## Flow 1: signup, one number for one account
 
-OTP is the first KYC checkpoint. The flow:
+Send a code when the player submits a phone number, and create the account only after the code is verified.
 
+- **Trigger:** a new player enters a mobile number.
+- **Message:** every OTP through the API is one fixed SMS: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." It carries no game name, so the screen where the code is typed has to name the game.
+- **Timing:** the code is valid for 5 minutes, allows 3 tries and works once.
 
+The steps are the same in any stack:
 
-- User enters phone number.
-- App sends OTP via StartMessaging.
-- User enters code; app verifies via `/otp/verify`.
-- Verified users land on the Aadhaar/PAN upload step. Accounts that fail OTP never reach the deeper KYC funnel.
+1. Check that the number is ten digits starting with 6 to 9, and add +91.
+2. Your server calls `POST /otp/send` with the number and no `variables`. The API generates a 6-digit code and never returns it.
+3. Store `data.requestId` from the response against the pending signup.
+4. The player types the code, and your server calls `POST /otp/verify` with that `requestId` and the code.
+5. When the answer has `data.verified` set to `true`, create the account.
 
+The send call, as the [API reference](/docs/sms/send-sms) gives it:
 
-
-## Withdrawal Confirmation
-
-Every withdrawal request triggers a fresh OTP. The OTP message
-        includes the amount and the last four digits of the destination
-        bank account so the user can spot a forged request before reading
-        the code aloud to a scammer.
-
-      
+```bash
+curl -X POST https://api.startmessaging.com/otp/send \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -H "X-Idempotency-Key: $(uuidgen)" \
+  -d '{
+    "phoneNumber": "+919876543210"
+  }'
 ```
-Withdrawal of Rs 5000 to A/C ****1234.
-OTP {#var#}. Do not share.
-Cancel within 5 min by tapping CANCEL in the app.
-- YourGamingApp
+
+The idempotency key makes a retry after a timeout safe: the same key returns the first response and sends no second SMS. The verify call takes the id and the code:
+
+```bash
+curl -X POST https://api.startmessaging.com/otp/verify \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -d '{
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "otpCode": "482913"
+  }'
 ```
 
+A correct code answers `200` with this body, copied from the reference:
 
-## Bonus Abuse Defense
+```json
+{
+  "success": true,
+  "statusCode": 200,
+  "requestId": "req_2f0f6b0c1d2e4a55",
+  "timestamp": "2026-12-22T10:58:31.204Z",
+  "data": {
+    "verified": true,
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "phoneNumber": "+919876543210",
+    "verifiedAt": "2026-12-22T10:58:31.201Z"
+  }
+}
+```
 
-Welcome bonuses are gold for affiliate fraud rings. Combine phone
-        OTP with:
+A wrong code answers `400 OTP_INVALID` with the tries left in `error.details.attemptsLeft`. `OTP_ATTEMPTS_EXCEEDED` and `OTP_EXPIRED` both mean the same thing for your screen: offer a new code. Verifying is free. To spare players the typing, the [OTP autofill tutorial](/blog/otp-autofill-android-ios-sms-retriever) shows which autofill methods work with a fixed message.
 
+## Flow 2: re-login when a session ends
 
+Send a fresh code whenever a player signs in without a valid session, and treat a new device as a reason for more care, not less.
 
-- Device fingerprinting (only one bonus per device).
-- Bcrypt hash of phone (only one bonus per number, ever).
-- Cooling period before withdrawal of bonus winnings.
-- SIM age check on the first withdrawal (defends SIM swap).
+- **Trigger:** the session expired, the app was reinstalled, or the player has a new phone.
+- **Message:** the same fixed SMS.
+- **Timing:** 5 minutes and 3 tries again, with a resend timer on your screen.
 
+Three decisions shape this flow:
 
+- **Session length.** Longer sessions mean fewer codes and fewer players locked out minutes before a tournament. Shorter ones protect accounts that hold purchases. Pick per risk, not one value for every account.
+- **The resend timer.** The API allows 3 OTPs to one number in 5 minutes and then answers `400 RATE_LIMIT_EXCEEDED`. A wait of 30 to 60 seconds between sends, enforced on the server as in the [resend cooldown tutorial](/blog/otp-resend-cooldown-implementation), keeps players under it.
+- **A new device.** An OTP cannot tell you that the number has just moved to another SIM. For an account with purchases or prize history, add a second signal before anything sensitive changes, such as the email on the account or a waiting period. Our post on [SIM swap takeovers](/blog/sim-swap-otp-protection-india) covers that risk.
 
-## Compliance Notes
+When a player says the code never came, read the delivery status with `GET /messages/:id` and the `messageId` from the send response. A message is `sent` at first and ends as `delivered` or as `failed` with a `failureReason`. There are no delivery webhooks on the SMS API, so your server polls.
 
-Indian states have varying rules on RMG legality. OTP verification
-        doesn't change the legal status of your product but it does
-        give you an audit trail of who registered, when, and from where.
-        Keep request IDs and verification timestamps with the user record
-        for at least seven years to satisfy the typical RMG audit ask.
+## How do you stop one person collecting a sign-up reward many times?
 
+Give a reward once per verified number and once per device, and review the accounts that share either. The OTP gives you the first half of that; the rest is your own bookkeeping.
 
-## Integration Tips
+- **One reward per number.** Keep a keyed hash (HMAC) of every number that has claimed a reward. A plain hash of a ten-digit number can be reversed by trying every number, so the key matters.
+- **One reward per device.** A second account on the same device can play, but it does not get the reward again.
+- **Limits by device and by IP on the send route.** The API's limit is per number, so it does nothing against a script that uses a new number each time. The [OTP rate limiting guide](/blog/otp-rate-limiting-guide) covers the layers, and the companion post has a Redis module for the device counters.
+- **Release the reward after play, not at verification.** An account that verifies and never plays gets nothing to collect.
+- **Review before you block.** A family phone or a hostel network trips these checks honestly, so use them to hold a reward, not to lock a login.
 
+One caution on the rewards themselves. The Act defines "other stakes" in section 2(1)(j) as anything "recognised as equivalent or convertible to money", including credits, coins and tokens bought with money, so ask your lawyer how your in-game currency and rewards sit with that definition before you design them. Dating apps fight the same one-person-many-accounts problem, described in [OTP for dating apps](/blog/otp-dating-apps-india), and the detection side is in our guide to [preventing OTP fraud](/blog/prevent-otp-fraud).
 
-- Use a sender ID that includes your brand name (e.g. RUMMY).
-- Include the action in every OTP message (login / withdraw / new device).
-- Rate-limit OTP send by phone, IP, and device fingerprint — see our  [rate limiting guide](/blog/otp-rate-limiting-guide) .
-- Log every verify attempt for fraud-team review.
+## What does OTP verification cost for a gaming app?
 
+At ₹0.25 per delivered OTP, a game with 25,000 monthly players spends ₹8,937.50 a month on the assumptions below, which is about ₹0.36 a player.
 
+The assumptions are illustrative, so put in your own: new signups in a month equal 30% of monthly players, every player signs in again by OTP once, one send in ten is followed by a resend, and every code is delivered.
 
-## FAQ
+| Monthly players | Signup OTPs (30%) | Re-login OTPs (1 each) | Resends (10% of both) | Total OTPs | Cost at ₹0.25 each |
+|---|---|---|---|---|---|
+| 5,000 | 1,500 | 5,000 | 650 | 7,150 | ₹1,787.50 |
+| 25,000 | 7,500 | 25,000 | 3,250 | 35,750 | ₹8,937.50 |
+| 1,00,000 | 30,000 | 1,00,000 | 13,000 | 1,43,000 | ₹35,750 |
 
-See our 
-        [prevent OTP fraud](/blog/prevent-otp-fraud) 
-        article for the detection-and-response side, or 
-        [jump to pricing](/pricing).
+An OTP is charged when the operator confirms delivery and a failed message is not charged, so these are ceilings. The wallet is prepaid in INR with no monthly fee. The only thing added is Razorpay's gateway fee when you top up: 2% plus GST on that fee. The [pricing page](/pricing) has the current figures.
 
+Plan for bursts as well as totals. The [API limits](/limits) are 200 requests in 10 seconds on send, the same on verify, and 1,200 requests a minute per IP across all endpoints; past them the API answers `429` with a `Retry-After` header. The companion post works out what that means on a tournament night.
+
+## In what order should you set it up?
+
+Settle which category the game is in before you write code, then build signup, then everything that hangs on it.
+
+1. **Take legal advice on the category.** The flows here assume an e-sport or an online social game.
+2. **Open the OTP account and finish KYC.** The send call answers `403 FORBIDDEN` until it is approved, usually within 1 to 2 business days.
+3. **Build signup.** One send and one verify, both from your server; the API key never ships inside the app.
+4. **Add the resend timer and autofill.**
+5. **Add the one-reward checks** before any sign-up or referral reward goes live.
+6. **Add re-login and delivery polling.**
+
+If you sell seats for live tournaments, the booking flow is in [OTP for event ticketing and bookings](/blog/otp-event-ticketing-india). Codes that authorise a payment follow different rules from codes that open an account; [OTP for fintech](/blog/otp-fintech-india) covers those.
+
+## What should you measure?
+
+Measure signup completion first, because every lost signup is a player you paid to bring to the screen.
+
+- **Signup completion:** verified ÷ sent.
+- **Delivery time:** `deliveredAt` minus `createdAt` from `GET /messages/:id`, by hour.
+- **OTPs per verified signup:** a rising figure means resends, so look at delivery time and at the screen.
+- **Failed messages:** the share that end `failed`, grouped by `failureReason`.
+- **Numbers per device and rewards per device:** reviewed weekly.
+
+Log the `requestId`, the `messageId`, the timestamps and a keyed hash of the number for each OTP, and make the retention period a setting. Rule 17 of the 2026 Rules makes providers of e-sports and social games follow any direction on retaining traffic data and metadata, and on storing it on computer resources located in India; the Rules themselves fix no period.
+
+## Frequently Asked Questions
+
+**Q: Can a rummy or fantasy app with cash prizes still use OTP for withdrawals?**
+
+A: There is no lawful cash withdrawal to protect. Since 1 May 2026 the Promotion and Regulation of Online Gaming Act, 2025 prohibits offering any online money game, defined by paid stakes and expected winnings whether the game is one of skill or of chance. A version of the game with no stakes still needs the signup and re-login OTPs described here.
+
+**Q: Does OTP verification count as KYC or age verification for a gaming app?**
+
+A: No. A code proves that someone can read messages on a phone number, and neither the Act nor the 2026 Rules mentions OTPs at all. The Rules list age verification or age gating among user safety features without naming a method, so treat the age step as a separate part of your app.
+
+**Q: Can the OTP SMS show my game's name?**
+
+A: Not on the self-serve OTP API. Every OTP goes out as one fixed message with no app name, which is what lets you send without your own DLT registration, so name the game on the screen where the code is typed. Sending on your own DLT header and templates is available on request.
+
+**Q: How many OTPs can one player request?**
+
+A: The API allows 3 OTPs to one mobile number in 5 minutes and answers `400 RATE_LIMIT_EXCEEDED` after that. Each code is valid for 5 minutes and allows 3 tries. A resend timer of 30 to 60 seconds on your screen means players meet a countdown, not an error.
+
+---
+
+Build the signup flow first, and add the one-reward checks before any reward goes live. To send a first test code, [create an account](https://app.startmessaging.com/register).

@@ -1,8 +1,8 @@
 ---
-title: "How OTP Works: A Step-by-Step Walkthrough (2026)"
-description: "What happens when you tap Send OTP: code generation and hashing on the server, telecom routing through DLT in India, verification, expiry and replay checks."
+title: "How OTP Works: A Step-by-Step Walkthrough of One Code"
+description: "How OTP works in seven steps, following one code from the button press to the login: what each step creates, how the check should run, and which step failed."
 publishedAt: "2026-04-27"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
@@ -17,136 +17,169 @@ relatedSlugs:
   - "what-is-otp"
   - "what-is-sms-otp"
   - "otp-verification-flow"
-  - "otp-security-best-practices"
-  - "sim-swap-otp-protection-india"
+  - "otp-database-schema-best-practices"
 featured: false
+summary: "Seven things happen between tapping Send OTP and being logged in: a request, a call to the OTP service, a random code, an SMS, typing, a check and a session. The check has a fixed order: count the try first, then compare. Each step leaves a record you can look up when a login fails."
 ---
 
+An OTP login works in seven steps. You ask for a code, the app's server calls an OTP service, the service creates a random code, a mobile operator delivers it by SMS, you type it in, the service counts the try and then compares the code, and the server starts your session. The code works once and expires in minutes.
 
-The phrase "OTP login" hides a surprising amount of moving
-        parts: a cryptographic generator, a multi-step delivery pipeline that
-        crosses operator boundaries, a hashing routine, attempt counters, and
-        an idempotency layer. This guide walks through each step in order so
-        that next time something fails in production, you know exactly where
-        to look.
+This walkthrough explains how OTP works by following one code from the tap on "Send OTP" to the login. For each step it says what record exists afterwards, because that record is where you look when a login fails. The example uses the StartMessaging [OTP API](/otp-api) and the sample values from its reference. If you want to know what an OTP is and which kinds exist, read [what an OTP is](/blog/what-is-otp) first. If you are about to build this, the [OTP verification flow](/blog/otp-verification-flow) guide covers the architecture.
 
+## What are the seven steps?
 
-## Overview
+Four of them run on servers, two involve the user, and one crosses the mobile network.
 
-Seven steps from button-press to authenticated session:
+| Step | Where it happens | What exists afterwards |
+|---|---|---|
+| 1. The user asks for a code | The app or website | A pending login on your server |
+| 2. Your server calls the OTP service | Your server | A request id and a message id |
+| 3. The code is created | The OTP service | A keyed hash of the code, an expiry time and a count of tries |
+| 4. The SMS travels to the phone | The mobile operators | A delivery status |
+| 5. The user types the code | The app or website | Nothing new |
+| 6. The code is checked | The OTP service | One try fewer, or a request marked as used |
+| 7. The session starts | Your server | A logged-in session |
 
+The code itself should be readable in only two places: inside the SMS and on the user's screen. If you ever find it in a log, a database column or an API response, something is built wrong.
 
+## Steps 1 and 2: how does the request travel?
 
-- User triggers the flow.
-- Backend calls the OTP API.
-- Code generation and hashing.
-- SMS delivery (with India-specific DLT).
-- User reads or auto-fills the code.
-- Verification.
-- Session issuance.
+The app sends the phone number to your server, and your server calls the OTP service. The app never calls the service directly, because the API key would then sit inside the app for anyone to copy.
 
+Your server does three things before it calls out. It checks that the number is a valid Indian mobile in the form `+919876543210`. It checks its own limits, per number and per IP address, so that a script cannot run up your bill. And it creates an idempotency key, a random string that makes the call safe to repeat.
 
+```bash
+curl -X POST https://api.startmessaging.com/otp/send \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -H "X-Idempotency-Key: $(uuidgen)" \
+  -d '{
+    "phoneNumber": "+919876543210"
+  }'
+```
 
-## 1. User Triggers a Flow
+The answer carries what you need later. This is the `data` part of the sample response in the [API reference](/docs/sms/send-sms):
 
-Tap "Send OTP", "Pay", or "Verify".
-        The frontend POSTs to `/auth/send-otp` with the phone
-        number. Critical here: validate format on the server, never trust the
-        client. Use E.164 (`+919876543210`).
+```json
+{
+  "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+  "expiresAt": "2026-12-22T11:01:59.894Z",
+  "attemptsLeft": 3,
+  "messageId": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+  "status": "sent",
+  "phoneNumber": "+919876543210",
+  "createdAt": "2026-12-22T10:56:59.894Z"
+}
+```
 
+Store `requestId` on your server, against this pending login. It is the handle for checking the code. `messageId` is the handle for asking about delivery. `expiresAt` is exactly 5 minutes after `createdAt`, and your countdown timer should use it.
 
-## 2. Backend Calls the OTP API
+If the call times out, you do not know whether the SMS went. Repeat it with the same idempotency key, and the service returns the first answer without sending again. [Idempotency keys for OTP APIs](/blog/idempotency-keys-otp) covers the details.
 
-Your server generates the code and calls the OTP service's
-        `/otp/send` with the phone number, the code in `variables.otp`, and
-        an idempotency key. Including the key protects against 
-        [duplicate sends](/blog/idempotency-keys-otp) when a
-        retry kicks in. The response carries an `otpRequestId` (used to
-        verify) and a `messageId` (used to check delivery status).
+## Step 3: how is the code made and stored?
 
+A secure random generator picks 6 digits, and only a keyed hash of them is kept.
 
-## 3. Code Generation and Hashing
+- **Random.** The generator must be a cryptographic one, such as `crypto.randomInt` in Node.js or `secrets` in Python. An ordinary `Math.random()` is predictable enough to be a risk. Six digits give 1,000,000 possible codes, from 000000 to 999999.
+- **Hashed with a key.** A plain hash of a 6-digit code protects nothing, because a computer can hash all 1,000,000 values and look for the match. A keyed hash, HMAC-SHA-256 with a secret stored outside the database, cannot be tested without that secret. Our API docs say of the code: "We store the code only as a keyed hash and never return it." [Should you hash OTPs in your database](/blog/should-you-hash-otp-in-database) has the measurements.
+- **Limited.** The expiry and the number of tries are saved in the same record. Ours are 5 minutes and 3 tries.
 
+You may also create the code yourself and pass 4 to 6 digits as `variables.otp`. Everything after this step stays the same.
 
-- Your server uses a CSPRNG (typically `crypto.randomInt(100000, 1000000)`) to pick a 6-digit code from `[100000, 999999]`, never `Math.random`.
-- The OTP service computes a bcrypt or scrypt hash of the code with a cost factor of 10–12.
-- The hash is persisted with `(otpRequestId, expiry window, attemptsLeft, idempotencyKey)`.
-- The plaintext code is held in memory only long enough to be passed to the SMS gateway.
+This is the step where an authenticator app differs. There, the phone and the server both compute the code from a shared secret and the clock, and step 4 disappears. [What TOTP is](/blog/what-is-totp) works one through.
 
+## Step 4: how does the SMS reach the phone?
 
+It passes from the OTP service to a mobile operator, through that operator's registration checks, and then to the recipient's own operator and phone. In India the message must match a sender name and a text registered on the operators' DLT platform, or it is stopped there. When you use our API, those are our registration and one fixed text: "Your OTP is 123456. Do not share this code with anyone. Powered by Start Messaging."
 
-## 4. SMS Delivery (India Specifics)
+Your API call has already returned `sent` by this point. That word means the operator has the message. The final result, `delivered` or `failed`, comes later, and you read it with `GET /messages/:id`. You pay ₹0.25 only when the status becomes `delivered`.
 
-On Indian networks the message is enriched with the registered 
-        [sender ID](/blog/what-is-sms-sender-id), matched to
-        a pre-approved DLT template, and submitted to a multi-provider
-        gateway. Each operator's network independently:
+If the phone is off, the operator holds the message and tries again. That is how a code can arrive after it has expired. The companies along this path, and what each one can see, are in [what an SMS gateway is](/blog/what-is-sms-gateway).
 
+## Steps 5 and 6: how is the code checked?
 
+The user types the code, your server sends it on with the `requestId`, and a well-built check counts the try before it looks at the code. The order matters more than any other detail on this page.
 
-- Verifies sender ID + template ID + PE-ID match.
-- Runs [TRAI scrubbing](/blog/trai-message-scrubbing-india) for prohibited keywords or DND categories.
-- Submits to the SMSC, which routes to the recipient handset.
+1. **Find the request.** An unknown id is refused.
+2. **Count the try, and close the request if that was the last one.** This is a single step in the database. It also refuses a request that is expired, already used or out of tries, and then nothing is compared.
+3. **Compare.** Hash the typed code with the same key and compare the two hashes in constant time.
+4. **On a match, mark the request as used.** Update the row only where it is still unused, and accept the login only if that update changed a row, so the same code cannot log in twice.
 
+The tempting order is to read the count, compare the code, and take one off if it was wrong. It passes every test you run by hand and fails under attack, because many guesses sent together all read "3 tries left" before any of them writes. If you check codes yourself, let one statement do step 2:
 
+```sql
+UPDATE otp_requests
+SET attempts_left = attempts_left - 1
+WHERE id = :id
+  AND used_at IS NULL
+  AND expires_at > :now
+  AND attempts_left > 0
+RETURNING code_hash, attempts_left;
+```
 
-Latency: P50 ~3s, P95 ~10–15s on a healthy route. Failures appear as
-        DLR codes returned to the gateway. With StartMessaging you read them
-        by polling `GET /messages/:id` with the `messageId` from the send
-        response (status `delivered` or `failed`).
+No row back means refuse, without comparing anything. One row back means this try is already paid for, so compare. We ran both orders on 25 December 2026, in SQLite through Node.js 26.4.0, with ten workers, each keeping 20 wrong guesses in flight, aimed at one request that allowed 3 tries. Three runs each:
 
+| Order | Guesses that reached the comparison |
+|---|---|
+| Read, compare, then subtract | 156, 200 and 200 of 200 |
+| Subtract in one statement, then compare | 3, 3 and 3 of 200 |
 
-## 5. User Reads (or Auto-Fills) the Code
+The PostgreSQL version, with the table around it, is in the [OTP database schema](/blog/otp-database-schema-best-practices) guide. If you let our API check the code, you do not write this part: `POST /otp/verify` takes `requestId` and `otpCode` and enforces the 3 tries, the 5 minutes and the single use.
 
-The arrival path on the user device:
+These are the answers your server sees. We produced them with a short script against a local stand-in that follows the API reference. Nothing was sent to the live API.
 
+```text
+wrong code        400 OTP_INVALID           attemptsLeft 2
+right code        200 verified: true
+same code again   409 OTP_ALREADY_VERIFIED
+```
 
+## Step 7: what happens after a correct code?
 
-- **Android:** the OS uses the SMS Retriever API or AutoFill to surface the code without permissions.
-- **iOS:** the keyboard suggestion bar offers the code extracted from the most recent SMS.
-- **Manual:** user reads and types.
+Your server creates the session, and the code's job is over. From here on the user is recognised by a session cookie or token, not by the OTP.
 
+Two checks belong at this moment. Confirm that the `requestId` is the one stored against this pending login, so that a code requested for one purpose cannot complete another. And confirm that the `phoneNumber` in the verify response is the number this login claims. Then issue a new session id, never one that existed before the login, and delete the pending login.
 
+A correct code proves that someone could read an SMS on that number a moment ago. It does not prove that the person is the account owner, or that the phone is the usual one. [What an SMS OTP proves](/blog/what-is-sms-otp) has the full list, and the actions that need a second check.
 
-See our breakdown of 
-        [OTP auto-fill on Android and iOS](/blog/otp-autofill-android-ios-sms-retriever) 
-        for the implementation details.
+## Which step failed?
 
+Start from what the user reports and work to the record that step left behind.
 
-## 6. Verification
+| What the user says | Look at | If you see | The step |
+|---|---|---|---|
+| "I pressed the button and nothing happened" | Your server log for the send call | No call, or a `400`, `401` or `403` | 1 or 2 |
+| "It says too many requests" | The send response | `400 RATE_LIMIT_EXCEEDED`: more than 3 codes to this number in 5 minutes | 2 |
+| "No SMS came" | `GET /messages/:id` | `failed` with a `failureReason`, or still `sent` | 4 |
+| "The SMS came too late" | `deliveredAt` against `expiresAt` | Delivered after expiry, and verify answers `410 OTP_EXPIRED` | 4 |
+| "It says the code is wrong" | The verify response | `400 OTP_INVALID`. Check that your server is using the newest `requestId` after a resend | 5 or 6 |
+| "It says I tried too often" | The verify response | `400 OTP_ATTEMPTS_EXCEEDED`: send a new code | 6 |
+| "The code was accepted, then I was logged out" | Your session code | A cookie that was not saved or not sent back | 7 |
 
+The fifth row hides a common bug. After a resend the user has two messages and types the code from one of them, while the server checks against the other. Replace the stored `requestId` on every resend, and tell the user to use the latest message. For step 4, [OTP not received](/blog/otp-not-received-india) lists the causes in order.
 
-- Frontend submits `(requestId, otpCode)` to `/auth/verify-otp`, where `requestId` is the `otpRequestId` from step 2.
-- Backend forwards to `/otp/verify`.
-- OTP service hashes the submitted code and compares against the stored hash in constant time.
-- On success: invalidate the request ID so it cannot be reused.
-- On wrong code: decrement `attemptsLeft`; on zero, invalidate the request.
-- On expiry: the OTP service rejects the code and the user requests a new one (StartMessaging enforces expiry and attempt limits for you).
+## Frequently Asked Questions
 
+**Q: How is an OTP generated?**
 
+A: For an SMS OTP, a cryptographically secure random generator picks the digits, so a code has no link to your phone number or to earlier codes. An authenticator app works differently: it computes each code from a secret shared with the server and the current time.
 
-## 7. Session Issuance
+**Q: How does the server know my OTP is correct?**
 
-After successful verification, your backend issues a session — a JWT,
-        a signed cookie, or a server-side session row — and returns it to the
-        client. The OTP's job is done; from this point on the user is
-        authenticated by their session token, not the OTP.
+A: It keeps a keyed hash of the code, not the code. When you type a code, a well-built server first counts the try, then hashes what you typed with the same key and compares the two hashes. If they match and the code has not expired or been used, it is accepted.
 
+**Q: Why does an OTP expire?**
 
-## Where the Attacks Hit
+A: Because a code that stays valid can be guessed, overheard or found later. A short life limits how long a stolen code is useful. On StartMessaging a code is valid for 5 minutes, and NIST SP 800-63B, read on 25 December 2026, treats a code sent to a phone as invalid after 10.
 
+**Q: Can the same OTP be used twice?**
 
-- **Step 2 — pumping.** Bots fire random phone numbers to burn your SMS budget.  [Defence guide](/blog/otp-bot-attacks-traffic-pumping).
-- **Step 4 — interception.** SS7 attacks, SIM swap. See  [SIM swap defence](/blog/sim-swap-otp-protection-india).
-- **Step 5 — phishing.** Real-time phishing pages capture the OTP and replay it on the real site within the validity window.
-- **Step 6 — brute force.** Without attempt limits, an attacker could try all 10^6 codes in seconds.
+A: No. A correct check marks the request as used, and a second attempt with the same code is refused. On our API that second attempt answers `409 OTP_ALREADY_VERIFIED`.
 
+**Q: Does the app or my bank know the code before I type it?**
 
+A: The system that created it knew it for as long as it took to send the message. A well-built one then keeps only a hash, so nobody on its staff can look the code up, and nobody genuine has a reason to ask you for it.
 
-## FAQ
+---
 
-StartMessaging implements all of steps 2–6 on your behalf. Your code
-        deals with steps 1 and 7. Get the 
-        [DLT-free OTP API](/dlt-free-otp) running in five
-        minutes.
-
+If something in your own flow is failing, use the last table to find the step, then the record it left. To have steps 3 and 6 handled for you, [create a StartMessaging account](https://app.startmessaging.com/register); live sending starts after a one-time KYC, and you need [no DLT registration](/dlt-free-otp).

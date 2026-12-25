@@ -1,8 +1,8 @@
 ---
-title: "OTP for EdTech: Student & Exam Verification"
+title: "OTP for EdTech in India: Student, Parent and Exam Verification"
 description: "How Indian edtech platforms use OTP for student registration, parent verification, certificate access and fee payments, including exam-day spike patterns."
 publishedAt: "2026-02-07"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: use-cases
 country: "in"
 author: "StartMessaging Team"
@@ -18,191 +18,131 @@ keywords:
 relatedSlugs:
   - "otp-healthcare-telemedicine"
   - "otp-ecommerce-india"
+  - "otp-school-coaching-apps-india"
 featured: false
+summary: "Indian edtech platforms use OTP at four points: learner registration and login, parent verification for students under 18, exam check-in, and access to results and certificates. A delivered OTP costs ₹0.25. A parent OTP alone is not verifiable parental consent under the DPDP Rules, and exam-day bursts have to be planned against the API's rate limits."
 ---
 
+An edtech platform in India uses OTP at four points: learner registration and login, parent verification for students under 18, exam check-in, and access to results and certificates. Each delivered OTP costs ₹0.25. Two things need planning: a parent OTP alone is not verifiable parental consent, and exam-day bursts must fit the API's rate limits.
 
-India's EdTech market serves hundreds of millions of students across K-12, higher
-        education, competitive exam preparation, and professional upskilling. From BYJU'S and
-        Unacademy to university portals and government examination boards, every platform needs
-        reliable identity verification to maintain academic integrity and protect student data.
+This playbook is for teams building online learning, test preparation and upskilling products. It takes each flow in turn with its trigger and timing, then the cost at three volumes and the order to build in. The examples use the StartMessaging [OTP API](/otp-api), which sends one fixed OTP message and checks the code for you. Other sectors are on our [industry use cases](/use-cases) page. This is informational content, not legal advice.
 
+## Student Registration and Login
 
-OTP verification in EdTech covers a wide range of use cases: student registration,
-        parent consent, exam proctoring, certificate access, and fee payments. This guide covers
-        each use case in detail, with realistic volume estimates and strategies for handling the
-        unique traffic patterns that EdTech platforms face.
+Registration by mobile number is the first OTP flow and the one that runs most often. The learner enters a number, receives a code and types it in, and the account exists. The same number then serves as the login and as the contact for results and reminders.
 
+| Step | What happens | Detail |
+|---|---|---|
+| Trigger | The learner submits a mobile number | Indian numbers in `+91` format |
+| Message | One fixed SMS: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." | No app or brand name, so the screen must say what the code is for |
+| Check | `POST /otp/verify` with the request ID and the code | Valid 5 minutes, 3 tries, single use; verifying is free |
+| Resend | A new send | At most 3 OTPs to one number in 5 minutes, then `400 RATE_LIMIT_EXCEEDED` |
 
-## OTP in Indian EdTech
+Two design points are specific to edtech.
 
-The Indian education sector has several characteristics that make OTP verification
-        particularly important:
+- **One number, one account.** Tying each account to a verified number makes repeat free trials and self-referrals harder. It does not stop someone with several SIMs, so treat it as friction, not proof.
+- **Batch onboarding.** When an institution enrols a whole intake, sends arrive together. Say a university onboards 10,000 students in the first hour after registration opens: 10,000 sends plus 10,000 verifies is 20,000 requests in 60 minutes, about 333 a minute, inside the limit of 1,200 requests a minute per IP. If half of them arrive in the first five minutes, that is 10,000 requests in 5 minutes, or 2,000 a minute, and the API answers `429`. Open registration by department or roll-number range, and queue the sends.
 
+## Parent Verification for Students Under 18
 
+A parent OTP is a useful step, but it is not verifiable parental consent on its own. Here is what the law asks, read on 24 December 2026 in the Gazette text of the Digital Personal Data Protection Act, 2023 and the DPDP Rules, 2025. These duties come into force on 13 May 2027.
 
-- **Scale:** India has over 300 million students across various levels of education. Even a niche EdTech platform can have millions of registered users.
-- **Age diversity:** Users range from young children (whose parents manage accounts) to adult professionals. The verification flow needs to accommodate different user groups.
-- **Academic integrity:** For exams and certifications, verification is not just about security -- it is about ensuring the right person is taking the test and receiving the credential.
-- **Geographic spread:** Students span tier-1 cities with 4G connectivity to rural areas with intermittent 2G coverage. SMS OTP works across this spectrum.
+- **Who is a child.** Anyone who has not completed eighteen years (section 2(f)).
+- **What is required.** "Verifiable consent of the parent" before any personal data of a child is processed (section 9(1)).
+- **How it is verified.** Rule 10 requires due diligence to check that "the individual identifying herself as the parent is an adult who is identifiable", by reference to reliable identity and age details you already hold, details she provides, or a virtual token from an authorised entity such as a Digital Locker service provider.
+- **What an OTP shows.** That someone holds the phone. It does not show that the holder is an identifiable adult.
 
+### A flow that follows rule 10
 
+1. Ask for age before the phone field. If the learner says she is under 18, stop the normal signup.
+2. Ask for the parent's contact and let the parent identify herself.
+3. Check that the parent is an identifiable adult: an existing verified account with you that holds her identity and age details, or details or a token she shares through a Digital Locker service provider.
+4. Send an OTP to the parent's number to confirm the request, and store the check, its time and the link to the learner's profile.
 
-See how other industries handle similar verification challenges on our 
-        [industry use cases](/use-cases) page.
+### What else changes for under-18 accounts
 
+Section 9(3) bans "tracking or behavioural monitoring of children or targeted advertising directed at children". Rule 12 and the Fourth Schedule lift sections 9(1) and 9(3) for an educational institution, but only for tracking and behavioural monitoring "for the educational activities of such institution" or for the safety of enrolled children. Whether an online platform counts as an educational institution, and whether its engagement analytics and recommendations stay inside that condition, are questions for your counsel. The penalty ceiling for breaching the children's provisions is ₹200 crore.
 
-## Student Registration and Onboarding
+Parent dashboards follow from the same check. Once a parent is verified and linked, each new parent session on a new device gets its own OTP before progress, attendance or messages from teachers are shown. The [DPDP compliance guide for SMS OTP developers](/blog/dpdp-act-sms-otp-india-developer-compliance-guide-2027) has the notice and retention rules that apply to every account, and the [school and coaching app playbook](/blog/otp-school-coaching-apps-india) covers institutions that already hold the parent's details on an admission record.
 
-Student registration is the first and most frequent OTP use case for EdTech platforms.
+## Exam Check-In and Proctoring
 
-### Mobile-First Registration
+Exam check-in is where an OTP protects the most and where the traffic is hardest. Three uses are common.
 
-Most Indian EdTech platforms use phone number as the primary identifier. The registration
-        flow is straightforward: the student enters their mobile number, receives an OTP, and
-        verifies to create their account. This approach works better than email-based
-        registration because many Indian students, especially in younger demographics and
-        non-urban areas, may not have active email accounts.
+- **Before the exam.** The candidate signs in to the exam portal and confirms with a code sent to the registered number. A photo or ID check may follow.
+- **During the exam.** A proctoring system can ask for a fresh code after an event it flags, such as the test window losing focus. The code is valid for 5 minutes and allows 3 tries, so give the candidate that long.
+- **At submission.** A code can confirm that the candidate meant to submit. Use it only for high-stakes papers, because every extra code is a place to fail.
 
-### Duplicate Account Prevention
+### The exam-day arithmetic
 
-OTP verification tied to mobile numbers prevents a common problem in EdTech: students
-        creating multiple accounts to exploit free trial periods, referral bonuses, or
-        promotional content. When each account must be verified with a unique phone number, abuse
-        drops significantly.
+The limits to plan against are 200 requests in 10 seconds on send and on verify, and 1,200 requests a minute per IP across all endpoints.
 
-### Batch Registration
+Say 9,000 candidates check in during the 15 minutes before a paper. That is 9,000 sends plus 9,000 verifies, or 18,000 requests in 15 minutes: 1,200 a minute, exactly at the limit, with no room for a single resend. Plan for half of that per IP, or lengthen the window.
 
-When educational institutions onboard entire batches of students, the platform may need
-        to send hundreds or thousands of verification OTPs within a short window. For example,
-        when a university with 10,000 new students opens registration for a semester, the
-        platform needs to handle 10,000 OTPs potentially within the first few hours of
-        registration opening.
+Now say a mock test has 100,000 candidates and the same 15 minutes. That is 200,000 requests, about 13,333 a minute, eleven times the limit. Three things bring it back inside.
 
-### Volume Estimates
+1. Open check-in hours earlier and hold a signed session, so that the final minutes need no OTP.
+2. Assign check-in slots by roll-number range.
+3. Queue sends, honour the `Retry-After` header on a `429`, and never retry in a tight loop. Our guide to [OTP rate limit errors](/blog/otp-rate-limit-error-fix) has the code.
 
-A mid-sized EdTech platform with 5 million registered users and 1 million monthly active
-        users might process 300,000-400,000 registration and login OTPs per month during normal
-        periods, spiking to 800,000+ during admission seasons (May-July and November-January).
-
-
-## Parent and Guardian Verification
-
-For K-12 EdTech platforms, parent and guardian verification is a distinct and important
-        OTP use case.
-
-### Consent-Based Access
-
-Under India's data protection framework, processing data of children under 18 requires
-        verifiable parental consent. OTP verification of a parent's mobile number serves as one
-        mechanism for obtaining this consent.
-
-### The Parent Verification Flow
-
-
-- Student registers on the platform with basic details.
-- Platform sends an OTP to the parent/guardian's mobile number (provided during registration).
-- Parent enters the OTP to confirm consent for the child's account creation.
-- Parent's number is linked to the student's profile for ongoing communications.
-
-
-### Parent Dashboard Access
-
-Many EdTech platforms provide separate parent dashboards for tracking the child's
-        progress, attendance, and performance. Each parent login requires OTP verification to
-        protect the child's academic data.
-
-### Parent-Teacher Communication
-
-When platforms facilitate direct parent-teacher communication, OTP verification ensures
-        the person initiating or viewing the conversation is the actual parent, not someone who
-        gained access to the student's device.
-
-
-## Exam Proctoring and Verification
-
-Online examinations represent the highest-stakes OTP use case in EdTech. The integrity of
-        the exam depends on verifying that the registered student is the one taking the test.
-
-### Pre-Exam Identity Verification
-
-Before an online exam begins, the student must verify their identity via OTP. The typical
-        flow is:
-
-
-
-- Student logs into the exam portal 15-30 minutes before the scheduled start time.
-- The system sends an OTP to the student's registered mobile number.
-- Student enters the OTP to confirm their identity.
-- Additional verification (photo capture, ID card scan) may follow the OTP step.
-- Once verified, the student waits in a virtual lobby until the exam starts.
-
-
-### Mid-Exam Re-Verification
-
-For long exams (2-3 hours), some proctoring systems trigger a re-verification OTP if
-        they detect suspicious activity -- such as the test window losing focus, an unusual break
-        pattern, or a different face detected by the webcam. The student must enter the OTP
-        within a short window (2-3 minutes) to continue the exam.
-
-### Exam Submission Confirmation
-
-After completing the exam, an OTP can be required to confirm final submission. This
-        prevents accidental submissions and provides a verifiable record that the student
-        intentionally submitted their answers.
-
-### The Exam-Day Challenge
-
-Exam-day traffic is the most intense OTP pattern in EdTech. Consider a competitive exam
-        platform with 500,000 registered students taking a test at 10:00 AM. In the 15-minute
-        window before the exam, the platform needs to deliver 500,000 OTPs -- that is over 500
-        OTPs per second sustained for 15 minutes.
-
-
-This is not a hypothetical scenario. National-level competitive exams (JEE, NEET, CAT,
-        GATE) and their mock tests generate exactly this pattern. Your OTP infrastructure must
-        handle it without degradation. StartMessaging's 
-        [high-throughput infrastructure](/features) is built for exactly these
-        burst patterns.
-
+Our [limits page](/limits) says higher SMS API limits can be requested for a verified use case. Ask well before the exam, not on the day.
 
 ## Certificate and Result Access
 
-Digital certificates and exam results are valuable credentials. OTP verification ensures
-        only the rightful owner can access and share them.
+A step-up OTP before a result or a certificate is shown keeps a shared or stolen session from reaching it. Three cases are worth building.
 
-### Result Publication
-
-When exam results are published, students verify via OTP before viewing their scores.
-        This prevents unauthorized access and creates a log of when each student first accessed
-        their results.
-
-### Certificate Download
-
-Course completion certificates, degree certificates, and professional certification
-        documents are accessed via OTP. This is especially important for certificates that will
-        be shared with employers or other institutions, as it creates a chain of verified access.
-
-### Credential Verification by Third Parties
-
-Some platforms allow employers or other institutions to verify a candidate's credentials.
-        The process typically involves sending an OTP to the student's registered number to get
-        their consent before sharing credential details with the requesting party.
-
+- **Result day.** The learner confirms with a code before seeing scores. Result day is a burst like exam day, so the same arithmetic and the same queue apply.
+- **Certificate download.** A code before each download gives you a record of when the document was fetched and from which session.
+- **Sharing with an employer or another institution.** Sharing a credential is a new purpose, so ask for the learner's consent to it and record that consent. A code sent to the learner's number confirms that the person agreeing holds the registered phone.
 
 ## Fee Payment Confirmation
 
-Fee payments in EdTech involve significant amounts -- from monthly subscription fees to
-        semester tuition running into lakhs.
+An OTP before payment confirms who is buying. It matters most on a device a family shares, where a child can reach the purchase button on a parent's account. Send the code to the account holder's number before your app hands over to the payment gateway.
 
-### Subscription and Course Purchase
+That code is separate from the bank's. The payment itself is authenticated on the gateway's page by the payer's bank or card issuer under RBI's rules, and that step is not yours to build.
 
-When a student or parent makes a payment for a course or subscription, OTP verification
-        confirms the purchase intent. This is particularly important for preventing unauthorized
-        purchases on shared devices (a child purchasing an expensive course without the parent's
-        knowledge
+## What It Costs at Three Volumes
 
-## Related reading
+OTP cost is the number of delivered codes multiplied by ₹0.25. The table assumes two OTPs per monthly active learner: one login on a new session and one step-up. Those are our assumptions, so replace them with your own.
 
-- [OTP for Healthcare and Telemedicine Apps](/blog/otp-healthcare-telemedicine)
-- [OTP for E-Commerce: Login, Payment, Delivery](/blog/otp-ecommerce-india)
+| Monthly active learners | OTPs a month | Cost a month at ₹0.25 |
+|---|---|---|
+| 10,000 | 10,000 × 2 = 20,000 | ₹5,000 |
+| 1,00,000 | 1,00,000 × 2 = 2,00,000 | ₹50,000 |
+| 10,00,000 | 10,00,000 × 2 = 20,00,000 | ₹5,00,000 |
+
+A code is charged only when the operator confirms delivery, so a failed message costs nothing. The only thing added is Razorpay's gateway fee when you top up: 2% plus GST on that fee. At the bottom row, compare against a route on your own DLT registration with volume slabs, which can cost less per SMS: our [OTP API pricing comparison](/blog/otp-api-pricing-comparison-india) has the figures.
+
+## Setup Order and What to Measure
+
+Build registration first, then the parent check, then the exam flows, because each depends on the one before.
+
+1. Create a StartMessaging account and complete the one-time KYC and mobile verification. The docs say approval usually takes 1 to 2 business days, and the API answers `403` until then.
+2. Build registration and login with send, verify and a 30 to 60 second resend timer.
+3. Add the age question, the parent identity check and the notice before any under-18 profile is created.
+4. Add exam check-in with slots and a send queue, and rehearse it at your expected volume.
+5. Add step-up codes for results, certificates and payment.
+
+Then watch five numbers from your own logs and the API's responses: the share of sends that reach `delivered` (poll `GET /messages/:id`, because the SMS API has no delivery webhooks), the share of codes verified against `OTP_EXPIRED` and `OTP_INVALID`, resends per login, OTPs per active learner per month, and `429` responses during exams.
+
+## Frequently Asked Questions
+
+**Q: Is a parent OTP enough to register a student under 18?**
+
+A: Not on its own. Rule 10 of the DPDP Rules, 2025 asks you to check that the person identifying as the parent is an identifiable adult, from identity and age details you hold, details she provides, or a Digital Locker token. An OTP shows only that someone holds the phone. Use it to confirm the request after that check.
+
+**Q: How many exam-day OTPs can the API handle?**
+
+A: The documented limits are 200 requests in 10 seconds on send and on verify, and 1,200 requests a minute per IP across all endpoints. With one send and one verify per candidate, that is at most 600 candidates a minute per IP with no resends. Spread check-in over slots, queue sends, and ask about higher limits before a large exam.
+
+**Q: Can the exam or course name appear in the OTP SMS?**
+
+A: Not through the StartMessaging OTP API. Every OTP goes out as one fixed approved message with no app or brand name, which is what lets you send without your own DLT registration. Put the context on the screen that asks for the code.
+
+**Q: What does OTP verification cost for an edtech platform?**
+
+A: ₹0.25 per delivered OTP. At two OTPs per monthly active learner, 1,00,000 learners means 2,00,000 OTPs and ₹50,000 a month, plus Razorpay's gateway fee on wallet top-ups. Failed messages are not charged.
+
+---
+
+Ship registration and login first, and put the parent check in place before the first under-18 profile is created. [StartMessaging](/dlt-free-otp) sends the OTPs on its own registered header, so you need no DLT registration for them: [create an account](https://app.startmessaging.com/register) and start the KYC. Related reading: [OTP for job portals](/blog/otp-job-portal-india), [OTP for healthcare and telemedicine apps](/blog/otp-healthcare-telemedicine) and [OTP for e-commerce](/blog/otp-ecommerce-india).

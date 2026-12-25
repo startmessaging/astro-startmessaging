@@ -1,87 +1,158 @@
 ---
-title: "Wi‑Fi Calling (VoWiFi) and OTP SMS Delivery in India"
-description: "How Wi-Fi calling (VoWiFi) changes IMS registration, SMS routing and the OTP delay symptoms Indian users see on Jio and Airtel, with debugging tips for devs."
+title: "Wi-Fi Calling and OTP SMS in India: Does the Code Arrive?"
+description: "Can an OTP SMS arrive over Wi-Fi calling with no mobile signal? What Jio, Airtel, Vi and BSNL say about SMS on VoWiFi, why codes go missing and how to test it."
 publishedAt: "2026-05-10"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "WiFi calling OTP issue India"
-  - "VoWiFi SMS not received"
-  - "OTP delayed WiFi calling"
-  - "Jio WiFi calling OTP"
-  - "Airtel vowifi SMS problem"
-  - "VoWiFi IMS SMS India"
-  - "OTP not received WiFi only phone"
+  - "wifi calling otp"
+  - "vowifi sms not received"
+  - "otp not received on wifi calling"
+  - "jio wifi calling sms"
+  - "airtel wifi calling otp"
+  - "sms over wifi calling india"
+  - "otp without mobile signal"
 relatedSlugs:
-  - "esim-dual-sim-otp-not-delivered-india"
   - "otp-not-received-india"
+  - "esim-dual-sim-otp-not-delivered-india"
+  - "international-otp-not-delivering"
   - "otp-delivery-delay-fix"
-  - "otp-failing-jio-airtel-vi"
 featured: false
+summary: "An OTP can reach a phone over Wi-Fi with no mobile signal, if Wi-Fi Calling is on and the operator carries SMS on it. Airtel, Vi and BSNL say theirs carries messages. Jio says so for its roaming service and mentions only calls at home. Ordinary Wi-Fi with Wi-Fi Calling off brings no SMS."
 ---
 
+Yes, an OTP can arrive over Wi-Fi calling when a phone has no mobile signal, but only if three things are true: Wi-Fi Calling is switched on for that SIM, the operator carries SMS on it, and the Wi-Fi network lets it through. Airtel, Vi and BSNL say theirs carries messages. Plain Wi-Fi alone does nothing for SMS.
 
-**VoWiFi (Wi‑Fi Calling)** routes carrier voice (and some
-        IMS services) over broadband while the SIM stays registered. Indian
-        users on dense apartment Wi‑Fi sometimes blame apps when OTP SMS
-        arrives minutes late. This note separates handset/network effects from
-        SMS gateway issues.
+This page is for the support team and developers of an app that logs people in with an [OTP API](/otp-api), and for anyone sitting in a basement flat waiting for a code. It covers what each operator says, how the message travels, why it can be late, and a test you can run at your desk. For every other cause, start with [OTP not received](/blog/otp-not-received-india).
 
+## Which Indian operators carry SMS over Wi-Fi Calling?
 
-## What Changes With VoWiFi
+Three say it plainly, and Jio says it for one case. These are the operators' own words, read on 25 December 2026.
 
-With VoWiFi enabled, the device maintains a parallel IMS registration.
-        When users move between LTE and Wi‑Fi, the handset can briefly
-        renegotiate bearers. SMS is not "voice," but the radio
-        stack still churns — users perceive it as "network
-        instability."
+| Operator | What it says about messages | Where and when it works |
+|---|---|---|
+| Airtel | "Wi-Fi Calling allows customers to make and receive calls and texts (SMS & MMS) over a Wi-Fi connection" | All circles except Jammu and Kashmir, on any broadband. Not in aeroplane mode and not on international roaming |
+| Vi | "calls (both domestic and international) and texts (SMS & MMS) over a Wi-Fi connection" | Its FAQ lists Delhi, Mumbai, Kolkata, Maharashtra and Goa, Gujarat, Rajasthan, UP East, UP West, Punjab, Haryana, West Bengal, Kerala, Karnataka and Tamil Nadu. Its Wi-Fi Calling page adds up to four more (see below). Not in aeroplane mode |
+| BSNL | "make and receive voice calls and messages over a Wi-Fi network" | All circles, since 1 January 2026 |
+| Jio | At home: its pages describe calls only. On its international roaming service: "Incoming SMS" is listed as included | "Works on any Wi-Fi network" in India. Jio's FAQ ties the roaming service to a pack. Press reports in March 2026 said incoming SMS no longer needs one, which we did not find on Jio's own pages |
 
+The pages are Airtel's [Wi-Fi Calling FAQ](https://www.airtel.in/wifi-calling/faqs), Vi's terms, its "How To Enable Wifi Calling" FAQ and its Wi-Fi Calling page on `myvi.in`, the [press release on BSNL's launch](https://www.pib.gov.in/PressReleasePage.aspx?PRID=2210391), and Jio's Wi-Fi Calling page and FAQ on `jio.com`.
 
-## User-Visible Symptoms
+Two gaps to know about. Vi's own pages disagree. Its terms (a file dated March 2026) and its FAQ name the same fourteen areas. Its Wi-Fi Calling page adds Bihar, and Madhya Pradesh and Chhattisgarh, and in one of its two lists Andhra Pradesh and Telangana as well. Check with Vi if you are in one of those four. And Jio's silence about SMS at home is not a "no". It means that we cannot tell you from a published page, so test it.
 
+None of the four mentions OTPs. An OTP is an ordinary SMS to the network, so there is no reason in the standard for it to be treated differently, but no operator promises it.
 
-- OTP arrives after the code expired once, succeeds on resend.
-- OTP appears only after disabling Wi‑Fi or VoWiFi.
-- Duplicate threads if the user switched default SMS apps during the session.
+## How does an SMS reach a phone over Wi-Fi?
 
+The phone logs in to its operator through the Wi-Fi, tells it "I can take SMS here", and the operator then sends messages down that connection. It is the same SMS, to the same number, in the same inbox. Nothing about your send changes.
 
+The rules come from two 3GPP specifications, TS 23.204 and TS 24.341, which describe SMS over an IP connection. We read the current ETSI copies on 25 December 2026. Four points explain what users see.
 
-## Relation to RCS and Data-Only Networks
+1. **The phone has to announce it.** When it registers, it "shall indicate its capability to receive traditional short messages". If it does not, the operator will not use that path. On Android the operator's own settings decide this: the carrier configuration (`CarrierConfigManager.ImsSms` in the Android reference) has one switch for SMS on this system, and a list of the network types it may use, with Wi-Fi as a separate entry. So a phone can make Wi-Fi calls and still not take SMS that way.
+2. **The operator chooses the order.** A phone may be reachable on the mobile network and on Wi-Fi at the same moment. Which one is tried first is "subject to operator policy and/or user preferences".
+3. **If one path fails, another is tried.** The operator's gateway works down its list, and only then reports a failure.
+4. **If every path fails, the message waits.** The network notes that a message is waiting. When the phone registers again, the message centre is alerted and can try once more.
 
-Users on Wi‑Fi with poor indoor LTE may still get 
-        [RCS](/blog/rcs-rich-messaging-otp-india-developers) 
-        while SMS is queued on the cellular control channel. Dual-stack
-        debugging is messy — capture whether your DLR says delivered during
-        the delay window. If DLR is fast but the user sees slow UI, suspect
-        device-side queueing.
+The fourth point explains a common story: "The code came the moment I turned Wi-Fi off." Turning Wi-Fi off, or restarting, makes the phone register again, and that can release a message that was waiting. It looks like proof that Wi-Fi blocked it. It may only have been a stale connection.
 
+## Why is a code late or missing on Wi-Fi?
 
-## Mitigations for Product Teams
+Most often Wi-Fi Calling is off, and the user takes full Wi-Fi bars for signal. WhatsApp and email work, so they expect the SMS to work too.
 
+| What the user says | Likely cause | What to do |
+|---|---|---|
+| "I have Wi-Fi but no network bars" | Wi-Fi Calling is off, so the phone cannot receive SMS at all | Switch it on, or move to where there is signal |
+| "There is no Wi-Fi Calling option in my settings" | The operator or the phone model does not support it. Google's help page names the operator | Move to signal, or use another way to log in |
+| "It works at home and not in the office" | The office network blocks it. Apple says "Not all Wi-Fi networks work with Wi-Fi Calling" | Try another Wi-Fi or mobile data in a spot with signal |
+| "I am in aeroplane mode with Wi-Fi on" | Airtel and Vi say that their service does not support this | Turn aeroplane mode off |
+| "Calls work on Wi-Fi, but the code does not come" | SMS may not be enabled on that path, or the code is in a filtered folder | Ask a friend to send an ordinary SMS, and look in the [spam folder](/blog/otp-going-to-spam-fix) |
+| "The code came when I stepped outside" | The message was waiting for the phone to appear on the mobile network | Nothing is broken. Ask for a new code if the old one has expired |
+| "I have two SIMs" | Wi-Fi Calling is set for each SIM separately | Check the SIM that holds the number, as in our [dual-SIM guide](/blog/esim-dual-sim-otp-not-delivered-india) |
+| "I am abroad" | Airtel and Vi say that theirs does not work there. Jio's does, and its FAQ ties it to a pack | See [OTPs abroad](/blog/international-otp-not-delivering) |
 
-- Extend OTP TTL slightly for cohorts with high late-delivery metrics (watch fraud trade-offs).
-- Offer resend with exponential backoff per  [cooldown guidance](/blog/otp-resend-cooldown-implementation) .
-- Surface network hints in support UI ("Try toggling airplane mode") to cut ticket volume.
+To switch it on:
 
+- **iPhone:** open Settings, then the mobile or cellular section, choose the SIM, tap Wi-Fi Calling and turn on "Wi-Fi Calling on This iPhone". [Apple's page](https://support.apple.com/en-in/108066) adds that you will see "Wi-Fi" in the status bar in Control Centre when it is in use.
+- **Android:** Google gives the path Settings, Network and Internet, SIMs, the SIM, Wi-Fi calling. Other brands use other names.
+- **Both:** keep VoLTE on as well. Airtel and Jio both ask for that.
 
+Do not tell every user to turn Wi-Fi off. In a room with no mobile signal, that removes the only path the SMS had.
 
-## Support Macros That Actually Help
+## How do you test it in your own building?
 
+Send four codes to one phone, one in each state, and write down when each arrives. Our price for the test is at most 4 × ₹0.25 = ₹1. The API allows 3 codes to one number in 5 minutes, so leave a gap before the fourth.
 
-- Confirm VoWiFi on/off state and Wi‑Fi vs cellular data.
-- Ask for SMS timestamp vs your server send timestamp.
-- Compare with a test OTP to a known-good single-SIM handset to isolate account vs device issues.
+You need a phone with the operator you want to test, a Wi-Fi network, and a place with no mobile signal. A lift or a basement will do.
 
+1. **Mobile signal, Wi-Fi off.** This is your baseline.
+2. **Mobile signal, Wi-Fi on, Wi-Fi Calling on.** The usual state at home.
+3. **No mobile signal, Wi-Fi on, Wi-Fi Calling on.** This is the case that answers the question.
+4. **No mobile signal, Wi-Fi on, Wi-Fi Calling off.** The code should not arrive. Walk back into signal, and note how long it takes to appear.
 
+For each state, send a code and keep the `messageId`:
 
-## FAQ
+```bash
+curl -X POST https://api.startmessaging.com/otp/send \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -H "X-Idempotency-Key: $(uuidgen)" \
+  -d '{"phoneNumber": "+919876543210"}'
+```
 
-When DLR shows delivered in under a second but the user complains,
-        attach 
-        [dual-SIM / eSIM](/blog/esim-dual-sim-otp-not-delivered-india) 
-        and VoWiFi questions before you open a carrier ticket. Most
-        "late" OTPs are access-layer jitter, not template
-        scrubbing.
+Then ask for its status. There are no delivery webhooks on the SMS API, so you poll.
 
+```bash
+curl https://api.startmessaging.com/messages/9fce002c-1519-422e-bff0-843a27dd3f0d \
+  -H "X-API-Key: sm_live_your_api_key_here"
+```
+
+Compare `createdAt` with `deliveredAt`. In state 3, `delivered` with a short gap means that operator, phone and Wi-Fi carry SMS together. A status that stays at `sent` until you walk out means they do not. The status never names the path, so your note of the phone's state is the only record of it.
+
+We have not run this test on real phones for this post, and the commands are the ones in the [SMS OTP API reference](/docs/sms/send-sms). Your result holds for that phone, that operator and that Wi-Fi only.
+
+## What should your app do about it?
+
+Treat it as one more reason a code can be late, because your server cannot see it. No field in a send response or a status says that the user is on Wi-Fi Calling.
+
+- **Say what an SMS needs.** After the resend timer has run out once, show: "The code comes by SMS, so your phone needs mobile signal or Wi-Fi Calling. Internet alone is not enough."
+- **Do not lengthen the expiry for everyone.** A code that waits for a phone to come back can wait for longer than any safe limit. Our API fixes the validity at 5 minutes. A late code fails with `410 OTP_EXPIRED`, and the user asks for a new one.
+- **Do not resend automatically.** Each new SMS waits for the same phone, and they then arrive together.
+- **Offer a way in that uses the internet.** Someone on Wi-Fi has a working connection, so an email code, an authenticator app or a passkey reaches them now. The [email fallback guide](/blog/sms-otp-email-fallback-architecture) has the code and its limits.
+- **Ask two questions in support.** "Do you see network bars beside the SIM?" and "Is Wi-Fi Calling on for that SIM?" They settle most of these tickets.
+
+If many users on one operator report it on the same day, it is not Wi-Fi Calling. Look at the [operator's route](/blog/otp-failing-jio-airtel-vi) instead.
+
+## What is not published?
+
+Four things you may see stated online have no source that we could find on 25 December 2026:
+
+- how many SMS in India are delivered over Wi-Fi Calling, or how many OTPs are late because of it;
+- whether Jio, Airtel, Vi or BSNL tries Wi-Fi or the mobile network first;
+- how long each operator goes on trying a phone that it cannot reach;
+- whether any operator treats an OTP differently on this path.
+
+Treat any figure for these as a guess, unless it comes with a test like the one above.
+
+## Frequently Asked Questions
+
+**Q: Can I receive an OTP over Wi-Fi without mobile signal?**
+
+A: Yes, if Wi-Fi Calling is switched on for that SIM and your operator carries SMS on it. Airtel, Vi and BSNL say that theirs carries messages. With Wi-Fi Calling off, an SMS needs mobile signal, however good the Wi-Fi is.
+
+**Q: Does Jio Wi-Fi Calling support SMS?**
+
+A: Jio lists incoming SMS among the services on Wi-Fi Calling during international roaming. Its pages about Wi-Fi Calling inside India speak of calls and do not mention SMS either way. Try it with an ordinary SMS from a friend while your phone has no mobile signal.
+
+**Q: Should I turn off Wi-Fi Calling to get an OTP?**
+
+A: Only as a quick test, and only where you have mobile signal. Switching it off makes the phone register again, which can bring in a waiting message. In a place with no signal it does the opposite and leaves the phone with no path for SMS.
+
+**Q: Does Wi-Fi Calling work in aeroplane mode?**
+
+A: It depends on the operator. Airtel and Vi both say no. Jio says yes in the FAQ for its international roaming service, and its pages for use inside India do not say. We found no statement from BSNL. Turn aeroplane mode off before you ask for a code.
+
+---
+
+Run the four-state test on the operators your users have, then put the "internet alone is not enough" line on your code screen. To send the test codes and read their status, [create a StartMessaging account](https://app.startmessaging.com/register); a one-time KYC comes before live sending.

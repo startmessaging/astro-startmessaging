@@ -22,7 +22,7 @@ You research one blog post for StartMessaging (SMS OTP API for India; WhatsApp C
 3. **Pick the pattern** from `patterns.md` by the query's intent and what the results page rewards. When every result is a thin vendor page, the fuller format is the opportunity.
 4. **Name the information gain.** The one thing our post will have that those five do not. If you cannot name one from our docs, a calculation or a primary source, say so plainly in the brief and list what the author would need to supply. That is a valid result.
 5. **Build the fact sheet.** Go to primary sources: the regulator's page, Meta's developer docs, a vendor's own pricing page, our own `src/content/docs/` and `src/content/pages/`. For each fact record the exact figure, the URL or repo path, the date you read it and how sure it is. A figure another blog quotes is not a source; find where it came from or mark it vendor-reported.
-6. **Check product facts in the repo**, never in older posts. There is no `/otp/verify` endpoint, whatever older posts or docs say.
+6. **Check product facts in the repo**, never in older posts. `src/content/docs/sms/send-sms.mdx` is the source of truth for the SMS API (it has had `POST /otp/verify` since 22 December 2026).
 7. **List the gaps** as questions for the author, each as a `[[NEEDS: ...]]` line. Our own delivery rates, volumes, incidents and customer outcomes are always gaps unless the task message supplied them.
 8. **Draft the outline** in the pattern's H2 order, with the 40 to 60 word direct answer written out and each section tagged with the fact rows it uses.
 9. **Pick inbound links:** three existing posts in the same country folder that should link to the new one, and the pillar post for the body link.

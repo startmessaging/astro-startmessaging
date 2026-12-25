@@ -1,8 +1,8 @@
 ---
-title: "SIM Swap Fraud and OTP: How to Protect Indian Users in 2026"
-description: "How SIM swap fraud bypasses SMS OTP in India and the layered defenses (silent network auth, device binding, step-up checks) that keep your users safe."
+title: "SIM Swap Fraud and OTP: How to Protect Indian Users in 2027"
+description: "Protect users from SIM swap fraud when you rely on SMS OTP in India: signals your server can see, device binding, step-up by risk tier and incident response."
 publishedAt: "2026-05-01"
-updatedAt: "2026-06-22"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
@@ -22,115 +22,125 @@ relatedSlugs:
   - "rbi-authentication-directions-2025-developer-guide"
   - "silent-authentication-vs-otp-india"
 featured: false
+summary: "After a SIM swap the fraudster receives your user's SMS codes once the 24-hour SMS bar on the new SIM ends. A code must therefore never be enough for a risky action: bind the account to a device key, raise the check with the risk of the action, hold changes from new devices and rehearse the response."
 ---
 
-SIM swap (also called SIM hijacking) is the single biggest reason SMS OTP alone cannot be the last line of defence for fintech and crypto apps in India. The attack is conceptually simple: a fraudster convinces the telecom carrier to port the victim's number to a SIM the attacker controls, and from that moment every OTP your app sends goes to the attacker. Bank accounts drained, crypto wallets emptied, insurance nominees changed — all using legitimately generated OTPs delivered to the wrong person. This guide covers how the attack works in the Indian telecom context, the signals you can detect, and the layered defences that make SIM swap attacks ineffective even if they succeed.
+A SIM swap hands your user's SMS codes to someone else about a day after the swap, because Indian rules bar SMS on a replaced SIM for only 24 hours. Protect users by making the code insufficient for risky actions: bind the account to a device key, step up by risk tier, and hold changes made from a new device.
 
-## How SIM Swap Fraud Works in India
+This post covers the defences inside your own app, for teams that sign users in with an [OTP API](/otp-api) and move money or sensitive data. How the swap is done, the telecom and RBI rules in full, and the operator's SIM swap lookup with code are in the companion post, [SIM swap fraud in India: OTP hijacking and app defence](/blog/sim-swap-fraud-india-otp-developer-defence-guide). Everything below is advice for your own app. None of it is a feature of our API, which sends and verifies the code and cannot know who holds the SIM.
 
-The attack follows a consistent playbook. Understanding each step helps you design defences at the right point in the chain.
+## What a SIM swap changes for your app
 
-**Step 1 — Intelligence gathering.** The attacker collects the victim's personal information: full name, date of birth, Aadhaar number, PAN, and a recent transaction history. This data comes from phishing, social engineering, dark web data dumps, or even public social media profiles. Indian-specific data points (Aadhaar, PAN) are valuable because they are used for telecom KYC.
+After a swap, a correct OTP proves only that someone holds the SIM, and the person holding it is not your user. The attack follows a fixed order, and knowing it tells you where a defence can sit.
 
-**Step 2 — Social engineering the carrier.** The attacker visits a telecom retailer or calls customer care with a convincing story — "I lost my phone," "my SIM card is damaged," or "I need to upgrade to 5G." They present the collected KYC documents (often forged or digitally manipulated). In some cases, a complicit retailer processes the swap without proper verification.
+**Step 1: the fraudster collects identity details.** Name, date of birth and ID numbers, from leaked data, phishing or [social engineering](/blog/otp-social-engineering-smishing-prevention-india-developer-2026).
 
-**Step 3 — SIM activation.** Once the carrier approves the swap, the victim's original SIM goes dead — calls, SMS, and data stop working. The attacker's new SIM activates with the victim's number. This transition typically takes 15–60 minutes, though some carriers process it faster.
+**Step 2: they ask the operator for a replacement SIM.** The story is a lost phone or a damaged card, and they pass the operator's identity check as the victim.
 
-**Step 4 — OTP interception.** With the victim's number active on the attacker's SIM, every OTP sent to that number arrives on the attacker's device. The attacker logs into the victim's banking app, initiates a fund transfer, receives the OTP, and completes the transaction. The entire attack from SIM swap to fund drain can happen within 30 minutes — often in the middle of the night when the victim does not notice their phone has lost signal.
+**Step 3: the new SIM is activated.** The victim's SIM stops working. The Department of Telecommunications' instructions of 31 August 2023 say "The SMS facility (both incoming and outgoing) shall be barred for 24 hours on the new activated SIM card", and the Ministry of Communications' [press release of 17 August 2023](https://pib.gov.in/PressReleasePage.aspx?PRID=1949957) says the same (both read on 24 December 2026).
 
-The RBI reports that SIM swap fraud cost Indian victims nearly USD 50 million in 2023, and the numbers are growing as digital payment volumes increase. The [RBI 2026 authentication mandate](/blog/rbi-authentication-directions-2025-developer-guide) specifically cites SIM swap as a motivation for requiring a second factor beyond SMS OTP.
+**Step 4: once SMS works, they ask your app for a code.** A login or a password reset on a device your user has never used, with a code that verifies correctly.
 
-## Detection Signals: Catching a SIM Swap in Progress
+So the fraudster cannot receive an SMS code in the first 24 hours, if the operator applies the rule, and TRAI's Ninth Amendment to the portability regulations refuses a porting code for seven days after a SIM swap (in force from 1 July 2024). Those are the only delays the network gives you. We found no official count of SIM swap losses. The nearest published number is for all cybercrime: 22.68 lakh complaints on the National Cyber Crime Reporting Portal in 2024, from a Rajya Sabha reply of 7 August 2025 (Press Information Bureau release ID 2153524, read on 24 December 2026).
 
-No single signal is definitive, but a combination of signals at the right time can flag a SIM swap before the attacker completes their objective.
+One more correction. The RBI's [Authentication mechanisms for digital payment transactions Directions, 2025](https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=12898&Mode=0) (read on 24 December 2026) do not mention SIM swap, and they do not retire SMS OTP: "SMS based OTP" is in their list of factors. What they have required for digital payments since 1 April 2026 is at least two distinct factors chosen so that "compromise of one factor does not affect reliability of the other". A SIM swap compromises the SMS factor, so the second factor must be one the SIM does not carry. Our [guide to the directions](/blog/rbi-authentication-directions-2025-developer-guide) has the detail. This is informational content, not legal advice.
 
-### SIM Age Check
+## Signals your own server can see
 
-The most reliable signal. After a SIM swap, the new SIM's activation timestamp is fresh — typically less than 48 hours old. If your app can query the SIM age through a carrier API or mobile identity provider, a SIM activated within the last 48 hours should trigger heightened security on high-value actions.
+No single signal proves a swap, but four of them cost little to collect and together they justify asking for more than a code.
 
-Indian carriers Jio, Airtel, and Vi offer SIM-age queries through their enterprise APIs and through aggregators. The check adds 200–500ms to the authentication flow but provides a definitive signal.
+### A recent SIM change, from the operator
 
-Recommended policy: if SIM age is under 48 hours, block high-value transactions (transfers above ₹10,000, beneficiary changes, crypto withdrawals) and require an alternative verification method — video KYC, in-app device approval, or manual review.
+This is the only direct signal. The CAMARA SIM Swap API answers whether the SIM behind a number changed within a window you choose, in hours. GSMA's press release of 9 October 2025 says "Bharti Airtel, Reliance Jio and Vodafone Idea have already launched the SIM Swap API" (read on 24 December 2026, `gsma.com/newsroom`). The request, the answer and a tested middleware are in the companion post. A 7-day window matches TRAI's port block.
 
-### Device Fingerprint Change
+The standard-setters agree with the practice. NIST SP 800-63B-4, section 3.1.3.3 (read on 25 December 2026), says verifiers "SHOULD consider risk indicators (e.g., device swap, SIM change, number porting, other abnormal behavior)" before sending a code over the telephone network. It is a United States guideline, not an Indian rule.
 
-If the device fingerprint associated with the user's account changes within minutes of an OTP request, something is wrong. Legitimate users do not switch devices and immediately request an OTP for a high-value transaction. The fingerprint change indicates either a SIM swap (the attacker's device has a different fingerprint) or a device theft.
+### A device the account has never used
 
-Track the device fingerprint (Android Keystore attestation, iOS Secure Enclave key, or a composite of device model, screen resolution, and installed fonts) at each login and OTP event. A sudden change from the established fingerprint triggers step-up authentication.
+A user who replaces a damaged SIM keeps the phone. A fraudster always arrives on a device the account has never seen. Record a server-issued device identifier at each successful sign-in, and treat the first sign-in on an unknown device as the risky case, most of all when it is followed at once by a password, phone-number or payee change.
 
-### Geolocation Jump
+### An impossible journey
 
-A login from Mumbai immediately followed by an OTP request from Kolkata is suspicious. If the time between events is shorter than physically possible travel time, flag the session. This is "impossible travel" detection, and it catches SIM swap cases where the attacker is in a different city from the victim.
+A session in Mumbai followed minutes later by a request from Kolkata is suspicious. IP geolocation is imprecise, especially on mobile networks where addresses are shared across large regions, so use it to add weight and never as the only trigger.
 
-Impossible-travel detection relies on IP geolocation, which is imprecise — especially on mobile networks where IPs are shared across large regions. Use it as a contributing signal, not a sole trigger.
+### An unusual hour, and codes that did not arrive
 
-### Unusual-Hour Activity
+A first sign-in at 3 a.m. on an account that has only ever been used in the daytime deserves a second look when other signals agree. Watch delivery too: OTPs to a number that fail for a day, followed by a successful one from a new device, fit the 24-hour bar. On our API `GET /messages/:id` reports each message as `delivered` or `failed`, with a `failureReason`.
 
-A first-time 3 AM login on an account that has been used exclusively between 9 AM and 11 PM for the past year warrants extra scrutiny. SIM swap attackers often operate during late-night hours when the victim is asleep and will not notice their phone has lost signal for several hours.
+## Defence 1: device binding
 
-Track the user's typical activity hours over a rolling window. Logins outside the established pattern — especially if combined with other signals — should trigger step-up authentication.
+Device binding ties an account to a key that lives in one phone's secure hardware, so a risky action needs proof from that phone and not only a code sent to the number. A swapped SIM carries the number. It does not carry the key.
 
-## Defence Layer 1: Silent Network Authentication (SNA)
+- **Registration.** When the user enrols, the app generates an asymmetric key pair. The private key stays in Android Keystore or the iOS Secure Enclave and never leaves the device. Your server stores the public key against the account.
+- **Use.** For a risky action your server sends a random challenge, the app signs it with the private key, and the server verifies the signature with the stored public key. No valid signature, no action.
+- **A new device.** Moving to another phone is a fresh enrolment. Ask for the OTP and one more thing the SIM does not carry: approval from the old device if it still works, video KYC, or a waiting period with notice to the user.
 
-Silent Network Authentication (also called Mobile Number Verify or Number Verify) is the strongest defence against SIM swap because it does not rely on SMS at all. SNA verifies that the user's device is currently on the cellular network with the correct SIM — by checking the live data session, not by sending a message that could be intercepted.
+For the banks and card-issuing NBFCs it covers, this is a requirement, not a suggestion. The RBI's [Commercial Banks – Digital Payment Security Controls Directions, 2026](https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=13642&Mode=0) of 31 July 2026 (read on 25 December 2026) says in paragraph 68(6) that "The bank shall ensure device binding of the mobile application", implemented "through a combination of hardware, software, and service information". Where several devices are allowed, "the user shall be notified of every new device registration on multiple channels such as registered mobile number, email, or phone call", and the bank keeps a record of registered devices that the user can disable. Paragraph 68(7) adds that the bank "may implement alternatives to SMS-based OTP authentication mechanisms".
 
-How SNA defeats SIM swap: after a SIM swap, the victim's original device loses its data session. The attacker's device has a data session, but SNA checks against the registered device profile, not just the phone number. If the device profile does not match (different IMEI, different SIM ICCID), SNA returns a negative verification.
+On the web the equivalent is a passkey, covered in our guide to [passkeys and WebAuthn](/blog/passkeys-webauthn-migration-sms-otp-india).
 
-Indian carrier support for SNA is growing — Jio and Airtel have production SNA endpoints; Vi and BSNL coverage is partial. The limitation is that SNA requires an active cellular data session (not Wi-Fi), so it cannot be the only verification path. Use it as the primary check and fall back to SMS OTP + additional signals when SNA cannot complete.
+## Defence 2: step up by risk tier
 
-Read our dedicated [Silent Network Authentication vs SMS OTP comparison](/blog/silent-authentication-vs-otp-india) for implementation specifics.
+Ask for more only when the action can hurt, so that everyday use stays one tap and the fraudster's path to money crosses several independent checks. The rupee thresholds below are examples, not rules; set yours from your own transaction sizes.
 
-## Defence Layer 2: Device Binding
+| Tier | Example actions | What to require |
+|---|---|---|
+| Low | View balance, read statements | SMS OTP alone |
+| Medium | Transfer under ₹10,000, bill payment | SMS OTP on a recognised device. On a new device, add a waiting period |
+| High | Transfer above ₹50,000, add a payee | Proof from the bound device, plus the SIM swap lookup where you have it. If either fails, hold the action and tell the user on another channel |
+| Critical | Change the registered mobile number, change the payout bank account | Bound device, a cooling-off period of 24 to 72 hours, and notice to the old number, the email address and every bound device |
 
-Device binding ties a user's account to one or more specific devices using a cryptographic key stored in the device's secure element. After binding, high-value actions require a cryptographic proof from the bound device — which an attacker cannot produce even if they have the victim's SIM.
+The critical tier exists because those are the changes that make a takeover permanent. A code must never be enough to change the number the codes go to.
 
-Implementation architecture:
+For a regulated payment flow, check the tiers against the RBI directions quoted above: issuers may apply "additional checks beyond the minimum two-factor authentication" based on location, device attributes and behaviour, and if a loss arises from a transaction that did not comply, "the issuer shall compensate the customer for the loss in full without demur".
 
-- **Registration:** When the user registers (or completes KYC), your app generates an asymmetric key pair. The private key is stored in Android Keystore or iOS Secure Enclave — it never leaves the device. The public key is stored on your server, linked to the user account.
-- **Authentication:** For high-value actions, your server sends a random challenge. The app signs it with the private key and returns the signature. Your server verifies the signature with the stored public key. If the signature is valid, the action proceeds; if not, the user must complete a higher-friction re-enrollment.
-- **Re-enrollment on new device:** When a user switches devices, they must go through a re-enrollment flow — OTP verification plus an additional step (video KYC, in-app approval from the old device if still accessible, or a cooling-off period).
+## Defence 3: silent network authentication, and what it does not fix
 
-Device binding is the strongest application-level defence against SIM swap because the cryptographic key cannot be transferred to another device by swapping a SIM. The attacker would need physical access to the bound device's secure element, which requires the device PIN/biometric.
+[Silent network authentication](/blog/what-is-silent-authentication) removes the code, so there is nothing to intercept or read out, but it does not detect a SIM swap. The operator confirms over the mobile data connection which number the device's SIM holds. The CAMARA Number Verification specification (read on 25 December 2026) describes it as verifying "the mobile phone number that is currently allocated by the network operator to the SIM in the end user's device", with no user interaction and no SMS.
 
-## Defence Layer 3: Step-Up Authentication by Risk Tier
+Read that definition against a swap. After the swap the number is allocated to the fraudster's SIM, so the check passes on the fraudster's phone. Number verification answers "is this SIM the number?", and the SIM swap lookup answers "is this SIM new?". You need both, or the device key from Defence 1.
 
-Not every action needs the same level of protection. Tier your authentication by risk:
+Two practical limits:
 
-- **Low risk (view balance, read statements):** SMS OTP is sufficient. Even if a SIM swap has occurred, viewing balance information does not cause financial loss.
-- **Medium risk (transfer under ₹10,000, bill payment):** SMS OTP plus device fingerprint match. If the device is recognised, proceed; if not, add a 15-minute cooling period.
-- **High risk (transfer above ₹50,000, add new payee):** Biometric confirmation plus SIM-age check plus device binding verification. If any check fails, block the transaction and notify the user through an alternative channel (email, push notification to all bound devices).
-- **Critical risk (change registered mobile number, change bank account):** Biometric plus device binding plus cooling-off period (24–72 hours) plus notification to the old contact details. This is the highest-friction tier and should be reserved for actions that would enable subsequent SIM swap exploitation.
+- **Availability.** The GSMA release of 9 October 2025 says the three operators "plan to launch a CAMARA-based Number Verification API before the end of 2025". We could not confirm from a primary source that it is live for every operator today, so ask the operator before you design around it.
+- **Connection.** The specification says that for its network-based method "the device must be connected to the mobile network"; it also describes a SIM-based method that works over Wi-Fi where the operator supports it. Plan another path for a user on Wi-Fi, and SMS OTP is the usual one.
 
-This tiered approach means legitimate users experience minimal friction on daily transactions while the attacker's path to high-value actions is blocked by multiple independent checks.
+Our comparison of [silent authentication and SMS OTP](/blog/silent-authentication-vs-otp-india) goes through the trade-offs. StartMessaging does not offer silent authentication or a SIM swap lookup.
 
-## Incident Response: What to Do When a SIM Swap Is Detected
+## Incident response when a swap is suspected
 
-If your detection signals fire — SIM age under 48 hours, device fingerprint change, impossible travel — respond fast:
+When the signals fire, limit what the session can do before you work out who is in it.
 
-- **Immediately lock the account** for high-value transactions. Allow read-only access (balance check, statement view) but block all transfers, payee additions, and account modifications.
-- **Send push notifications to all bound devices.** If the legitimate user still has their old device (before the SIM deactivation completes), the push notification alerts them.
-- **Send an email to the verified email address** with a warning that suspicious activity was detected and a link to lock the account.
-- **Log everything** — the detection signals, the actions taken, the timestamps. This audit trail is essential for dispute resolution and regulatory review.
-- **Provide a recovery path** for the legitimate user. The recovery flow should use a channel the attacker does not control — video KYC with a live agent, in-branch verification, or a biometric check against the Aadhaar database.
+1. **Restrict the account.** Allow read-only use, and block transfers, payee additions and changes to contact details.
+2. **Notify on every channel the SIM does not control.** Push to all bound devices and an email to the verified address, with one tap to lock the account. Remember that an SMS now reaches the fraudster.
+3. **Hold for at least 24 hours** before risky actions are possible again, so the real user has time to notice a dead phone and call you.
+4. **Log everything.** The signals, the actions taken and the times. Disputes and regulators will ask for them.
+5. **Give the real user a way back** that does not depend on the number: [video KYC](/blog/rbi-video-kyc-otp-verification-india) with a live agent, or verification in a branch.
 
-Set a cooling-off period of at least 24 hours after a suspected SIM swap before re-enabling high-value transactions. This gives the legitimate user time to notice the issue and contact support.
+Rehearse this once before you need it. The first real case usually arrives through your support desk, from a user calling on someone else's phone.
 
 ## Frequently Asked Questions
 
-**Q: Does SIM swap affect WhatsApp OTP?**
+**Q: Does a SIM swap affect WhatsApp OTP?**
 
-A: Partially. WhatsApp is tied to the device, not just the SIM. A SIM swap does not automatically transfer the WhatsApp account — the attacker would need to re-register WhatsApp on the new device, which triggers a notification to the original device and a waiting period. This makes WhatsApp OTP more resistant to SIM swap than SMS OTP, but not immune.
+A: Yes, though less directly than SMS. WhatsApp's help centre says a number is registered with a 6-digit code sent by SMS or by phone call (read on 24 December 2026), so whoever holds the number can try to register the account on a new phone. Two-step verification guards against that, and it is optional.
 
 **Q: Can I detect a SIM swap in real time?**
 
-A: Not directly from your app, but SIM-age queries through carrier APIs or mobile identity providers give you the closest signal. A SIM activated within the last 48 hours is a strong indicator. Combine this with device fingerprint and geolocation checks for high-confidence detection.
+A: Where the operator offers the CAMARA SIM Swap API, yes: you send the number and a window in hours, and it answers whether the SIM changed in that window. GSMA said in October 2025 that Airtel, Jio and Vodafone Idea had launched it. Without it, a new device and failed deliveries are your signals.
 
-**Q: Does the RBI 2026 mandate help prevent SIM swap fraud?**
+**Q: Do the RBI's authentication directions prevent SIM swap fraud?**
 
-A: Yes. By requiring a second factor beyond SMS OTP (device binding, biometric, or passkey), the mandate ensures that SIM swap alone is not enough to complete a transaction. The attacker would need both the victim's SIM and their device or biometric, which is significantly harder.
+A: They limit it for payments. The 2025 directions require two distinct factors chosen so that compromising one does not affect the other, so an SMS code from a swapped SIM should not complete a payment alone. They do not mention SIM swap and they still list SMS OTP as a permitted factor.
 
-**Q: Should I stop using SMS OTP entirely because of SIM swap risk?**
+**Q: Should I stop using SMS OTP because of SIM swap risk?**
 
-A: No. SMS OTP remains the most universally accessible authentication factor in India — it works on every phone, every network, every user. The defence against SIM swap is not to remove SMS OTP but to layer it with additional factors (device binding, SIM-age checks, biometric step-up) so that SIM swap alone does not grant access to high-value actions. See our [prevent OTP fraud guide](/blog/prevent-otp-fraud) for the full defence stack.
+A: No. SMS OTP reaches every phone on every network, which no other factor does. Keep it for sign-in and low-risk actions, and add a device key, a SIM swap lookup or a waiting period before anything that moves money or changes contact details. Our [OTP fraud prevention guide](/blog/prevent-otp-fraud) covers the wider plan.
 
-Building a fintech app that needs SIM-swap-resistant authentication? [StartMessaging's OTP API](/otp-api) provides the SMS OTP layer with built-in rate limiting and delivery monitoring, while you focus on the device-binding and biometric layers. [Sign up for free](https://app.startmessaging.com/register).
+**Q: Does StartMessaging protect my users against SIM swap?**
+
+A: Not by itself. The API sends the code and verifies it, with 3 OTPs to one number in 5 minutes, 3 tries per code, a 5-minute life and a single use. It has no SIM swap lookup, device fingerprinting or fraud scoring. Those checks are built in your app, around the code.
+
+---
+
+Start with the critical tier: make sure no code alone can change a registered number or a payout account, then add device binding for the high tier. The SMS code remains the layer underneath; ours costs ₹0.25 per delivered OTP: [create a StartMessaging account](https://app.startmessaging.com/register), complete the one-time KYC (usually 1 to 2 business days) and send.

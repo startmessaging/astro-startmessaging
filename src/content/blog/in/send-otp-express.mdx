@@ -1,244 +1,482 @@
 ---
-title: "How to Send OTP with Express.js (2026)"
-description: "Production-ready Express.js OTP guide using StartMessaging: send and verify routes, idempotency, rate-limit middleware, error mapping and a session-based flow."
+title: "How to Send OTP with Express.js 5: Sessions and Middleware"
+description: "Send OTP with Express.js 5 the way Express wants it: ordered middleware, a server-side session for the request id, one error handler and supertest tests."
 publishedAt: "2026-04-26"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "send otp express"
   - "express js otp"
+  - "express otp verification"
+  - "express session otp login"
   - "otp middleware express"
-  - "express sms otp"
-  - "startmessaging express"
+  - "express rate limit otp"
   - "nodejs express otp"
 relatedSlugs:
   - "send-otp-nodejs"
   - "send-otp-nestjs"
-  - "send-otp-nextjs-app-router"
-  - "send-otp-fastapi"
-  - "idempotency-keys-otp"
+  - "send-otp-any-framework"
+  - "otp-session-management-best-practices"
 featured: false
+summary: "In Express 5, an OTP login is two async routes behind small middleware in the right order: parse JSON, load the session, limit by IP, normalise the phone, limit by phone, then call the API. The request id stays in express-session, so the browser never holds it, and one error handler turns every API code into an answer."
 ---
 
+To send OTP with Express, put two async routes behind middleware that runs in a fixed order: parse the body, load the session, limit by IP, normalise the phone, limit by phone. The send route calls `POST /otp/send` and keeps the `requestId` in `req.session`; the verify route sends it back with the code and signs in the number the API returns.
 
-Express.js is still the dominant Node.js framework for new APIs in
-        2026, especially in India where teams iterate quickly on auth flows.
-        This tutorial walks through a production-ready 
-        `/auth/send-otp` and `/auth/verify-otp` pair on
-        top of [StartMessaging](/otp-api), with the
-        middleware patterns most teams reach for.
+The [Node.js tutorial](/blog/send-otp-nodejs) covers the two calls to the [StartMessaging OTP API](/otp-api) in depth, with routes that hand the `requestId` to the client. This one is about the Express around them: where the session lives, what breaks when middleware is out of order, how Express 5 routes errors to one place, and how to test the whole app without a network. It is four small JavaScript files and a test file, all shown in full.
 
+## Set up Express 5 and a session secret
 
-## Project Setup
-      
+You need Node.js 22 or newer, an API key and three packages: Express, its session middleware and a rate limiter. `supertest` is for the tests.
+
 ```bash
 mkdir otp-express && cd otp-express
-npm init -y
-npm install express dotenv cookie-session
-npm install -D typescript @types/node @types/express tsx
+npm init -y && npm pkg set type=module
+npm install express express-session express-rate-limit
+npm install --save-dev supertest
 ```
 
+On 25 December 2026 that installed Express 5.3.0, express-session 1.19.0, express-rate-limit 8.7.6 and supertest 7.3.2. Create `.env` with your key and the output of `openssl rand -hex 32`, and add the file to `.gitignore`:
 
-We use ESM and TypeScript. Add to `package.json`:
-
-      
-```
-{
-  "type": "module",
-  "scripts": {
-    "dev": "tsx watch src/index.ts",
-    "build": "tsc",
-    "start": "node dist/index.js"
-  }
-}
-```
-
-
-## Environment Variables
-      
 ```bash
-# .env
-SM_API_KEY=sm_live_xxxxxxxxxxxxxxxx
-SM_BASE_URL=https://api.startmessaging.com
-SESSION_SECRET=replace-me-with-a-real-secret
+STARTMESSAGING_API_KEY=sm_live_your_api_key_here
+SESSION_SECRET=the_64_characters_openssl_printed
 ```
 
+The key comes from the dashboard of a [StartMessaging account](https://app.startmessaging.com/register) with mobile verification and KYC finished; until then a send answers `403 FORBIDDEN`. An OTP costs ₹0.25 when it is delivered.
 
-## A Tiny SM Client Wrapper
-      
-```typescript
-// src/sm.ts
-import { randomUUID, randomInt } from 'node:crypto';
+## Step 1: Keep the API client out of Express
 
-const BASE_URL = process.env.SM_BASE_URL!;
-const API_KEY  = process.env.SM_API_KEY!;
+The client is a plain function that returns `send` and `verify`, and it takes `fetch` as an option so a test can pass its own. Save it as `otp-api.js`:
 
-interface SendResp { otpRequestId: string; messageId: string; status: string; }
+```javascript
+// otp-api.js: the two OTP calls. Knows nothing about Express.
+import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 
-async function smPost(path: string, body: object) {
-  const res = await fetch(`${BASE_URL}${path}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(10_000),
-  });
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const err = new Error(json.error?.message ?? `SM error ${res.status}`) as Error & { status?: number };
-    err.status = res.status;
-    throw err;
+export class OtpApiError extends Error {
+  constructor(code, status, attemptsLeft) {
+    super(`${code} (HTTP ${status ?? 'none'})`);
+    this.code = code; // error.code from the API: branch on this
+    this.status = status; // undefined when no answer arrived
+    this.attemptsLeft = attemptsLeft;
   }
-  return json.data;
 }
 
-export const sm = {
-  sendOtp: (phoneNumber: string): Promise<SendResp> =>
-    smPost('/otp/send', {
-      phoneNumber,
-      // Your server generates the code; StartMessaging delivers it
-      variables: { otp: String(randomInt(100000, 1000000)) },
-      idempotencyKey: randomUUID(),
-    }),
-  verifyOtp: (requestId: string, otpCode: string) =>
-    smPost('/otp/verify', { requestId, otpCode }),
-};
+export function createOtpApi({
+  apiKey,
+  baseUrl = 'https://api.startmessaging.com',
+  fetch = globalThis.fetch, // tests pass their own
+}) {
+  async function post(path, body, headers = {}) {
+    let res;
+    try {
+      res = await fetch(baseUrl + path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Key': apiKey, ...headers },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(10_000),
+      });
+    } catch {
+      throw new OtpApiError('NO_ANSWER');
+    }
+    const json = await res.json().catch(() => null);
+    if (res.ok && json?.data) return json.data;
+    const { code = 'UNEXPECTED_RESPONSE', details } = json?.error ?? {};
+    throw new OtpApiError(code, res.status, details?.attemptsLeft);
+  }
+
+  const checking = new Map(); // verifies in flight
+
+  return {
+    async send(phoneNumber) {
+      const headers = { 'X-Idempotency-Key': randomUUID() }; // one key per OTP
+      for (let attempt = 1; ; attempt++) {
+        try {
+          return await post('/otp/send', { phoneNumber }, headers);
+        } catch (err) {
+          const repeat =
+            ['NO_ANSWER', 'IDEMPOTENCY_IN_PROGRESS'].includes(err.code) || err.status >= 500;
+          if (!repeat || attempt === 3) throw err;
+          await sleep(attempt * 1000); // then ask again with the same key
+        }
+      }
+    },
+    // Not repeated: every verify uses up one of the code's 3 tries. Two taps at once share one.
+    verify(requestId, otpCode) {
+      const id = `${requestId} ${otpCode}`;
+      if (!checking.has(id)) {
+        const call = post('/otp/verify', { requestId, otpCode });
+        checking.set(id, call.finally(() => checking.delete(id)));
+      }
+      return checking.get(id);
+    },
+  };
+}
 ```
 
+The send is repeated with the same `X-Idempotency-Key`, so a lost answer cannot become a second SMS. The verify is not repeated, and a double click on Verify makes one call whose answer both requests get. Before we added that, the second request was told `OTP_ALREADY_VERIFIED` while the first signed the user in. Every field and error code is in the [SMS OTP API reference](/docs/sms/send-sms).
 
-## The /auth Router
-      
-```typescript
-// src/auth.router.ts
-import { Router } from 'express';
-import { sm } from './sm.js';
-import { phoneRateLimit } from './middleware.js';
+## Step 2: Give each middleware one job
 
-export const auth = Router();
+Five small functions carry everything that is not business logic. Save them as `middleware.js`:
 
-auth.post('/send-otp', phoneRateLimit, async (req, res) => {
-  const { phoneNumber } = req.body ?? {};
-  if (!/^\\+91\\d{10}$/.test(phoneNumber ?? '')) {
-    return res.status(400).json({ error: 'Invalid phoneNumber' });
-  }
-  try {
-    const data = await sm.sendOtp(phoneNumber);
-    req.session!.otp = { requestId: data.otpRequestId, phoneNumber };
-    return res.json({ status: data.status });
-  } catch (e: any) {
-    return res.status(e.status ?? 500).json({ error: e.message });
-  }
-});
+```javascript
+// middleware.js
+import { rateLimit } from 'express-rate-limit';
+import { OtpApiError } from './otp-api.js';
 
-auth.post('/verify-otp', async (req, res) => {
-  const { otpCode } = req.body ?? {};
-  const session = req.session?.otp;
-  if (!session) return res.status(400).json({ error: 'No active OTP request' });
-  try {
-    await sm.verifyOtp(session.requestId, otpCode);
-    req.session!.otp = undefined;
-    req.session!.userPhone = session.phoneNumber;
-    return res.json({ verified: true });
-  } catch (e: any) {
-    return res.status(e.status ?? 500).json({ error: e.message });
-  }
-});
-```
-
-
-## Rate Limiting
-      
-```typescript
-// src/middleware.ts
-import type { Request, Response, NextFunction } from 'express';
-
-const WINDOW = 60 * 60 * 1000;
-const LIMIT  = 5;
-const buckets = new Map<string, number[]>();
-
-export function phoneRateLimit(req: Request, res: Response, next: NextFunction) {
-  const phone: string | undefined = req.body?.phoneNumber;
-  if (!phone) return next();
-  const now = Date.now();
-  const bucket = (buckets.get(phone) ?? []).filter((t) => now - t < WINDOW);
-  if (bucket.length >= LIMIT) {
-    return res.status(429).json({ error: 'Too many OTP requests for this number' });
-  }
-  bucket.push(now);
-  buckets.set(phone, bucket);
+/** Turns '098765 43210' into '+919876543210' for everything after it. */
+export function readPhone(req, res, next) {
+  // The + stays: without it, +65 8123 4567 would pass as an Indian number.
+  const typed = String(req.body?.phone ?? '').replace(/[\s().-]/g, '');
+  const match = /^(?:\+91|91|0)?([6-9]\d{9})$/.exec(typed);
+  if (!match) return res.status(400).json({ error: 'INVALID_PHONE' });
+  res.locals.phone = `+91${match[1]}`;
   next();
 }
+
+export const perIp = (limit) =>
+  rateLimit({
+    windowMs: 60 * 60_000,
+    limit,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    message: { error: 'TOO_MANY_REQUESTS' },
+  });
+
+/** The resend timer: one send per number in 30 seconds. The route clears it when a send fails. */
+export const perPhone = () =>
+  rateLimit({
+    windowMs: 30_000,
+    limit: 1,
+    keyGenerator: (req, res) => res.locals.phone,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    message: { error: 'WAIT_BEFORE_RESEND' },
+  });
+
+export function requireUser(req, res, next) {
+  if (!req.session.phone) return res.status(401).json({ error: 'SIGN_IN_FIRST' });
+  next();
+}
+
+const USER_CAN_FIX = {
+  OTP_INVALID: 400,
+  OTP_ATTEMPTS_EXCEEDED: 400,
+  OTP_EXPIRED: 410,
+  OTP_ALREADY_VERIFIED: 409,
+  NOT_FOUND: 410,
+  VALIDATION_ERROR: 400,
+};
+
+/** Four arguments: that is how Express knows this one handles errors. */
+export function errorHandler(err, req, res, next) {
+  if (res.headersSent) return next(err);
+
+  if (err instanceof OtpApiError) {
+    if (err.code in USER_CAN_FIX) {
+      const { code: error, attemptsLeft } = err;
+      return res.status(USER_CAN_FIX[err.code]).json({ error, attemptsLeft });
+    }
+    if (err.code === 'RATE_LIMIT_EXCEEDED' && err.status === 400) {
+      return res.status(429).json({ error: 'TOO_MANY_CODES' }); // 3 to this number in 5 minutes
+    }
+    console.error('OTP call failed:', err.message); // key, KYC, balance, network
+    return res.status(503).json({ error: 'TRY_AGAIN_LATER' });
+  }
+
+  // express.json() sets 400 on malformed JSON and 413 on a body over the limit.
+  if (err.status >= 400 && err.status < 500) {
+    return res.status(err.status).json({ error: 'BAD_REQUEST' });
+  }
+  console.error(err);
+  return res.status(500).json({ error: 'INTERNAL_ERROR' });
+}
 ```
 
+Three choices here are easy to get wrong:
 
-Swap the in-memory map for Redis in production — 
-        [full pattern here](/blog/otp-rate-limiting-guide).
+- **The route clears the phone limiter itself.** After a failed send the user can press the button again at once. `skipFailedRequests` looks made for this, but it also takes the count back when the browser hangs up, while the API call goes on. With it, a reload during a slow send let a second SMS out. `resetKey` runs only when the send has failed.
+- **The count happens before the API call.** Two taps that arrive together are counted 1 and 2, so the second gets `429` while the first is still waiting. Our test fires both at once and sees one call.
+- **The two rate limits from the API are told apart by status.** `RATE_LIMIT_EXCEEDED` with `400` means 3 codes to one number in 5 minutes. With `429` it means your whole service passed 200 requests in 10 seconds, which is not the user's fault, so they get a `503`.
 
+## Step 3: Put them in order and keep the request id in the session
 
-## Session-Based Verification
-      
-```typescript
-// src/index.ts
-import 'dotenv/config';
+The order of the arguments is the security design. Save this as `app.js`:
+
+```javascript
+// app.js: builds the app and starts nothing, so tests can import it.
 import express from 'express';
-import cookieSession from 'cookie-session';
-import { auth } from './auth.router.js';
+import session from 'express-session';
+import { errorHandler, perIp, perPhone, readPhone, requireUser } from './middleware.js';
 
-const app = express();
-app.use(express.json());
-app.use(cookieSession({
-  name: 'session',
-  keys: [process.env.SESSION_SECRET!],
-  maxAge: 30 * 60_000,
-  httpOnly: true,
-  sameSite: 'lax',
-  secure: process.env.NODE_ENV === 'production',
-}));
-app.use('/auth', auth);
+const freshSession = (req) =>
+  new Promise((resolve, reject) => {
+    req.session.regenerate((err) => (err ? reject(err) : resolve()));
+  });
 
-app.listen(3001, () => console.log('Listening on :3001'));
+export function createApp({ otp, sessionSecret, sessionStore, production = false }) {
+  const app = express();
+  if (production) app.set('trust proxy', 1); // one proxy in front: read the client IP from it
+
+  app.use(express.json({ limit: '10kb' }));
+  app.use(
+    session({
+      name: 'sid',
+      secret: sessionSecret,
+      store: sessionStore, // undefined means MemoryStore: development only
+      resave: false,
+      saveUninitialized: false, // no cookie until there is something to remember
+      cookie: { httpOnly: true, sameSite: 'lax', secure: production, maxAge: 7 * 86_400_000 },
+    }),
+  );
+
+  const resendTimer = perPhone();
+  app.post('/auth/otp/send', perIp(20), readPhone, resendTimer, async (req, res) => {
+    const { phone } = res.locals;
+    const sent = await otp.send(phone).catch(async (err) => {
+      await resendTimer.resetKey(phone); // the send failed, so no wait
+      throw err;
+    });
+    req.session.otpRequestId = sent.requestId;
+    res.json({ expiresAt: sent.expiresAt });
+  });
+
+  app.post('/auth/otp/verify', perIp(60), async (req, res) => {
+    const code = String(req.body?.code ?? '');
+    if (!/^\d{6}$/.test(code)) return res.status(400).json({ error: 'INVALID_CODE_FORMAT' });
+    const { otpRequestId, phone } = req.session;
+    if (!otpRequestId && phone) return res.json({ phone }); // a late second tap: signed in already
+    if (!otpRequestId) return res.status(400).json({ error: 'NO_CODE_REQUESTED' });
+
+    const { phoneNumber } = await otp.verify(otpRequestId, code); // rejects unless it is right
+    await freshSession(req); // new session id, and the request id is gone with the old one
+    req.session.phone = phoneNumber;
+    res.json({ phone: phoneNumber });
+  });
+
+  app.get('/me', requireUser, (req, res) => res.json({ phone: req.session.phone }));
+
+  app.use(errorHandler); // last, or it never sees an error from the routes above
+  return app;
+}
 ```
 
+Neither route has a `try` block. When an async handler rejects, Express 5 passes the error to the error handler by itself, as its [error handling guide](https://expressjs.com/en/guide/error-handling/) describes (read on 25 December 2026). Express 4 does not: the same throw in an async route on 4.22.3 ended our Node process.
 
-The session cookie holds the `otpRequestId` between send and verify, so the
-        client never has to remember it. After verify, we elevate the session
-        to `userPhone`.
+The `requestId` never leaves the server. The browser gets a signed session id, and the phone number that is signed in comes from the API's answer, so nobody can prove one number and claim another. `regenerate` gives the signed-in visitor a new session id, which stops an attacker from planting one beforehand.
 
+We moved things around to see what each position protects:
 
-## Error Handling
+| Change | What happened |
+|---|---|
+| `resendTimer` before `readPhone` | Every send answered 500, because there was no phone to count by |
+| `errorHandler` before the routes | A failed call answered with Express's own HTML error page |
+| `express.json()` missing, or a form post | `req.body` is `undefined` in Express 5, hence the `req.body?.phone` |
 
-The codes you will see from StartMessaging:
+Last, `server.js` reads the environment and starts listening:
 
-      <div>
-        <table>
-          <thead>
-            <tr><th>Status</th><th>Cause</th><th>Suggested response</th></tr>
-          </thead>
-          <tbody>
-            <tr><td>400</td><td>Bad phone / OTP format</td><td>4xx to user</td></tr>
-            <tr><td>400 `INSUFFICIENT_BALANCE`</td><td>Wallet exhausted</td><td>503 + ops alert</td></tr>
-            <tr><td>410</td><td>OTP expired</td><td>410 with retry hint</td></tr>
-            <tr><td>429</td><td>Provider rate-limit</td><td>429 with Retry-After</td></tr>
-          </tbody>
-        </table>
-      </div>
+```javascript
+// server.js
+import { createApp } from './app.js';
+import { createOtpApi } from './otp-api.js';
 
-## Tests
+const { STARTMESSAGING_API_KEY, STARTMESSAGING_BASE_URL, SESSION_SECRET, NODE_ENV } = process.env;
+if (!STARTMESSAGING_API_KEY || !SESSION_SECRET) {
+  throw new Error('Set STARTMESSAGING_API_KEY and SESSION_SECRET');
+}
 
-For unit tests, mock global `fetch` with 
-        `vi.stubGlobal` (Vitest) or 
-        `jest.spyOn(global, 'fetch')`. Integration tests should hit
-        the StartMessaging sandbox key — see our 
-        [guide on testing OTP flows in staging](/blog/testing-otp-flows-staging-sandboxes)
-        .
+const app = createApp({
+  otp: createOtpApi({ apiKey: STARTMESSAGING_API_KEY, baseUrl: STARTMESSAGING_BASE_URL }),
+  sessionSecret: SESSION_SECRET,
+  production: NODE_ENV === 'production',
+});
+app.listen(process.env.PORT ?? 3000);
+```
 
+Run it with `node --env-file=.env server.js`, then walk through it with a cookie jar:
 
-## FAQ
+```bash
+curl -s -c jar -b jar localhost:3000/auth/otp/send \
+  -H 'Content-Type: application/json' -d '{"phone":"98765 43210"}'
+# {"expiresAt":"2026-12-25T10:42:08.216Z"}
 
-Want the same flow in NestJS, Hono or Next.js? 
-        [NestJS](/blog/send-otp-nestjs), 
-        [Next.js App Router](/blog/send-otp-nextjs-app-router),
-        and the rest are in our 
-        [tutorials library](/blog).
+curl -s -c jar -b jar localhost:3000/auth/otp/verify \
+  -H 'Content-Type: application/json' -d '{"code":"000000"}'
+# {"error":"OTP_INVALID","attemptsLeft":2}
 
+curl -s -c jar -b jar localhost:3000/auth/otp/verify \
+  -H 'Content-Type: application/json' -d '{"code":"482913"}'
+# {"phone":"+919876543210"}
+
+curl -s -b jar localhost:3000/me
+# {"phone":"+919876543210"}
+```
+
+Those answers are from our run against a local stand-in for the API. With a real key, use the code from the SMS.
+
+## Step 4: Test the app with node:test and supertest
+
+Because `createApp` takes the client as an argument, a test can build the real app on a fake `fetch`. Nothing listens on a fixed port and nothing leaves the machine. Save this as `test/login.test.js`:
+
+```javascript
+// test/login.test.js
+import assert from 'node:assert/strict';
+import { beforeEach, test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import request from 'supertest';
+import { createApp } from '../app.js';
+import { createOtpApi } from '../otp-api.js';
+
+const PHONE = '+919876543210';
+const REQUEST_ID = '98ed10e6-4314-4802-b64a-c63d06db6bef';
+let answers, calls, browser;
+
+// Stands in for fetch: returns the next queued answer and records the call.
+async function fakeFetch(url, init) {
+  calls.push({ path: new URL(url).pathname, body: JSON.parse(init.body), headers: init.headers });
+  const answer = answers.shift();
+  if (answer === 'drop') throw new TypeError('fetch failed');
+  await sleep(answer.delay ?? 0);
+  return Response.json(answer.body, { status: answer.status });
+}
+const ok = (status, data) => ({ status, body: { success: true, data } });
+const refused = (status, code, details) => ({ status, body: { success: false, error: { code, details } } });
+const sent = () => ok(201, { requestId: REQUEST_ID, expiresAt: '2026-12-22T11:01:59.894Z' });
+
+const send = (phone = PHONE) => browser.post('/auth/otp/send').send({ phone });
+const verify = (code = '482913') => browser.post('/auth/otp/verify').send({ code });
+
+beforeEach(() => {
+  answers = [];
+  calls = [];
+  const otp = createOtpApi({ apiKey: 'sm_live_test', fetch: fakeFetch });
+  browser = request.agent(createApp({ otp, sessionSecret: 'test' })); // an agent keeps cookies
+});
+
+test('a right code signs in the number the API proved', async () => {
+  answers = [sent(), ok(200, { verified: true, phoneNumber: PHONE })];
+  const res = await send('98765 43210').expect(200);
+  assert.ok(!res.text.includes(REQUEST_ID)); // the browser never sees the id
+  await verify().expect(200, { phone: PHONE });
+  await browser.get('/me').expect(200, { phone: PHONE });
+  assert.deepEqual(calls[0].body, { phoneNumber: PHONE });
+  assert.deepEqual(calls[1].body, { requestId: REQUEST_ID, otpCode: '482913' });
+});
+
+test('wrong, expired and used codes reach the error handler', async () => {
+  answers = [
+    sent(),
+    refused(400, 'OTP_INVALID', { attemptsLeft: 2 }),
+    refused(410, 'OTP_EXPIRED'),
+    refused(409, 'OTP_ALREADY_VERIFIED'),
+  ];
+  await send();
+  await verify('000000').expect(400, { error: 'OTP_INVALID', attemptsLeft: 2 });
+  await verify().expect(410, { error: 'OTP_EXPIRED' });
+  await verify().expect(409, { error: 'OTP_ALREADY_VERIFIED' });
+  await browser.get('/me').expect(401);
+});
+
+test('a dropped send is repeated with the same key', async () => {
+  answers = ['drop', sent()];
+  await send().expect(200);
+  const [first, second] = calls.map((call) => call.headers['X-Idempotency-Key']);
+  assert.equal(first, second);
+});
+
+test('a double tap sends one SMS, however the number is typed', async () => {
+  answers = [sent(), sent()];
+  const both = await Promise.all([send('9876543210'), send('+91 98765-43210')]);
+  assert.deepEqual(both.map((res) => res.status).sort(), [200, 429]);
+  assert.equal(calls.length, 1);
+});
+
+test('a reload during a slow send does not text twice', async () => {
+  answers = [{ ...sent(), delay: 200 }, sent()];
+  await assert.rejects(send().timeout(100)); // the browser hangs up, the API call goes on
+  await send().expect(429, { error: 'WAIT_BEFORE_RESEND' });
+  assert.equal(calls.length, 1);
+});
+
+test('a refused send does not start the resend timer', async () => {
+  answers = [refused(400, 'RATE_LIMIT_EXCEEDED'), sent()];
+  await send().expect(429, { error: 'TOO_MANY_CODES' });
+  await send().expect(200);
+});
+
+test('a double click on Verify signs in, with one call', async () => {
+  answers = [sent(), { ...ok(200, { verified: true, phoneNumber: PHONE }), delay: 50 }];
+  await send();
+  const both = await Promise.all([verify(), verify()]);
+  assert.deepEqual(both.map((res) => res.status), [200, 200]);
+  assert.equal(calls.length, 2); // one send, one verify
+  await verify().expect(200, { phone: PHONE }); // a third tap, after the answer
+});
+
+test('a foreign number is refused, not turned into an Indian one', async () => {
+  await send('+65 8123 4567').expect(400, { error: 'INVALID_PHONE' });
+});
+
+test('malformed JSON gets JSON back, not an HTML stack trace', async () => {
+  await browser.post('/auth/otp/send').type('json').send('{"phone":').expect(400, { error: 'BAD_REQUEST' });
+});
+```
+
+`request.agent` is the part people miss. A plain `request(app)` forgets cookies between calls, so verify would never find the session. Run `node --test`:
+
+```text
+✔ a right code signs in the number the API proved (45.16275ms)
+✔ wrong, expired and used codes reach the error handler (10.998083ms)
+✔ a dropped send is repeated with the same key (1008.8015ms)
+✔ a double tap sends one SMS, however the number is typed (8.183916ms)
+✔ a reload during a slow send does not text twice (111.326ms)
+✔ a refused send does not start the resend timer (9.727ms)
+✔ a double click on Verify signs in, with one call (60.878542ms)
+✔ a foreign number is refused, not turned into an Indian one (3.578417ms)
+✔ malformed JSON gets JSON back, not an HTML stack trace (3.186583ms)
+```
+
+**What was run.** On 25 December 2026, on Node.js 26.4.0: the tests above, then the running server against a local stand-in that answers in the documented shapes. It covered a right, a wrong and an expired code, a second use, all 3 tries spent, a fourth send to one number, a bad key, a `429`, a `500`, dropped connections, and a client that hung up during the send. Last, a plain page in Chrome with `fetch` and two quick clicks on Verify: both answers said signed in. No request went to the live API.
+
+## Problems you will hit, and what production needs
+
+Most trouble in production is about cookies and proxies, not about OTPs.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Send works, then verify says `NO_CODE_REQUESTED` in production | The proxy talks plain HTTP to Node, so express-session sees an insecure request and sets no `Secure` cookie | `app.set('trust proxy', 1)`, and check that the proxy sends `X-Forwarded-Proto` |
+| All users share one IP limit | Without `trust proxy`, `req.ip` is the proxy's address | The same setting, with the number of proxies you really have |
+| Verify fails from your front end only | `fetch` to another origin sends no cookies by default | Serve both from one site, or use `credentials: 'include'` with CORS set up for it |
+| Sessions vanish on every deploy | `MemoryStore` lives in the process | Pass a real `sessionStore` |
+
+Before launch, change two stores. The express-session README says `MemoryStore` is "not designed for a production environment" (read on 25 December 2026), and the rate limiter also counts in memory, so with 4 processes a limit of 20 becomes up to 80. Two clicks on Verify share a call only when they reach the same process, and a tap that arrives after the first has finished gets `NO_CODE_REQUESTED`, although the user is signed in. So disable the button in your front end as well, and once one answer is a `200`, ignore the others. Redis fits both, through `connect-redis` and `rate-limit-redis`. We ran the in-memory versions only.
+
+What stops many addresses that all text one number? The phone limiter ignores the address, so they share its one send in 30 seconds, and the API refuses a fourth OTP to one number in 5 minutes. While that lasts, the number's owner may have to wait up to 5 minutes for a code.
+
+For CSRF, this app has two layers: the cookie is `SameSite=Lax`, and `express.json()` reads only JSON bodies, which a plain HTML form on another site cannot send. If you add `express.urlencoded()`, add a CSRF token too. Session lifetime and sign-out are covered in [OTP session management](/blog/otp-session-management-best-practices), and picking the limits in the [OTP rate limiting guide](/blog/otp-rate-limiting-guide).
+
+## Frequently Asked Questions
+
+**Q: Should I return the requestId to the browser or keep it in the session?**
+
+A: Keep it in the session when the client is a browser on your own site. Then a code can be tried only from the browser that asked for it. For a mobile app without cookies, return the id as the Node.js tutorial does; it is useless without the code.
+
+**Q: Can I use cookie-session instead of express-session?**
+
+A: Yes. It keeps the data in a signed cookie, so there is no store to run, and the user can read their own `requestId` but not change it. It has no `regenerate`, so replace the `freshSession` call and the line after it with `req.session = { phone: phoneNumber }`. The tests above pass on cookie-session 2.1.1 with that change. You also lose the ability to end a session from the server.
+
+**Q: Does this work with Passport?**
+
+A: Yes. Replace the last lines of the verify route with `req.login(user, callback)`, where `user` is the account you looked up by the returned `phoneNumber`. Passport then manages the session itself.
+
+**Q: Do I need DLT registration to send OTP from Express?**
+
+A: No. OTPs go out under StartMessaging's own registration as one fixed message, which you cannot reword. You do need the one-time KYC on your account. See [OTP without DLT](/dlt-free-otp).
+
+---
+
+Next, move the session and both limiters to Redis and put `requireUser` in front of your own routes. If you would rather have the structure built in, the [NestJS version](/blog/send-otp-nestjs) uses guards and filters, and [Hono](/blog/send-otp-any-framework#hono) runs the same login at the edge.

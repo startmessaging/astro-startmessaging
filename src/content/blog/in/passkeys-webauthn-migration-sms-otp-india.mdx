@@ -1,144 +1,174 @@
 ---
 title: "Passkeys (WebAuthn) vs SMS OTP for Indian Apps: Migration Notes"
-description: "A practical roadmap for Indian teams adding FIDO2 passkeys alongside SMS OTP: user education, device coverage, RBI-style step-up, recovery and where SMS stays."
+description: "How to move an Indian app from SMS OTP login to passkeys in four stages: what to prepare, when to ask users, how to limit the SMS fallback, and when to stop."
 publishedAt: "2026-05-12"
-updatedAt: "2026-06-22"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "passkeys India"
-  - "WebAuthn India developers"
-  - "replace SMS OTP passkey"
-  - "FIDO2 migration India"
-  - "passkey vs OTP banking"
-  - "Android passkey WebAuthn"
-  - "passwordless login India"
+  - "passkeys india"
+  - "webauthn india developers"
+  - "replace sms otp passkey"
+  - "fido2 migration india"
+  - "passkey vs otp banking"
+  - "android passkey webauthn"
+  - "passwordless login india"
 relatedSlugs:
-  - "sms-otp-vs-email-magic-link-vs-totp"
+  - "passkeys-india-sms-otp-developer-guide-2026"
   - "rbi-authentication-directions-2025-developer-guide"
   - "otp-smishing-phishing-prevention"
-  - "silent-authentication-vs-otp-india"
+  - "sms-otp-vs-email-magic-link-vs-totp"
 featured: false
+summary: "Move to passkeys in four stages, each behind a switch you can turn off: let volunteers opt in, ask everyone else just after an SMS login, show the passkey first, then restrict what an SMS login may do. The order matters because a new account needs SMS OTP anyway, and an open SMS fallback cancels the security gain."
 ---
 
-SMS OTP is universal in India but vulnerable to smishing, SIM swap, and real-time phishing relays. **Passkeys (FIDO2/WebAuthn)** bind sign-in to a device-held key pair and resist remote phishing by design — the authentication ceremony is cryptographically tied to the origin domain, so a fake login page cannot relay the credential. This guide is for engineering managers planning a **migration**, not a cryptographic deep-dive. We cover rollout sequencing, device-coverage realities in the Indian market, compliance touchpoints, recovery strategies, and the metrics that prove the migration is working.
+Migrate an SMS OTP login to passkeys in four stages: opt-in from settings, a prompt right after a successful SMS login, passkey first for accounts that have one, and finally limits on what an SMS login can do. SMS OTP stays for sign-up and recovery throughout. The security gain arrives only in the fourth stage.
 
-## Why Indian Teams Still Default to SMS OTP
+These notes are the plan for an app in India that already signs users in by SMS and wants passkeys for returning users. They cover the order, the decision each sign-in needs, recovery, measurement and rollback. They do not repeat the basics: what a passkey proves, which platforms support it and whether you still need SMS are in [passkeys in India](/blog/passkeys-india-sms-otp-developer-guide-2026). StartMessaging offers no passkey service. We provide the SMS leg, an [OTP API](/otp-api) at ₹0.25 per delivered code.
 
-Before planning a passkey migration, understand why SMS OTP became the default — and why those reasons still hold for much of your user base:
+## What must be ready before stage one?
 
-- **Universal reach.** SMS OTP works on every phone with a SIM card — smartphones, feature phones, 2G networks, Wi-Fi-only scenarios. No app installation, no OS version requirement, no biometric hardware dependency. For apps serving tier-2 and tier-3 India, SMS OTP is the only authentication factor that reaches 100% of users.
-- **User mental model.** Indian users have been trained by banks, UPI apps, and e-commerce platforms to expect an OTP on login and payment. "Enter the OTP sent to your phone" is a universally understood instruction. Passkeys require a different mental model ("tap your fingerprint to log in") that is familiar to tech-savvy users but foreign to many others.
-- **Vendor-neutral.** SMS OTP does not assume the user has a Google account (for passkey sync via Google Password Manager) or an Apple device (for iCloud Keychain sync). The OTP works regardless of ecosystem.
-- **Implementation simplicity.** Integrating an SMS OTP API takes a day. Implementing WebAuthn registration, authentication, attestation verification, and credential management takes weeks. For early-stage startups, SMS OTP gets the product to market faster.
+Six things. The first four are engineering, and the last two are easy to skip and hard to add later.
 
-These are not weaknesses — they are trade-offs. The migration to passkeys is not about replacing SMS OTP entirely; it is about offering a stronger option for users and devices that support it, while keeping SMS as the universal fallback.
+| Prepare | Why |
+|---|---|
+| A verified phone number on every account | A passkey is added to an account that something else has already verified |
+| A maintained WebAuthn library on your server | The checks in the specification are many and strict. Do not write them by hand |
+| Your domain linked to your apps | Android needs Digital Asset Links, and Apple needs an associated domain of type `webcredentials`. Without them the request fails |
+| A table that holds several passkeys for each account | [Web Authentication Level 3](https://www.w3.org/TR/webauthn-3/) says services "SHOULD allow and encourage users to register multiple credentials to the same user account" |
+| A baseline from the current login | Without last month's numbers you cannot show what changed |
+| A switch for each stage | You will want to turn one off without a release |
 
-## Threat Model: What Passkeys Fix
+For each passkey, store the credential id, the public key, the time it was created and last used, and the two backup flags the authenticator reports. "Backup eligible" says whether the passkey can be synced to other devices. "Backup state" says whether it is synced now. The specification recommends keeping the latest value of both, and the later stages depend on them.
 
-Passkeys address specific attack vectors that SMS OTP cannot defend against:
+## What are the four stages?
 
-- **Real-time phishing relay.** The attacker creates a fake login page that looks identical to yours. The user enters their credentials and OTP on the fake page. The attacker relays the OTP to your real server in real time, gaining access before the OTP expires. This attack is increasingly common and SMS OTP is fundamentally vulnerable to it because the code is a shared secret that can be relayed.
-- **SIM swap.** The attacker convinces the carrier to transfer the victim's number to a new SIM. Every OTP sent to the number goes to the attacker. Passkeys are immune because they are bound to the device's secure element, not the SIM. See our [SIM swap protection guide](/blog/sim-swap-otp-protection-india).
-- **Smishing.** Fraudulent SMS messages that trick users into clicking links and entering OTPs on phishing sites. Passkeys cannot be phished because the WebAuthn protocol binds the authentication to the origin domain — a passkey registered on `bank.example.com` will not respond to a challenge from `bank-login.fake.com`.
-- **OTP interception via SS7 vulnerabilities.** The SS7 signalling network used for SMS routing has known vulnerabilities that allow sophisticated attackers to intercept SMS messages. Passkeys bypass SS7 entirely — no message is sent.
+Each stage adds one thing and ends on evidence, not on a date. The gate is a comparison with your own baseline, because we know of no published figures for Indian users that you could borrow.
 
-Read our [OTP strengths and weaknesses analysis](/blog/is-otp-secure-strengths-weaknesses) for a broader view of where passkeys fit relative to SMS, TOTP, and push authentication.
+| Stage | What changes | Who sees it | Move on when |
+|---|---|---|---|
+| 1. Opt-in | A "Create a passkey" button in account settings. SMS OTP stays the default | People who look for it | Creation and sign-in work on the phones your users own, and support can answer questions |
+| 2. Ask after login | A prompt straight after a successful SMS login | Users on a device that reports support | Passkey sign-ins succeed at least as often as SMS sign-ins |
+| 3. Passkey first | The login screen offers the passkey, with "Use a code instead" under it | Accounts that have one | The share using the code instead has stopped falling |
+| 4. Limit the SMS route | An SMS login on an account with a safe passkey opens a limited session | Accounts with a passkey that survives a lost phone | This is the end state |
 
-## Device Coverage in India: The Real Numbers
+Most of the visible benefit comes in stage 3: fewer codes to wait for. Most of the security benefit comes in stage 4. If you stop at stage 3, an attacker presses "Use a code instead" and is back at the old login, so report the project as a convenience until stage 4 is live.
 
-Passkey support depends on the device's OS version and hardware capabilities. Indian device demographics determine your migration ceiling — the maximum percentage of users who can use passkeys today.
+## When should you ask a user to create a passkey?
 
-**Android (dominant in India, ~95% market share):**
-- Android 9+ supports FIDO2 hardware-backed credentials. Android 14+ supports synced passkeys via Google Password Manager.
-- As of mid-2026, approximately 80–85% of active Indian Android devices run Android 10 or later, with passkey-capable hardware.
-- The remaining 15–20% are on Android 8.x or older — these users cannot use passkeys and must remain on SMS OTP.
+Right after they have proved who they are, never before. Google's [passkey user journeys](https://developers.google.com/identity/passkeys/ux/user-journeys) page, read on 25 December 2026, lists four moments: during sign-in, in security settings, after account recovery and after re-authentication for a sensitive action.
 
-**iOS (~4–5% market share in India):**
-- iOS 16+ supports passkeys with iCloud Keychain sync. iOS 15 supports WebAuthn but not synced passkeys.
-- Apple users in India tend to be on recent iOS versions, so passkey support is near-universal among iPhone users.
+One shortcut will not work for many Indian apps. Browsers can now create a passkey without a prompt, a feature called Conditional Create. Chrome's documentation (`developer.chrome.com/docs/identity/webauthn-conditional-create`, read on 25 December 2026) says it needs "a saved password in their default password manager", used recently. An app that signs people in with a phone number and a code has no saved password, so it has to ask.
 
-**Feature phones and KaiOS:**
-- No WebAuthn support. These users (primarily rural and semi-urban) must use SMS OTP.
+This function holds the whole policy in one place. Your server calls it at each sign-in.
 
-**Practical migration ceiling:** Approximately 80% of your Indian user base can theoretically use passkeys. The remaining 20% stays on SMS OTP. This is why the migration is additive (passkeys alongside SMS) rather than a replacement (passkeys instead of SMS).
+```javascript
+// passkey-rollout.mjs: one function decides what a sign-in offers. Node.js 18 or newer, no packages.
+const DAY = 86_400_000;
 
-## Phased Rollout Pattern
+// stage: 1 opt-in from settings, 2 ask after sign-in, 3 passkey first, 4 limit what an SMS code can do
+// support: true only when the browser or app clearly reported that it can use passkeys
+export function signInPlan({ stage, support, account, now = Date.now() }) {
+  const { passkeys, promptDismissedAt } = account;
+  const usable = support === true && passkeys.length > 0;
 
-A passkey migration should be gradual. Users need time to understand the new flow, and your team needs time to handle edge cases.
+  // One passkey tied to one phone is lost with that phone. A backed-up passkey, or a second one, is not.
+  const survivesLostPhone = passkeys.length > 1 || passkeys.some((p) => p.backedUp);
 
-### Phase 1: Shadow Mode (Weeks 1–4)
+  return {
+    first: stage >= 3 && usable ? 'passkey' : 'sms_otp',
+    showPasskeyButton: usable,
+    askToCreate:
+      stage >= 2 &&
+      support === true &&
+      passkeys.length === 0 &&
+      (promptDismissedAt == null || now - promptDismissedAt > 30 * DAY),
+    afterSmsOtp: stage >= 4 && survivesLostPhone ? 'limited_session' : 'full_session',
+  };
+}
+```
 
-Register passkeys for users who opt in through a settings page ("Try passwordless login"). Keep SMS OTP as the primary login method for everyone. The goal is to build a cohort of passkey users and gather data on registration success rates, authentication success rates, and support tickets.
+We ran it on Node.js 26.4.0 on 25 December 2026 with eleven made-up accounts. These six show the behaviour:
 
-During this phase, measure:
-- What percentage of eligible users (Android 9+, iOS 16+) successfully register a passkey?
-- What percentage of passkey logins succeed on the first attempt?
-- How many users contact support with passkey confusion?
+| Stage and account | Shown first | Ask to create? | After an SMS login |
+|---|---|---|---|
+| 2, no passkey, never asked | SMS code | Yes | Full session |
+| 2, no passkey, dismissed 5 days ago | SMS code | No | Full session |
+| 2, device support unknown | SMS code | No | Full session |
+| 3, has a passkey, device supports it | Passkey | No | Full session |
+| 4, one passkey tied to one phone | Passkey | No | Full session |
+| 4, one synced passkey | Passkey | No | Limited session |
 
-### Phase 2: Preferred Factor (Months 2–3)
+No passkey was created in that test: it checks the policy, not WebAuthn. The 30 days before asking again is our suggestion, so change it to suit your users. The capability check that supplies `support` is in the guide linked at the top.
 
-For users with a registered passkey, offer passkey-first login. The login screen detects whether a passkey is available and prompts biometric confirmation. If the passkey login fails or the user dismisses it, fall back to SMS OTP behind the same risk engine used for [lockout strategies](/blog/otp-failed-attempt-lockout-strategies).
+## How do you stop the SMS route from undoing the work?
 
-Show a brief explainer on first passkey login: "Log in with your fingerprint — no OTP needed." Users unfamiliar with passkeys need a single sentence of context.
+By deciding what an SMS login may do on an account that has something stronger. This is stage 4, and it is a product decision more than a technical one.
 
-### Phase 3: Step-Up Hybrid (Months 3–6)
+- **A limited session can read and not change.** Let the user see orders or balances. Hold transfers, new payees and changes to the phone number until they use a passkey, or until a waiting period passes.
+- **Tell the user.** Send a notice on another channel when an SMS login happens on an account with a passkey, and whenever a passkey is added or removed.
+- **Keep the limits on sending and on tries.** The SMS route is now the weakest door, so it is the one an attacker will try. If you check codes yourself, count the try in one atomic step before you compare the code. Our API enforces 3 tries and a 5-minute life for you.
+- **Do not limit an account that has nothing else.** A user with one passkey tied to one phone will need SMS on the day that phone is lost. Encourage a second passkey first.
 
-Keep SMS OTP (or issuer-issued push OTP) for high-risk actions even after passkeys win on primary login. Payment confirmation, beneficiary changes, and large transfers should use the strongest available factor — which may be passkey + biometric for some actions, and passkey + SMS OTP for others.
+A user with an SMS code can still be fooled by a fake page, which passes the code to your real login. The limited session is what makes that stolen login worth little. [OTP smishing](/blog/otp-smishing-phishing-prevention) describes the calls and messages your support team will hear about.
 
-This phase establishes the long-term architecture: passkeys handle login, SMS OTP handles step-up, and the risk engine determines which is required for each action.
+## What happens when a user loses the phone?
 
-### Phase 4: Incentivised Adoption (Months 6+)
+It depends on whether the passkey was synced. A synced passkey comes back when the user signs in to the same password manager on a new phone. A passkey tied to one device is gone, and the account needs recovery.
 
-Nudge eligible users who have not registered a passkey. Use in-app prompts after successful OTP login: "Want faster login? Set up fingerprint sign-in." Do not force migration — users who dismiss the prompt should not see it again for 30 days.
+Plan the recovery path before stage 3, in this order of preference:
 
-Track the passkey registration rate over time. A healthy target is 40–60% of eligible users within 12 months.
+1. **Another passkey.** On a laptop, on a second phone, or in a different password manager.
+2. **Saved recovery codes.** Issue them when the passkey is created. NIST SP 800-63B (revision 4, read on 25 December 2026) asks for at least 64 random bits in each code.
+3. **SMS OTP and a wait.** Verify the number, open a limited session, notify every channel you hold, and lift the limits after a delay. A day or more gives the real owner time to object if the number was [taken over by a SIM swap](/blog/sim-swap-otp-protection-india).
+4. **A person.** For accounts that hold money, a check of identity documents, or the regulated video process where [RBI's rules on video KYC](/blog/rbi-video-kyc-otp-verification-india) apply to you.
 
-## Regulated Flows and Step-Up Authentication
+After any recovery, ask for a new passkey and remove the lost one from the account. The old entry may linger in the user's password manager and fail at the next login. The WebAuthn Signal API lets a site report that a credential no longer exists. Chrome's documentation lists it in Chrome 132 and Safari 26 and not in Firefox, and the password manager decides how to act on it, so treat it as a help and not a guarantee.
 
-Fintech teams must be careful about which flows use passkeys and which still require OTP. The [RBI AFA framework](/blog/rbi-afa-guidelines-otp-2026) recognises passkeys as a valid factor, but the distinction between in-app authentication and regulated payment authentication matters.
+## How do you measure the migration, and when do you turn back?
 
-- **In-app authentication (login, settings, profile).** Passkeys are ideal. The user authenticates to your application, and passkeys satisfy the "something you have" (device) plus "something you are" (biometric) requirements.
-- **Regulated payment authentication (card-not-present, UPI, wallet transfer).** The payment OTP is typically issued by the bank or payment gateway, not your application. Passkeys on your side can satisfy one factor, but the payment-side factor may still be an OTP from the issuing bank. Do not assume your passkey replaces the bank's OTP — they are separate authentication events.
-- **High-value step-up.** For sensitive actions within your app (large transfers, beneficiary changes), consider requiring passkey plus SMS OTP as a dual-factor step-up. The passkey confirms the device; the SMS OTP confirms possession of the registered phone. This is belt-and-suspenders for actions where the cost of compromise is high.
+Compare the two routes on the same day, on the same kinds of phone. Four numbers are enough.
 
-Document clearly which user journeys are in-app authentication (your passkeys suffice) versus regulated payment authentication (the bank's factors apply). Consult with legal counsel on the specific boundaries.
+| Measure | How to compute it | What it tells you |
+|---|---|---|
+| Reach | Sign-ins from devices that report support ÷ all sign-ins | The ceiling for your own users. No public figure replaces it |
+| Creation rate | Passkeys created ÷ prompts shown | Whether the prompt and its timing work |
+| Success rate, by route | Completed sign-ins ÷ started sign-ins, for passkey and for SMS | Whether stage 3 is safe to start |
+| Fallback rate | SMS logins on accounts with a passkey ÷ all logins on those accounts | How much of the old risk is left |
 
-## Recovery Without SMS-Only Weakness
+Break each one down by operating system version and phone brand. A failure on one brand disappears in an average.
 
-If the passkey recovery mechanism is "send an SMS OTP," you have reintroduced the exact vulnerability (SIM swap, smishing) that passkeys were designed to eliminate. Recovery design is the hardest part of a passkey migration.
+Turn a stage off if passkey sign-ins start failing more often than SMS sign-ins, or if support requests about being locked out rise. Because each stage sits behind a switch, turning back means showing the SMS code first again. Keep the stored passkeys: they still work when you switch the stage back on.
 
-Stronger recovery patterns:
+The saving on messages is small and easy to state. Each sign-in that moves from SMS to a passkey saves ₹0.25. Say an app has 1,00,000 sign-ins a month and 20,000 of them move: 20,000 × ₹0.25 = ₹5,000 a month. Do this for security and for a quicker login, not for the SMS bill.
 
-- **Cross-device passkey sync.** If the user has passkeys synced across devices via Google Password Manager or iCloud Keychain, losing one device does not lose the credential. The passkey is available on any other device signed into the same account.
-- **Recovery code at registration.** Generate a one-time recovery code during passkey registration. The user stores it in a safe location. This is the TOTP-recovery-code pattern applied to passkeys.
-- **Split knowledge with in-branch verification.** For high-security apps (banking, wealth management), require in-branch identity verification before re-enrolling passkeys. This is high-friction but eliminates remote account takeover during recovery.
-- **Video KYC for high-value accounts.** A live video call with a KYC agent who verifies identity against Aadhaar or PAN before re-enabling authentication. This is practical for fintech apps with existing video KYC infrastructure.
-- **SMS OTP as a gated fallback.** If you must use SMS OTP for recovery, add a cooling-off period (24–72 hours) between the OTP verification and the re-enablement of high-value actions. This gives the legitimate user time to notice and intervene if a SIM swap has occurred.
+## Does this change how payments are authenticated?
 
-## Metrics That Prove the Migration
-
-Track these metrics to measure whether the passkey migration is delivering value:
-
-- **Login success rate by device cohort.** Passkey users should have equal or higher login success rates than OTP users. If passkey logins are failing more than OTP logins, your registration or authentication flow has a UX issue.
-- **Median time-to-login before vs after passkeys.** Passkey login should be 3–5 seconds (biometric tap). OTP login is 15–30 seconds (wait for SMS, read code, type code). The improvement should be measurable.
-- **Support tickets tagged "OTP not received" or "smishing."** Passkey users should generate zero "OTP not received" tickets on login (they are not using OTP for login). Smishing reports should decline as more users move to passkeys.
-- **Chargeback or fraud loss rate on step-up flows.** If passkeys are used for payment step-up alongside OTP, measure whether fraud losses on those flows decrease compared to OTP-only step-up.
-- **OTP cost reduction.** Passkey logins do not trigger an SMS OTP, saving ₹0.25 per login. At 100,000 logins/month, a 50% passkey adoption rate saves ₹12,500/month on OTP costs alone.
+No. A passkey for your own login and the authentication of a payment are separate events. RBI's Authentication Directions of 25 September 2025 require two distinct factors for domestic digital payments, and list examples that include SMS based OTP and biometrics. They do not mention passkeys. Whether a passkey can serve as a factor for a payment is the issuer's decision, and your migration does not remove an OTP that a bank asks for at checkout. The [guide to the RBI Directions](/blog/rbi-authentication-directions-2025-developer-guide) has the text. This is informational content, not legal advice.
 
 ## Frequently Asked Questions
 
 **Q: Can passkeys fully replace SMS OTP in an Indian app?**
 
-A: Not today. Approximately 15–20% of Indian users are on devices that do not support passkeys (older Android, feature phones). Cross-device logins (log in on laptop, verify on phone) also require SMS OTP. Passkeys should be the primary factor for supported devices, with SMS OTP as the universal fallback.
+A: Not at sign-up, where the phone number itself has to be proved, and not on a phone that does not support them. They can replace it for most returning logins. Plan to keep SMS OTP for new accounts, number changes and recovery.
 
-**Q: Do Indian regulators accept passkeys as a valid authentication factor?**
+**Q: Which Android version do users need for passkeys?**
 
-A: Yes. RBI's 2026 authentication framework recognises device-bound credentials (including FIDO2/WebAuthn passkeys) as a valid "something you have" factor. Combined with a biometric (something you are) on the same device, passkeys satisfy the two-factor requirement for digital payments.
+A: Android 9 (API level 28) or higher, according to Google's supported environments page read on 25 December 2026. By default passkeys are stored in Google Password Manager, which syncs them. Android 14 adds the choice of a different password manager.
 
-**Q: What happens if a user loses their phone and their passkey?**
+**Q: How long does a migration from SMS OTP to passkeys take?**
 
-A: If passkeys are synced via Google Password Manager or iCloud Keychain, the credential survives on other devices. If the passkey was device-local and not synced, the user needs a recovery path — recovery codes, in-branch verification, or video KYC. Avoid using SMS OTP alone for recovery, as it reintroduces SIM swap risk.
+A: The code for stage one is the short part. The stages end on evidence, so the length depends on how often your users sign in and how soon the numbers settle. An app that people open every day gets its answers much sooner than one they open once a month.
 
-Passkeys and SMS OTP can coexist for years. Most Indian apps will keep SMS for reachability while passkeys absorb returning users on modern devices. For the SMS OTP component, [StartMessaging](/otp-api) keeps integration simple — ₹0.25 per OTP, [no DLT registration required](/dlt-free-otp), and built-in rate limiting. [Sign up for free](https://app.startmessaging.com/register).
+**Q: Should we force users to create a passkey?**
+
+A: No. Some have a phone that cannot hold one, some share a phone, and some will be locked out by a mistake. Ask after a login, accept "not now", ask again after a while, and let the SMS route stay open with limits.
+
+**Q: What happens to a passkey if the user changes their phone number?**
+
+A: Nothing. A passkey is tied to the account and your domain, not to the number. Verify the new number with a code sent to it, and ask for the passkey as well before you save the change.
+
+---
+
+Build the switches and the baseline first, then open stage one to your own team. For the SMS leg that stays in place, [create a StartMessaging account](https://app.startmessaging.com/register): there is [no DLT registration](/dlt-free-otp) to do, and live sending starts after a one-time KYC.

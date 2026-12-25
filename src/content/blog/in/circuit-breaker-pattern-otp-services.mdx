@@ -1,8 +1,8 @@
 ---
-title: "Circuit Breaker Pattern for OTP Services"
-description: "How to wrap OTP API calls in a circuit breaker: failure thresholds, half-open probing, timeouts, fallback to voice OTP, and sample code in Node.js and Python."
+title: "Circuit Breaker Pattern for OTP Services in Node.js"
+description: "A circuit breaker for OTP API calls in Node.js with opossum: which errors should open it, how fast it opens in a test, and when a fallback channel is safe."
 publishedAt: "2026-05-21"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
@@ -11,206 +11,254 @@ keywords:
   - "otp resilience"
   - "sms api circuit breaker"
   - "otp fallback pattern"
-  - "reliable otp"
   - "opossum nodejs circuit breaker"
+  - "circuit breaker half open state"
+  - "opossum errorfilter"
 relatedSlugs:
-  - "multi-region-failover-otp-api"
+  - "sms-otp-email-fallback-architecture"
+  - "idempotency-keys-otp"
+  - "queue-based-otp-delivery-bullmq-redis-india"
   - "otp-monitoring-slos-error-budgets"
-  - "otp-delivery-delay-fix"
 featured: false
+summary: "Wrap each OTP call in a breaker that opens when more than half of the calls in the last 10 seconds fail. Count timeouts, 5xx, 429 and OTP_SEND_FAILED, never a wrong code or a bad number. When the breaker is open nothing was sent, so another channel is safe; after a timeout, an SMS may be on its way."
 ---
 
-Third-party APIs are essential for modern software, but they introduce external failure points into your critical paths. If your SMS OTP gateway goes down or experiences severe routing latency, user login requests will hang. As threads and database connections pile up waiting for the network calls to timeout, your entire backend can crash. This cascade failure is what the Circuit Breaker pattern is designed to prevent.
+A circuit breaker for OTP services stops calling the SMS API once most recent calls have failed, answers at once instead of making each user wait for a timeout, and lets one call through later to see if the service is back. Open it on timeouts, `5xx`, `429` and `OTP_SEND_FAILED`. Never open it on a wrong code or a bad phone number.
 
-In this tutorial, you will learn how to wrap your OTP API calls in a resilient circuit breaker pattern using [Node.js](/blog/send-otp-nodejs) and the `opossum` library. We will configure failure thresholds, set up half-open state testing, and establish automated fallbacks to a secondary channel (such as [voice OTP](/blog/voice-otp-india-developer-guide-when-to-use-build-2026) from a separate voice provider, since StartMessaging does not offer voice) so that your application remains responsive even during external network outages.
+This tutorial builds one in Node.js with the `opossum` library, around the StartMessaging [OTP API](/otp-api), and then breaks the API on purpose to see what happens. The part most examples get wrong is the fallback: after a timeout you do not know whether the SMS went out. Allow about 45 minutes. You need Node.js 22 or newer, which `opossum` 10 requires, and an API key on an account with KYC done.
 
-## Prerequisites
+## What does a circuit breaker change during an OTP outage?
 
-Before beginning this tutorial, ensure you have the following ready:
-- Node.js (version 18 or higher) installed on your system.
-- An application backend (like Express.js or [NestJS](/blog/send-otp-nestjs)) to handle OTP requests.
-- A StartMessaging API key to test external network requests.
-- The `opossum` library installed in your project.
+It turns a long wait into an immediate answer. It does not make the SMS arrive. Without a breaker, every login during an outage waits for the full timeout, plus the retry, before the user learns anything.
 
-You can install the library using npm:
+We sent 10 logins a second to a local stand-in for the API, let it run healthy for 15 seconds, then broke it for 16 seconds. Each call has a 5-second timeout and one retry a second later. That makes 160 logins during the outage.
+
+| How the API failed | Breaker opened after | Logins that waited over 1 second | Answered at once | Longest wait |
+|---|---|---|---|---|
+| Every call answered `503` | 3.6 seconds | 36 | 124 | 1 second |
+| Every call hung | 11.7 seconds | 116 | 44 | 11 seconds |
+
+A service that hangs is worse than one that refuses, because no failure is recorded until the first timeout runs out. That is why the timeout matters more than any breaker setting: halve it and you halve the time to the first signal.
+
+You may not need a breaker at all. It judges a rate, so it needs traffic. With the settings below, a process that sends fewer than about 30 OTPs a minute rarely has the 5 calls in 10 seconds that let it open. At that volume a timeout, one retry and a [fallback to email](/blog/sms-otp-email-fallback-architecture) do the whole job.
+
+## The three states and the settings behind them
+
+A breaker is always closed, open or half-open, and each state decides what happens to the next call. Microsoft's [description of the pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/circuit-breaker) (read on 25 December 2026) names the same three.
+
+| State | What a call does | What moves it on | Setting in this post |
+|---|---|---|---|
+| Closed | Goes to the API, and the result is counted | More than 50% failures among at least 5 calls in 10 seconds | `errorThresholdPercentage`, `volumeThreshold`, `rollingCountTimeout` |
+| Open | Fails at once with `EOPENBREAKER`; the API is not called | 20 seconds pass | `resetTimeout` |
+| Half-open | One call goes through, the rest still fail at once | That call: success closes the breaker, failure opens it again | none |
+
+The window length is the setting to think about. The failure rate covers everything in the window, healthy calls included, so a long window hides the start of an outage. With 30 seconds in place of 10, and at least 10 calls to judge, the same test took 8.1 seconds to open on `503` and 17.7 seconds on a hang.
+
+A breaker is not a retry, and the same Microsoft page says so: a retry expects the next call to work, a breaker expects it to fail. Here they are combined. The retry goes through the breaker, so it counts, and it stops as soon as the breaker is open.
+
+## Which errors should open the breaker?
+
+Only errors that say the service is in trouble. An error that is about one request, such as a mistyped code, means the API is up and answering. If those counted, a busy minute of wrong codes would lock every user out.
+
+A filter on the status code alone is not enough for this API, because one kind of outage arrives as a `400`.
+
+| Answer | Counts toward opening? | Why |
+|---|---|---|
+| Timeout, refused connection, DNS error | Yes | The service cannot be reached |
+| `5xx` | Yes | The service is failing |
+| `429 RATE_LIMIT_EXCEEDED` | Yes | Your servers passed 200 requests in 10 seconds, so stop for a while |
+| `400 OTP_SEND_FAILED` | Yes | The SMS could not be sent; many in a row mean the route is down |
+| `400 RATE_LIMIT_EXCEEDED` | No | One number has had 3 OTPs in 5 minutes |
+| `400 VALIDATION_ERROR` | No | A bad phone number or a malformed code |
+| `400 OTP_INVALID`, `410 OTP_EXPIRED` and the other verify errors | No | The user's code, not the service |
+| `400 INSUFFICIENT_BALANCE`, `401`, `403` | No, but alert someone | Your account cannot send; waiting will not fix it |
+
+Note the third and fifth rows: one error code with two statuses. The meaning of each is in the [SMS OTP API reference](/docs/sms/send-sms), and our runbook on [OTP rate limit errors](/blog/otp-rate-limit-error-fix) covers what to do about them.
+
+## Step 1: wrap the send and verify calls
+
+Create the project, then put the API calls, the error rule and two breakers in one file.
 
 ```bash
+mkdir otp-breaker && cd otp-breaker
+npm init -y && npm pkg set type=module
 npm install opossum
 ```
 
-## Understanding the States of a Circuit Breaker
-
-The circuit breaker pattern mimics electrical circuit breakers. It wraps an asynchronous network function and monitors it for failures. The breaker operates in three main states:
-
-1. **Closed (Normal State):** Traffic flows normally. The breaker monitors the success and failure rates of calls. If the failure rate stays below a specified threshold, the circuit remains closed.
-2. **Open (Tripped State):** If the failure rate exceeds the threshold, the circuit trips. All subsequent calls to the wrapped function fail immediately, bypassing the network call entirely and triggering a fallback option. This gives the failing upstream service time to recover and prevents your application resources from lockup.
-3. **Half-Open (Testing State):** After a cooldown period, the circuit enters the half-open state. It allows a limited number of trial requests to go through. If these requests succeed, the breaker returns to the Closed state. If any fail, it trips back to the Open state.
-
-## Differentiating User Errors vs. System Failures
-
-An essential rule when implementing circuit breakers for authentication is filtering the errors that trip the circuit. If a user enters an incorrect OTP code, the API will return a `400 Bad Request` or `422 Unprocessable Entity` status. These are user input errors, not infrastructure failures. 
-
-If you count user errors as failures, a wave of users mistyping their codes will trip your circuit breaker and lock everyone out of logins. Your circuit breaker must only trip on:
-- Network timeouts or connectivity losses.
-- HTTP `5xx` Server Errors (e.g., 500, 502, 503, 504).
-- System-level rate limits (`429 Too Many Requests`) where the upstream service is overloaded.
-
-## Step-by-Step Implementation of the Breaker
-
-Let's implement a wrapper service in Node.js. The wrapper handles sending OTP codes and verifying them, wrapping the network calls with a circuit breaker configured via `opossum`.
-
-Here is the complete, runnable implementation:
-
 ```javascript
+// otp-breaker.js: Node.js 22 or newer, opossum 10
+import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import CircuitBreaker from 'opossum';
 
-// Mock function representing the actual network call to the StartMessaging API
-async function callOtpApi(phoneNumber) {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 4000); // 4-second timeout limit
+const API = process.env.STARTMESSAGING_API_URL ?? 'https://api.startmessaging.com';
 
-  try {
-    const response = await fetch('https://api.startmessaging.com/otp/send', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': process.env.STARTMESSAGING_API_KEY
-      },
-      body: JSON.stringify({
-        phoneNumber: phoneNumber,
-        templateId: 'YOUR_SMS_TEMPLATE_ID',
-        variables: {
-          otp: '123456', // Generate code locally
-          appName: 'YourApp'
-        }
-      }),
-      signal: controller.signal
-    });
-
-    clearTimeout(timeoutId);
-
-    const data = await response.json();
-
-    if (!response.ok) {
-      // Create a custom error object carrying the HTTP status code
-      const apiError = new Error(data.error?.message || 'API Error');
-      apiError.status = response.status;
-      throw apiError;
-    }
-
-    return data;
-  } catch (error) {
-    clearTimeout(timeoutId);
-    throw error;
+class ApiError extends Error {
+  constructor(status, code) {
+    super(code);
+    this.status = status;
+    this.apiCode = code; // not `code`: opossum and Node.js use error.code for their own errors
   }
 }
 
-// Fallback logic executed when the circuit breaker is open or a call fails
-async function callVoiceOtpFallback(phoneNumber, originalError) {
-  console.warn(`SMS route failed or breaker is open. Falling back to Voice OTP for ${phoneNumber}. Reason: ${originalError.message}`);
-  
-  // StartMessaging does not offer voice OTP. Call a separate voice provider here.
-  // The URL, auth header and body below are placeholders for that provider's API.
-  const response = await fetch(process.env.VOICE_PROVIDER_OTP_URL, {
+async function callApi(path, body, headers = {}) {
+  const response = await fetch(`${API}${path}`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${process.env.VOICE_PROVIDER_API_KEY}`
-    },
-    body: JSON.stringify({
-      to: phoneNumber,
-      code: '123456' // Same code your backend generated for the SMS
-    })
+    headers: { 'Content-Type': 'application/json', 'X-API-Key': process.env.STARTMESSAGING_API_KEY, ...headers },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(5000), // the only timeout: it also closes the connection
   });
-
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(`Fallback channel failed: ${data.error?.message}`);
-  }
-
-  return { ...data, usedFallback: true };
+  const result = await response.json().catch(() => null);
+  if (!response.ok) throw new ApiError(response.status, result?.error?.code ?? `HTTP_${response.status}`);
+  return result.data;
 }
 
-// Circuit Breaker Options Configuration
+/** True when the error says the service is in trouble, not this one request. */
+export function isOutage(error) {
+  if (!(error instanceof ApiError)) return true; // timeout, refused connection, DNS
+  return error.status >= 500 || error.status === 429 || error.apiCode === 'OTP_SEND_FAILED';
+}
+
 const options = {
-  // Trip the breaker if 50% of requests fail within the window
-  errorThresholdPercentage: 50,
-  
-  // Cooldown time: keep the breaker open for 60 seconds before testing recovery
-  resetTimeout: 60000,
-  
-  // Rolling time window to measure failure rates (30 seconds)
-  rollingCountTimeout: 30000,
-  
-  // Divide the rolling window into 10 smaller time buckets
-  rollingCountBuckets: 10,
-  
-  // Minimum number of requests in the window before failure rate calculations trip
-  volumeThreshold: 20,
-  
-  // Filter function: return true if the error should NOT trip the breaker
-  errorFilter: (error) => {
-    // If the error has an HTTP status and it is a 4xx client error (except 429), ignore it
-    if (error.status && error.status >= 400 && error.status < 500 && error.status !== 429) {
-      return true; // Ignore client input validation failures
-    }
-    return false; // Trip on network timeouts, 5xx codes, and 429 rate limits
-  }
+  timeout: false, // fetch has its own timeout above
+  errorThresholdPercentage: 50, // open when more than half of the calls fail...
+  rollingCountTimeout: 10_000, // ...within the last 10 seconds...
+  volumeThreshold: 5, // ...once there are at least 5 calls to judge
+  resetTimeout: 20_000, // stay open for 20 seconds, then let one call through
+  errorFilter: (error) => !isOutage(error), // true means: do not count this one
 };
 
-// Instantiate the Circuit Breaker
-const otpBreaker = new CircuitBreaker(callOtpApi, options);
+// Two breakers: a broken send route must not stop users from verifying.
+export const sendBreaker = new CircuitBreaker(
+  (phoneNumber, key) => callApi('/otp/send', { phoneNumber }, { 'X-Idempotency-Key': key }),
+  { ...options, name: 'otp-send' },
+);
+export const verifyBreaker = new CircuitBreaker(
+  (requestId, otpCode) => callApi('/otp/verify', { requestId, otpCode }),
+  { ...options, name: 'otp-verify' },
+);
 
-// Bind the fallback logic
-otpBreaker.fallback((phoneNumber, originalError) => callVoiceOtpFallback(phoneNumber, originalError));
+for (const breaker of [sendBreaker, verifyBreaker]) {
+  for (const event of ['open', 'halfOpen', 'close']) {
+    breaker.on(event, () => console.warn(`[breaker] ${breaker.name}: ${event}`));
+  }
+}
 
-// Event listener loggers to trace state transitions for telemetry/monitoring
-otpBreaker.on('fire', () => console.log('Circuit breaker fired: calling wrapped function.'));
-otpBreaker.on('reject', () => console.warn('Circuit is OPEN: request rejected immediately, invoking fallback.'));
-otpBreaker.on('open', () => console.error('Circuit breaker has TRIPPED to OPEN.'));
-otpBreaker.on('halfOpen', () => console.log('Circuit breaker entering HALF-OPEN state, probing upstream.'));
-otpBreaker.on('close', () => console.log('Circuit breaker has CLOSED successfully. Upstream recovered.'));
-otpBreaker.on('fallback', (result) => console.log('Fallback executed successfully.'));
-
-export async function sendOtpSecurely(phoneNumber) {
-  try {
-    const result = await otpBreaker.fire(phoneNumber);
-    return result;
-  } catch (error) {
-    console.error('All authentication pathways failed:', error);
-    throw new Error('Verification services are temporarily unavailable. Please try again later.');
+/**
+ * Sends one OTP. Resolves to { outcome, ... }:
+ *   sent         keep requestId for the verify call
+ *   not_sent     nothing went out: another channel is safe at once
+ *   unknown      no answer after a retry: an SMS may be on its way
+ */
+export async function sendOtp(phoneNumber, key = randomUUID()) {
+  let maybeSent = false;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const data = await sendBreaker.fire(phoneNumber, key);
+      return { outcome: 'sent', requestId: data.requestId, messageId: data.messageId };
+    } catch (error) {
+      const open = error.code === 'EOPENBREAKER';
+      // A 429 shares its code with the per-number limit (a 400), so give it its own name.
+      const reason = open ? 'BREAKER_OPEN' : error.status === 429 ? 'API_BUSY' : (error.apiCode ?? 'NO_ANSWER');
+      const answered = error instanceof ApiError && error.status < 500 && error.apiCode !== 'IDEMPOTENCY_IN_PROGRESS';
+      if (!open && !answered) maybeSent = true; // a timeout, a 5xx, or still running
+      if (open || answered || attempt === 2) {
+        return { outcome: maybeSent ? 'unknown' : 'not_sent', reason };
+      }
+      await sleep(1000); // then repeat with the same key: it can never send twice
+    }
   }
 }
 ```
 
-The Node.js code block above wraps our connection-intensive API call in a safe sandbox. We define a 4-second timeout limit on individual network requests to prevent long-hanging connections from eating up memory threads. By filtering out standard `4xx` user input errors using the `errorFilter` hook, we guarantee that only genuine infrastructure breakdowns will trip the safety switch.
+Four decisions in that file are worth copying:
 
-## Testing and Simulating Failure Cases
+- **Two breakers, not one.** Send and verify fail for different reasons. With a shared breaker, a broken SMS route would also stop users who already hold a code.
+- **One timeout.** `opossum` has its own `timeout`, 10 seconds by default. When it fires, the wrapped `fetch` keeps running unless you also abort it. Turning it off and using `AbortSignal.timeout()` leaves one clock, and it closes the connection.
+- **One idempotency key for both attempts.** The retry carries the same `X-Idempotency-Key`, so if the first SMS went out, the API returns that first response and sends nothing new. More on that in [idempotency keys](/blog/idempotency-keys-otp).
+- **Three outcomes, not two.** `sent`, `not_sent` and `unknown`. The next step depends on the difference.
 
-To verify that your circuit breaker works correctly, you can write a test harness that mocks network failures:
+## Step 2: pick the next channel from the outcome
 
-1. **Test Normal Path:** Run 20 successful requests. Verify that the breaker remains in the `closed` state.
-2. **Simulate Outage:** Mock the fetch response to return a `503 Service Unavailable` status. Call the function 25 times. Monitor the logs: after the 20th request (meeting the `volumeThreshold`), the failure rate will exceed 50%, the breaker will trigger an `open` event, and subsequent calls will trigger the `reject` event, diverting immediately to the voice fallback channel.
-3. **Simulate Cooldown:** Wait for 60 seconds (matching the `resetTimeout`). Trigger another call. Verify that the breaker fires a `halfOpen` event, attempts a single probe call, and resets to `closed` if the endpoint returns a valid response.
+A fallback is safe at once when the outcome is `not_sent`. After `unknown`, an SMS may still arrive, so the second channel has to replace the first code and not add another.
 
-Tracing these state changes with logging events allows you to wire the breaker directly to your monitoring dashboards (like Prometheus or Datadog) to alert operations teams if the system stays open for too long.
+`opossum` has a `fallback()` method, and it looks like the natural place for this. Its README says the function runs "in the event of failure", which means on every failed call, not only when the breaker is open. We tried it with a call whose SMS went out and whose answer was lost: the breaker stayed closed, the fallback ran, and the user would have received two codes. So the code above does not use it, and the decision sits in your login code:
+
+```javascript
+// login.js: what the send route does with each outcome
+import { sendOtp } from './otp-breaker.js';
+
+// The user has to fix these or wait. Another channel must not be a way round them.
+const USER_REASONS = ['VALIDATION_ERROR', 'RATE_LIMIT_EXCEEDED'];
+// Your account cannot send. The breaker stays closed, so nothing else will tell you.
+const ACCOUNT_REASONS = ['INSUFFICIENT_BALANCE', 'UNAUTHORIZED', 'FORBIDDEN'];
+
+export async function startLogin(account, { sendEmailCode, alertTeam }) {
+  const sms = await sendOtp(account.phoneNumber);
+  if (sms.outcome === 'sent') return { channel: 'sms', requestId: sms.requestId };
+
+  if (USER_REASONS.includes(sms.reason)) return { channel: 'none', reason: sms.reason };
+  if (ACCOUNT_REASONS.includes(sms.reason)) alertTeam(`OTP account problem: ${sms.reason}`);
+
+  // Email carries a new code. From here on, only that code is accepted, so an SMS
+  // that still arrives after an "unknown" outcome cannot sign anyone in.
+  await sendEmailCode(account.email);
+  return { channel: 'email' };
+}
+```
+
+| Outcome | Did an SMS go out? | What the user should see |
+|---|---|---|
+| `sent` | Yes, handed to the operator | The code screen |
+| `not_sent`, breaker open or a refusal | No | A code by email, at once |
+| `unknown` | Perhaps | A code by email that replaces the SMS code |
+| `not_sent`, with `VALIDATION_ERROR` or `RATE_LIMIT_EXCEEDED` | No | "Check the number" or "wait 5 minutes" |
+
+Do not send the second attempt through another SMS provider after `unknown`. The user may get two SMS with two different codes, and you may pay for both. If you run more than one provider, our guide to an [SMS provider abstraction layer](/blog/sms-api-abstraction-layer-multiple-providers) sets out when a switch is safe. `sendEmailCode` stands for your own mail code; StartMessaging's SMS OTP API sends SMS only.
+
+If verification also has to survive an outage, send your own 4 to 6 digit code as `variables.otp` and check it in your own backend. A code that the API generated can only be checked by the API.
+
+When the verify breaker is open, keep the user on the code screen and say that codes cannot be checked right now. Do not send a new code: the one in hand is still good for its 5 minutes.
+
+## Test it by breaking the API
+
+Point `STARTMESSAGING_API_URL` at a local stub and make the stub fail in each way the table above lists. Log the `open`, `halfOpen` and `close` events while you do it, because they are the same events you will alert on.
+
+On 25 December 2026 we ran both files on Node.js 26.4.0 with `opossum` 10.0.0 against a stub that answers in the shapes of the API reference. Nothing was sent to the live API.
+
+| Test | Result |
+|---|---|
+| 30 sends to a malformed number | Breaker stayed closed |
+| 30 wrong codes on verify | Breaker stayed closed |
+| 30 sends, one after another, answered `OTP_SEND_FAILED` | Opened; 5 reached the API |
+| The SMS went out but the answer was lost | Retry after 6 seconds returned `sent`; 1 SMS |
+| A send while the breaker was open | Answered in under 1 millisecond, no API call |
+| 10 sends at once when half-open, API still down | 1 API call, breaker opened again |
+| 10 sends at once when half-open, API recovered | 1 sent, breaker closed; the other 9 were refused |
+| An empty wallet | Breaker stayed closed, the alert fired, email used |
+
+The seventh row surprises people. When the breaker half-opens, one user's login is the probe, and others that arrive in the same instant still get the fallback. That is the design, since a service that has just come back should not be hit by the whole backlog.
+
+In production, send the `open` event to whoever is on call, and count the logins that used the fallback. A breaker that opens quietly hides an outage. [Monitoring OTP health](/blog/otp-monitoring-slos-error-budgets) covers which numbers to watch.
 
 ## Frequently Asked Questions
 
-**Q: Why should we use a circuit breaker instead of just retrying the network call?**
+**Q: Should I use a circuit breaker or just retry the OTP request?**
 
-A: When an upstream API is failing or overloaded, immediately retrying requests increases the burden on the system, making it harder to recover. This is known as a retry storm. A circuit breaker fails fast and stops calling the service, allowing it to recover while providing a fallback option to protect your app's performance.
+A: Use both. Retry once with the same idempotency key, which covers a single lost answer. The breaker covers the case where most calls fail, when more retries only add waiting and load. Send the retry through the breaker so that it stops when the breaker opens.
 
-**Q: What is a safe rolling window volume threshold for production apps?**
+**Q: What threshold should an OTP circuit breaker use?**
 
-A: The volume threshold prevents the circuit from tripping prematurely on low traffic (e.g., if the very first request fails, that is a 100% failure rate but not a systemic outage). For production environments, a threshold of 20 to 50 requests over a 10-second window is recommended to verify failure rates before tripping.
+A: Start with more than 50% failures among at least 5 calls in 10 seconds, and 20 seconds open. These are starting values, not measurements of your traffic. Lengthen the window if it opens on noise, and shorten the request timeout if it opens too late.
 
-**Q: Should circuit breaker state metrics be stored globally in Redis?**
+**Q: Should the breaker state be shared between servers through Redis?**
 
-A: While you can sync circuit breaker states across microservices using shared datastores like Redis, in-memory state tracking is usually faster and simpler. In a clustered setup, letting each node track its own circuit breaker state reduces internal network calls and handles failures gracefully on a per-node basis.
+A: Usually not. Each process sees its own failures within seconds, and local state keeps working when Redis is the thing that is down. The cost is that each process needs enough traffic to judge, and each sends its own probe when it half-opens.
 
-**Q: How do we track verification statistics when fallback is triggered?**
+**Q: Can I fall back to another SMS provider when the breaker is open?**
 
-A: The callback function should return a distinct parameter (like `usedFallback: true`) so your telemetry layers can record how many OTP validations are coming from the main channel vs the fallback channels. This helps you track performance issues before they escalate.
+A: Yes, because an open breaker means that this request was never sent. After a timeout it is different: the first SMS may still arrive. In that case repeat the request with the same key, and only then move to a channel whose code replaces the first one.
 
-By implementing this circuit breaker pattern, you ensure that external network problems never compromise your application's uptime. For reliable transactional delivery, consider integrating your endpoints with StartMessaging's [resilient OTP gateway](/otp-api), built to support high-scale authentication flows natively.
+---
+
+Add the breaker around your send call, then stop the stub and watch the log. For sends that should wait out an outage instead of failing over, see [queue-based OTP delivery](/blog/queue-based-otp-delivery-bullmq-redis-india), or [create a StartMessaging account](https://app.startmessaging.com/register) to get a key. A delivered OTP costs [₹0.25](/pricing) and a failed one is not charged.

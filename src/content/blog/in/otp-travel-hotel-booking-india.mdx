@@ -1,8 +1,8 @@
 ---
-title: "OTP for Travel and Hotel Booking Apps in India (2026)"
-description: "How travel and hotel booking apps in India use OTP for sign-up, payment authentication, booking confirmation and check-in, with patterns, pitfalls and code."
+title: "OTP for Travel and Hotel Booking Apps in India (2027)"
+description: "OTP for travel and hotel booking apps in India: login, booking changes and kiosk check-in, how to handle foreign guests and roaming, and the cost per booking."
 publishedAt: "2026-04-29"
-updatedAt: "2026-06-22"
+updatedAt: "2026-12-25"
 category: use-cases
 country: "in"
 author: "StartMessaging Team"
@@ -16,100 +16,133 @@ keywords:
 relatedSlugs:
   - "otp-event-ticketing-india"
   - "otp-food-delivery-logistics"
+  - "international-otp-not-delivering"
   - "otp-ecommerce-india"
-  - "send-otp-nodejs"
-  - "otp-verification-flow"
 featured: false
+summary: "A travel or hotel app in India needs an SMS OTP at three points: when a booking is made or looked up, before a change, cancellation or refund, and at a self-service check-in kiosk. Our SMS reaches +91 numbers only, so foreign guests need email or WhatsApp. OTP costs roughly ₹0.40 to ₹0.90 a booking on our assumptions."
 ---
 
-Indian travel and hospitality apps live on SMS OTP. From the first signup at a discount fare to the chauffeur drop-OTP at the hotel parking, OTP traffic peaks at multiple stages of the booking funnel. Getting it right materially shifts conversion — a 5-second OTP delivery on a flash-sale page keeps the user in the purchase flow, while a 30-second delay sends them to a competitor tab. Getting it wrong burns money in undelivered messages and lost bookings. This guide covers the complete OTP lifecycle in a travel app, with volume estimates, cost models, and the pitfalls that catch teams during peak-traffic events.
+A travel or hotel booking app in India needs its own OTP at three points: when someone books or looks up a booking, before a change, cancellation or refund, and at a self-service check-in kiosk. Each delivered SMS code costs ₹0.25. Foreign guests need another channel, because our SMS goes to Indian `+91` numbers only.
 
-## Why Travel Apps Lean So Hard on OTP
+This playbook is for teams building flight, hotel, bus and holiday apps. It covers each flow, the two groups an SMS often misses (foreign guests and Indians abroad), what a hotel must record that no OTP replaces, and the cost per booking. The examples use the StartMessaging [OTP API](/otp-api).
 
-Travel apps use more OTP touchpoints per transaction than almost any other Indian app category. The reasons are structural:
+## Which OTPs does a travel or hotel app need?
 
-- **One-shot bookings.** Most users buy a flight or hotel night through your app once or a few times a year. They will not memorise a password, and they will not install an authenticator app for a service they use infrequently. Phone number + OTP is the only practical auth mechanism for infrequent users.
-- **RBI-mandated 2FA on payments.** Card-not-present transactions in India require Additional Factor Authentication. The payment OTP is issued by the user's bank (not your OTP provider), but your redirect flow must handle the bank's OTP page cleanly — a broken redirect or iframe issue means a dropped transaction. See our [RBI AFA guide](/blog/rbi-afa-guidelines-otp-2026).
-- **Trust-building through confirmation SMS.** The booking confirmation SMS doubles as proof of purchase the user can show at the hotel front desk, the airport check-in counter, or the cab driver. It is a receipt and a trust signal — users expect it within seconds of payment.
-- **Operational handoff at each stage.** Hotel check-in OTP (self-service kiosks), ride pickup OTP (driver verification), luggage-locker OTP (airport storage), and delivery OTP (in-room dining) all chain off the original booking. Each handoff is a separate SMS send.
+Three are yours to send. The rest of the messages in a trip are either the bank's code or not an OTP at all.
 
-## OTP Flows Across the Booking Journey
+| Moment | Trigger | Who sends it | Why |
+|---|---|---|---|
+| Booking or lookup | A mobile number is entered at checkout or on "Manage booking" | You | Ties the booking to a number that works |
+| Change, cancellation, refund | The traveller asks to alter a paid booking | You | Stops someone who only knows the booking reference |
+| Kiosk check-in | The guest enters the reference at an unstaffed desk | You | Shows that the lead guest's phone is there |
+| Payment | Card, UPI or net banking | The bank or wallet | Not your code |
+| Cab or airport pickup | Driver meets passenger | Your two apps | Show the code in the passenger's app; no SMS needed |
+| Booking confirmation, gate change, reminder | After payment and before travel | You, on another channel | A notification and not an OTP |
 
-A typical travel booking involves 4–6 OTP/SMS touchpoints per transaction:
+Every code sent through our API is the same SMS: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." It names no hotel, flight or reference, so the screen has to say which booking the code is for.
 
-- **Sign-up / login OTP.** Phone-first authentication with `/otp/send` + `/otp/verify`. The user enters their number, receives a 6-digit code, and enters it. This is the most conversion-sensitive OTP — any delay here loses the user before they even see the search results.
-- **Payment OTP.** Issued by the issuing bank (Visa/Mastercard OTP page, UPI PIN, or net-banking OTP). Your app redirects to the payment gateway, which handles the bank's OTP flow. Your responsibility is ensuring the redirect back to your app works cleanly — a broken return URL means the user paid but does not see a confirmation.
-- **Booking confirmation SMS.** Transactional SMS sent immediately after payment success. Contains PNR or booking ID, hotel name, check-in date, and a support helpline number. This is the most visible SMS — users screenshot it and share it.
-- **Pre-trip reminder SMS.** Sent 24 hours before departure with gate/platform/bus stand details. This is a service-explicit message, not an OTP, but uses the same SMS infrastructure.
-- **Check-in OTP.** For self-check-in hotels, the user receives an OTP at the property as proof of arrival. Some hotel chains use this instead of physical key cards.
-- **Drop-off / handoff OTP.** Ride drop-off verification, luggage retrieval, or in-room service delivery — each triggers a short OTP to confirm the handoff.
+The self-serve API sends OTPs only. Confirmations and reminders need a message that can carry a reference, a date and a PDF: use email, or a WhatsApp utility template from your own WhatsApp Business Account through the [WhatsApp API](/whatsapp). Other SMS types, on your own DLT header and templates, are available on request.
 
-Each touchpoint is a separate SMS send with its own DLT template, delivery timing, and failure mode. The total SMS cost per completed booking is 4–6 × ₹0.25 = ₹1.00–₹1.50.
+## Booking, lookup and changes: people who book twice a year
 
-## Cost Model and Burst Traffic Planning
+Skip the password, and ask for the code at checkout and not at search. Most travellers use an app a few times a year, so they will not remember a password, and a code before the first fare is shown is a code sent to someone who was only comparing prices.
 
-Travel traffic is among the most bursty in Indian e-commerce. You cannot plan for average volume — you must plan for peak.
+**At checkout.** Verify the number just before payment. A wrong number here means the traveller never hears about a gate change. The code lasts 5 minutes and allows 3 tries.
 
-**Burst events and volume multipliers:**
+**On "Manage booking".** A booking reference is printed on tickets, forwarded in family groups and photographed at airports, so it is not a secret. Let the reference and surname show the itinerary at most. Ask for a code to the number on the booking before showing passport details, phone numbers or a cancel button.
 
-- **Long-weekend sales (Republic Day, Independence Day, Diwali):** 5–10× normal OTP volume. Flash sales with time-limited fares drive simultaneous signup and booking attempts.
-- **Festival travel (Durga Puja, Pongal, Christmas/New Year):** 3–5× sustained over 48–72 hours. Volume is high but spread over more hours than a flash sale.
-- **IPL travel spikes:** Match-day travel to host cities creates localised OTP spikes. Hyderabad, Ahmedabad, and Chennai see 2–3× normal volume on match weekends.
-- **Bengaluru-Goa Friday spike:** A predictable weekly pattern — Friday afternoon flight bookings from Bengaluru spike every week, peaking during long weekends.
+**On a change or refund.** Send a fresh code even inside a signed-in session when the request cancels a paid booking or moves a refund to a new account. Send it to the number already on the booking, never to one typed in the same form.
 
-**Cost planning for a mid-size travel app (1 million monthly active users):**
+Two cases need a rule before launch.
 
-- Normal daily OTP volume: ~50,000 (login) + ~20,000 (booking confirmations) = 70,000 SMS/day
-- Peak day volume: 350,000–700,000 SMS/day
-- Monthly average: ~2.5 million SMS
-- Monthly cost at ₹0.25: ~₹6.25 lakh
+- **The booker is not the traveller.** A parent, an assistant or an agent often books. Store the booker's number and the lead traveller's number as separate fields, and decide which one can cancel.
+- **The number has changed.** Offer the verified email as the second route. If neither works, a person has to check documents.
 
-To handle bursts without delivery degradation:
+## Hotel check-in: what the code proves, and what it does not
 
-- Use a provider with elastic capacity and no per-day volume caps. [StartMessaging](/otp-api) has no monthly minimums and scales with your traffic, so you are not locked into a contract that cannot handle sale-day spikes.
-- Top up your SMS wallet balance ahead of major sale events. Running out of credits mid-sale is the most preventable OTP failure mode.
-- Aggressively rate-limit per-phone to defend against bots. Flash sales attract OTP pumping attacks — bots hit your signup endpoint with thousands of random numbers during high-traffic windows. See our [SMS pumping prevention guide](/blog/sms-pumping-fraud-india-otp-detection-prevention).
+A code at a self-service kiosk shows that the lead guest's phone is in the lobby. It does not identify the guest, so it can release a room key only after your ID step is done.
 
-## India Compliance: RBI, IRDAI, DLT
+The flow suits the fixed SMS well, because the guest types the code into the kiosk and tells nobody. The guest enters the booking reference, the kiosk asks for a code to the number on the booking, and the guest has 5 minutes to enter it. At a staffed desk the code adds nothing: the staff are looking at the ID already.
 
-Travel apps touch multiple regulatory frameworks:
+**Foreign guests need a record that no OTP replaces.** Rule 17 of the Immigration and Foreigners Rules, 2025 (G.S.R. 596(E), [in force since 1 September 2025](https://www.thc.nic.in/Central%20Governmental%20Rules/Immigration%20and%20Foreigners%20Rules,%202025..pdf)) puts two duties on every "keeper of accommodation", a term that includes home stays, hostels and rented accommodation.
 
-- **Card payment OTPs** follow RBI's AFA framework — the bank issues the payment OTP, but your redirect flow must handle it cleanly. See our [RBI Authentication Directions guide](/blog/rbi-authentication-directions-2025-developer-guide).
-- **Travel insurance OTPs** within the booking flow trigger IRDAI obligations. If your app bundles travel insurance, the insurance sign-up OTP and policy-issuance SMS are separate from the booking OTP and must follow IRDAI's audit requirements.
-- **All SMS** (signup OTP, booking confirmation, pre-trip reminder) must use DLT-approved templates with the correct sender ID and PE-ID. Template variables must accommodate varying hotel names, flight numbers, and prices — register templates with appropriately sized variable fields.
+1. **Record and signature.** Every foreigner, including an Overseas Citizen of India cardholder, gives the required particulars and signs on arrival and departure. The keeper maintains this electronically for at least one year.
+2. **Form III within 24 hours.** The keeper sends the completed form to the Registration Officer through the designated portal or app "as soon as may be but not beyond twenty-four hours" after arrival. Departure details follow the same limit.
 
-[StartMessaging](/dlt-free-otp) handles DLT registration, template management, and PE-ID renewal on your behalf. No template approvals to manage, no sender-ID renewals to track.
+We read the rules on 25 December 2026, in the copy on the Tripura High Court's site, with the [amendment of 1 June 2026](https://egazette.gov.in/WriteReadData/2026/273046.pdf), which leaves rule 17 as it was. Build these fields into the kiosk, or send foreign guests to the desk. This is informational content, not legal advice.
 
-## Production Patterns
+## Foreign guests and Indians abroad: which channel?
 
-- **Auto-fill OTP via Android SMS Retriever and iOS autofill.** Reduces user friction on mobile. The OTP code is detected automatically, and the user taps to fill — no manual typing. See our [OTP auto-fill guide](/blog/otp-autofill-android-ios-sms-retriever).
-- **Voice OTP fallback.** If SMS does not arrive in 30 seconds, offer voice OTP. International travellers roaming abroad may have SMS delivery blocked while voice calls work on their hotel Wi-Fi calling.
-- **Idempotency keys per booking attempt.** Make sure your idempotency key is per-booking-attempt, not per-user. A user who retries a failed booking should get a fresh OTP send, not a duplicate.
-- **WhatsApp parallel delivery.** Many travel apps now send booking confirmation on both SMS and WhatsApp. WhatsApp delivery is faster and richer (supports images, maps, boarding passes), but SMS remains the regulatory-compliant channel for DLT purposes.
+Choose the channel from the country code before you send, not after a failure. Our API answers a number outside `+91` with `400 VALIDATION_ERROR`, and nothing goes out.
 
-## Common Pitfalls
+| Traveller | What happens to an SMS code | What to offer |
+|---|---|---|
+| Indian number, in India | Normal case | SMS |
+| Indian number, abroad | Arrives only if the SIM is in the phone with international roaming switched on | WhatsApp or email beside the SMS button |
+| Foreign number, in India | Our API refuses it | WhatsApp or email |
+| Foreign guest who bought an Indian SIM on arrival | The booking still holds the foreign number | Let them verify by email, then add the new number |
 
-- **OTP pumping during flash sales.** Bots hit the signup endpoint with random phone numbers during high-traffic windows, generating thousands of fraudulent OTP sends. Implement rate limiting (1 OTP per phone per 60 seconds) and CAPTCHA on the signup form during sale events.
-- **Wrong DLT category.** Booking confirmation SMS must be sent under the transactional DLT category. If your system accidentally routes confirmation SMS through a promotional batch job, the operator may block it or delay delivery.
-- **OTP in wrong language locale.** Indian travellers expect English-language OTPs even when using regional-language UIs. If your localisation system translates the OTP message into Hindi or Tamil, the OTP template may not match the DLT-registered English template — causing scrubber rejection.
-- **Hardcoded 10-minute expiry for international travellers.** Users booking from different time zones may experience delays due to network latency or SMS routing. Consider a 15-minute expiry window for OTP codes, or offer a "resend" button after 60 seconds.
+- **Email** works for every guest and is the safest default for foreign bookings. The [email fallback guide](/blog/sms-otp-email-fallback-architecture) covers sending one code on two channels.
+- **WhatsApp** needs the guest to use it. You send an [authentication template](/whatsapp/authentication) from your own WhatsApp Business Account, and Meta bills that message to you directly.
+- **Neither one is automatic.** Our SMS and WhatsApp APIs are separate products and do not switch between each other. We have no voice call either. Your code picks the channel.
+
+Put a country selector on the phone field with India as the default, and store numbers in full international format. For the Indian traveller whose code never lands in Dubai, the [international OTP runbook](/blog/international-otp-not-delivering) lists the causes in order.
+
+## Payment and insurance: whose rules apply?
+
+The payment code belongs to the traveller's bank or wallet. RBI's [Directions of 25 September 2025](https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=12898), read on 25 December 2026, require two distinct factors for every domestic digital payment unless it is exempted, and place the responsibility on the issuer.
+
+One exemption is written for this industry. Annexure-1 lists "Travel bookings, including Global Distribution System / IATA, through commercial / corporate cards". So a corporate travel desk may see card payments go through with no OTP step, and your checkout must not assume that one always appears. The [RBI Authentication Directions guide](/blog/rbi-authentication-directions-2025-developer-guide) reads the text paragraph by paragraph.
+
+If you sell travel insurance in the same checkout, the insurer's consent and verification steps are separate from your booking code. Ask the insurer which ones it needs from you before you design the page.
+
+## What does OTP cost per booking?
+
+Between ₹0.40 and ₹0.90 a booking on the assumptions below, and the login design makes the difference. Say an app takes 10,000 bookings a month, 2,000 of them are changed or cancelled, and 4,000 guests use a kiosk.
+
+| Code | Code at every login (3 per booking) | Code only at checkout |
+|---|---|---|
+| Login or checkout | 30,000 | 10,000 |
+| Change or cancel | 2,000 | 2,000 |
+| Kiosk check-in | 4,000 | 4,000 |
+| **OTPs a month** | **36,000** | **16,000** |
+| **Cost at ₹0.25** | **₹9,000** | **₹4,000** |
+| **Per booking** | **₹0.90** | **₹0.40** |
+
+The volumes are ours for the sum, so use your own. A code is charged only when the operator confirms delivery, and verifying is free. Razorpay's fee, 2% plus GST on that fee or about ₹24 on ₹1,000, is added when you top up the prepaid wallet, and nothing else is added at checkout. The [pricing page](/pricing) has the current figures.
+
+## Fare sales, setup order and what to measure
+
+A fare sale is where the request limits bite: 200 requests in 10 seconds on send and on verify, and 1,200 requests a minute per IP across all endpoints. Say 12,000 people sign in during the first 5 minutes. With a send and a verify each, that is 24,000 requests, or 4,800 a minute, four times the limit.
+
+Asking for the code at checkout spreads those requests out, because people reach payment at different times. Queue what remains, honour `Retry-After` on a `429`, and ask for a higher limit before the sale, which our [limits page](/limits) says is available on request. Cap sends per device and per IP on your own side too. The same peak is worse for concerts and matches, covered in [OTP for event ticketing](/blog/otp-event-ticketing-india).
+
+1. Finish KYC and mobile verification. Approval usually takes 1 to 2 business days, and the API answers `403` until then.
+2. Build the checkout code, with the country selector and the email route from the first day.
+3. Add the "Manage booking" check and the code before a cancellation or refund.
+4. Move confirmations and reminders to email and WhatsApp.
+5. Add the kiosk code last, together with the ID and foreign-guest steps.
+
+Measure the share of codes by channel, the share of SMS that ends `failed` in `GET /messages/:id` (there are no delivery webhooks on the SMS API, so poll), codes sent per completed booking, and cancellations refused at the code step. If your app holds wallet balances or sells on credit, read [OTP for fintech](/blog/otp-fintech-india) as well.
 
 ## Frequently Asked Questions
 
-**Q: How many SMS does a typical travel booking generate?**
+**Q: Can I send an OTP to a foreign guest's mobile number?**
 
-A: 4–6 SMS per completed booking: login OTP, booking confirmation, pre-trip reminder, check-in OTP, and potentially a drop-off verification. At ₹0.25 per SMS with [StartMessaging](/otp-api), the total SMS cost per booking is ₹1.00–₹1.50.
+A: Not by SMS through our API, which accepts Indian `+91` mobile numbers only and answers others with `400 VALIDATION_ERROR`. Send the code by email, or by a WhatsApp authentication template from your own WhatsApp Business Account if the guest uses WhatsApp.
 
-**Q: How do I handle OTP delivery during flash sales?**
+**Q: Can the booking confirmation go out through the OTP API?**
 
-A: Use a provider with elastic capacity (no per-day volume caps), top up your SMS wallet before the sale, and implement per-phone rate limiting to block pumping bots. Monitor delivery rates in real time so your operations team can detect degradation before users report it.
+A: No. The self-serve API sends one fixed OTP message, with no reference, date or hotel name. Use email or a WhatsApp utility template for confirmations and reminders. Other SMS types on your own DLT header and templates are available on request.
 
-**Q: Does the booking confirmation SMS need DLT registration?**
+**Q: Does an OTP at check-in replace the guest's ID?**
 
-A: Yes. All SMS sent through Indian telecom operators — including booking confirmations, pre-trip reminders, and check-in OTPs — require DLT template registration with the correct sender ID and PE-ID. [StartMessaging](/dlt-free-otp) handles DLT on your behalf.
+A: No. It shows that the lead guest's phone is present. For foreign guests, rule 17 of the Immigration and Foreigners Rules, 2025 also requires signed particulars kept electronically for at least one year, and Form III sent within twenty-four hours of arrival.
 
-**Q: Should I send booking confirmations via WhatsApp instead of SMS?**
+**Q: How many OTPs does one booking use?**
 
-A: Send both. WhatsApp is faster, richer, and supports boarding passes and maps. But SMS is the DLT-compliant channel and works on feature phones and phones without WhatsApp. Dual-channel ensures every user gets the confirmation regardless of their device or app installation.
+A: From about 1.6 to 3.6 in our worked example, depending on whether you ask for a code at every login or only at checkout. At ₹0.25 per delivered code, that is ₹0.40 to ₹0.90 a booking. The bank's payment code is not part of that count.
 
-Building or scaling a travel app? [StartMessaging](https://app.startmessaging.com/register) handles bursty sale-day traffic without monthly minimums and absorbs DLT compliance so you can launch the same day — ₹0.25 per OTP.
+---
+
+Put the code at checkout, add an email route for foreign numbers, and protect cancellations next. For the SMS part, [create a StartMessaging account](https://app.startmessaging.com/register) and start the KYC before your next sale.

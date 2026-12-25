@@ -1,77 +1,183 @@
 ---
-title: "Monitoring OTP Health: SLOs, Error Budgets, and Alerts"
-description: "Define SLOs and error budgets for OTP send and verify paths, and monitor TRAI-compliant transactional SMS health, not just API uptime, through peak traffic."
+title: "Monitoring OTP Health: SLOs, Error Budgets and Alerts"
+description: "Set an OTP SLO from your own numbers: what counts as a good OTP, the error budget in codes, why the usual burn-rate alert fails here and a tested SQL alert."
 publishedAt: "2026-04-18"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: business
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "OTP API monitoring"
-  - "SMS OTP SLO"
-  - "error budget OTP"
-  - "on-call OTP alerts"
-  - "verification success rate"
-  - "OTP metrics dashboard"
-  - "TRAI SMS OTP reliability"
-  - "DLT SMS delivery monitoring"
-  - "transactional SMS SLA India"
-  - "bulk SMS OTP observability"
-  - "SMS gateway uptime OTP"
+  - "otp monitoring"
+  - "otp slo"
+  - "sms otp monitoring"
+  - "error budget otp"
+  - "otp alerts"
+  - "otp success rate monitoring"
+  - "sms delivery monitoring"
+  - "burn rate alert"
 relatedSlugs:
-  - "phone-verification-at-scale-best-practices"
-  - "otp-delivery-status-polling-vs-webhooks"
   - "otp-delivery-rates-india"
+  - "webhooks-otp-delivery-status-guide"
+  - "otp-outage-postmortem-template"
+  - "circuit-breaker-pattern-otp-services"
 featured: false
+summary: "Judge OTP health by one figure: the share of requested codes that reach the phone within 60 seconds. Set the target just below your own normal month, count the allowed failures as an error budget, and page someone when 10 of the last 50 codes fail. Add a separate alert for a wallet that is running low."
 ---
 
+To monitor OTP health, track one figure above all others: the share of codes your users asked for that reached the phone within 60 seconds. Set the target a little below your own normal month. The gap between the target and 100% is your error budget. Page somebody when 10 of the last 50 codes failed, whatever the clock says.
 
-[Phone verification at scale](/blog/phone-verification-at-scale-best-practices) 
-        discussed architecture. This post focuses on **operational
-        metrics**: what to measure, how to alert, and how to tie OTP
-        reliability to product decisions—without repeating the same
-        paragraphs as our 
-        [deliverability checklist](/blog/otp-sms-deliverability-checklist)
-        , which is about message content and templates.
+This guide is for the team that owns login on an [OTP API](/otp-api) and has no agreed answer to "is it broken?". It turns that question into a target, a budget you can count in codes, and two alerts, with SQL that we ran. How to collect the delivery status is a separate job, covered in [tracking OTP delivery status](/blog/webhooks-otp-delivery-status-guide).
 
+## What counts as a good OTP?
 
-## Beyond Generic API Uptime
+A good OTP is one the user could use: asked for, sent, and on the phone within 60 seconds. Google's [SRE Workbook](https://sre.google/workbook/implementing-slos/) (read on 25 December 2026) defines the measure as "the number of good events divided by the total number of events". So the first job is to agree on what goes into each number.
 
-Your API gateway can return 200 while users still fail login because SMS
-        never arrived or verification timed out. Track *end-to-end* 
-        outcomes: request OTP → user submits code → verify succeeds, segmented
-        by region and client version.
+Server uptime is not enough. Your login page can answer every request while no SMS arrives. Count from the moment the user pressed Send:
 
+| What happened | Count it as | Why |
+|---|---|---|
+| Delivered within 60 seconds | Good | The user can log in |
+| Delivered later than that | Bad | By then the user may have pressed Resend or left |
+| `failed`, or no final status | Bad | No code, whatever the reason |
+| Your call timed out, or got `429`, `401` or `403` | Bad | Your side broke, and the user saw it |
+| `INSUFFICIENT_BALANCE` | Bad | The wallet is empty, so every login fails |
+| `VALIDATION_ERROR` | Leave out | A mistyped number, and the user can fix it |
+| `400 RATE_LIMIT_EXCEEDED` | Leave out | One number asked for a fourth code in 5 minutes |
 
-## Golden Signals for OTP
+A phone that is switched off lands in the "bad" rows, and it should stay there. You cannot tell it from a route problem in the first minutes, and your target will allow for it, because a normal month already includes such phones.
 
-Useful starting points: send acceptance rate from your provider,
-        latency from send click to SMS received (sampled with user consent or
-        instrumentation), verify success rate, and cost per successful
-        verification. If you poll status, include 
-        [delivery state](/blog/otp-delivery-status-polling-vs-webhooks) 
-        in analytics.
+Keep a second figure beside this one: codes entered correctly divided by codes asked for. It also drops when people cannot find the SMS or when a script asks for codes it will never enter. It is a good early sign, but a poor target, because users who change their mind also lower it.
 
+## How do you choose the target?
 
-## Error Budgets and Product Tradeoffs
+Measure four normal weeks, then set the target a little below the result. Do not copy a number from a vendor's page, ours included. Rates depend on the formula and on whose numbers you send to, as our post on [OTP delivery rates in India](/blog/otp-delivery-rates-india) shows.
 
-If verify success drops below SLO for a week, freeze new auth features
-        and invest in carrier diagnostics or UX copy. Error budgets turn
-        reliability into a shared product decision, not only an on-call
-        problem.
+Say a normal month gives 96% good. A target of 99% would be broken from the first day, and everyone would learn to ignore it. A target of 95% leaves room for normal bad days and still notices a real change.
 
+The error budget is what the target allows. For 28,000 codes in four weeks at a 95% target, it is 5% of 28,000 = 1,400 codes. That number is easier to discuss than a percentage. At this volume, 1,000 codes a day, a total outage of one hour spends about 42 codes and a full day spends 1,000 of the 1,400.
 
-## How This Extends Scale Guidance
+This query reads both from a log with one row for each code a user asked for:
 
-Indian peak hours and festivals can spike OTP volume— 
-        [delivery benchmarks](/blog/otp-delivery-rates-india) 
-        help set realistic targets. Pair monitoring with 
-        [cost visibility](/pricing) 
-        so engineering and finance agree when to optimize code versus when to
-        negotiate volume.
+```sql
+-- report.sql: the last 28 days against a target of 95%, one row per OTP a user asked for.
+WITH judged AS (
+  SELECT send_error,
+         delivered_at IS NOT NULL AND delivered_at - asked_at <= interval '60 seconds' AS good
+  FROM otp_log
+  WHERE asked_at >= now() - interval '28 days'
+    AND asked_at <  now() - interval '2 minutes'          -- the newest rows are not final yet
+    AND send_error IS DISTINCT FROM 'VALIDATION_ERROR'    -- a mistyped number
+    AND send_error IS DISTINCT FROM 'NUMBER_LIMIT'        -- 400 RATE_LIMIT_EXCEEDED: 3 codes in 5 minutes
+)
+SELECT count(*)                                             AS asked,
+       round(100.0 * avg(good::int), 2)                     AS good_pct,
+       round(count(*) * 0.05)                               AS budget,
+       count(*) FILTER (WHERE NOT good)                     AS spent,
+       count(*) FILTER (WHERE send_error IS NOT NULL)       AS spent_before_sending,
+       round(100.0 * count(*) FILTER (WHERE NOT good) / nullif(count(*) * 0.05, 0)) AS budget_used_pct
+FROM judged;
+```
 
+We ran it on PostgreSQL 16.14 on 25 December 2026, on 28,400 rows that we generated. It returned:
 
-## FAQ
+```text
+ asked | good_pct | budget | spent | spent_before_sending | budget_used_pct
+-------+----------+--------+-------+----------------------+-----------------
+ 28000 |    95.93 |   1400 |  1140 |                  240 |              81
+```
 
-See FAQ above.
+The column to read twice is `spent_before_sending`. Those 240 codes failed before an SMS existed, from timeouts, limits or an empty wallet. They are yours to fix. The other 900 were lost or late after the send. The last section uses that split to decide what to do.
 
+The table behind it has four columns: `message_id`, `asked_at`, `send_error` and `delivered_at`. The last comes from `deliveredAt` in `GET /messages/:id`, because the SMS API has no delivery webhooks.
+
+## Why does the usual burn-rate alert fail for OTPs?
+
+Because it was made for targets like 99.9%, and an OTP target is lower. Burn rate, in the Workbook's words, is "how fast, relative to the SLO, the service consumes the error budget". Its recommended page for a 99.9% target fires at a burn rate of 14.4 over one hour ([Alerting on SLOs](https://sre.google/workbook/alerting-on-slos/), read on 25 December 2026). Multiply that by the budget, and see what it asks for:
+
+| Target | Budget | Share that must fail to reach burn rate 14.4 |
+|---|---|---|
+| 99.9% | 0.1% | 1.44% |
+| 99% | 1% | 14.4% |
+| 95% | 5% | 72% |
+| 90% | 10% | 144%, which cannot happen |
+
+At a 95% target, 72% of an hour's codes must fail before that alert fires. At 90% it can never fire, as the Workbook itself notes. Its second page, a burn rate of 6 over six hours, needs 30% at a 95% target, and six hours is a long time for a login page.
+
+The second problem is volume. A thousand codes a day is about 42 an hour, and far fewer at night. A 5-minute window may hold three codes. One failure out of three is 33%, and it means nothing.
+
+## Which alert works at low volume?
+
+Look at the last 50 codes, not at the last few minutes. The window then grows and shrinks with your traffic, and 50 is enough to tell a bad run from chance.
+
+```sql
+-- alert.sql: run every minute. Page when at least 10 of the last 50 failed, or of fewer on a quiet night.
+WITH last_50 AS (
+  SELECT asked_at,
+         delivered_at IS NOT NULL AND delivered_at - asked_at <= interval '60 seconds' AS good
+  FROM otp_log
+  WHERE asked_at < now() - interval '2 minutes'
+    AND asked_at > now() - interval '6 hours'
+    AND send_error IS DISTINCT FROM 'VALIDATION_ERROR'
+    AND send_error IS DISTINCT FROM 'NUMBER_LIMIT'
+  ORDER BY asked_at DESC
+  LIMIT 50
+)
+SELECT count(*) FILTER (WHERE NOT good)                       AS failed,
+       count(*)                                               AS judged,
+       count(*) FILTER (WHERE NOT good) >= 10                 AS page
+FROM last_50;
+```
+
+It waits 2 minutes before judging a code, so that the 60 seconds are over and the status has been fetched. Rows older than 6 hours are left out, so that yesterday's trouble does not page you this morning. On a quiet night the six hours may hold fewer than 50 codes; ten failures still page. With fewer than ten codes in six hours the rule cannot fire, so run the [scheduled real send](/blog/testing-otp-flows-staging-sandboxes) from our staging guide a few times in those hours.
+
+On our test data it returned 2 failures out of 50 and no page. After we added 50 new codes of which every third never arrived, it returned 16 out of 50 and `page` true. With only 30 codes in six hours, all of them lost, `page` was true as well.
+
+Why 10 out of 50? We simulated the rule with 4% failing as the normal state, checked after every code:
+
+| Situation | What the rule did |
+|---|---|
+| 10,000 normal months of 30,000 codes | A false page in 10% of the months |
+| Half of all codes start to fail | Page after 17 codes (middle result) |
+| 30% start to fail | Page after 29 codes |
+| Everything fails | Page after 8 codes |
+
+Eight out of 50 would react sooner, but it raised a false page in 90% of the simulated months. Twelve almost never did, and needed 21 codes to notice when half were failing. Put your own normal rate in and choose the trade you can live with. At one code a minute, 17 codes is 17 minutes plus the 2 minutes of waiting.
+
+Add one more alert that no delivery figure gives you in time. `GET /wallet/balance` returns `otpsRemaining`. Divide it by the codes you send on a busy day and warn somebody when less than three days are left. An empty wallet stops every login at once, and it is the one outage that you can see coming. Each delivered OTP costs [₹0.25](/pricing), so 1,000 a day needs ₹250 a day.
+
+## What do you do when the budget is spent?
+
+Decide before it happens, and let the split in the report choose the action.
+
+| Where the budget went | What to do |
+|---|---|
+| Before the send: timeouts, `429`, wrong key, empty wallet | Stop login releases and fix it. This part is fully yours |
+| After the send, mostly on one operator | Send the message ids to your provider. Offer another way in, such as [email](/blog/sms-otp-email-fallback-architecture) |
+| After the send, spread over all operators, and slowly | Look for old or mistyped numbers, and at how the number is entered |
+| Nowhere special, and users are not complaining | The target is too strict. Change it openly, in writing |
+
+Freezing releases is right for the first row and pointless for the second, since your code did not cause it. That is the difference between an OTP budget and the usual kind: part of the path belongs to operators and phones. What you can always do is give the user another way in.
+
+If one incident used more than a fifth of the budget, write it up with our [postmortem template](/blog/otp-outage-postmortem-template). For an outage in progress, a [circuit breaker](/blog/circuit-breaker-pattern-otp-services) keeps logins from hanging while you look.
+
+## Frequently Asked Questions
+
+**Q: What is a good SLO for OTP delivery?**
+
+A: The one that sits just below your own normal month, such as 95% within 60 seconds if you usually see 96%. There is no official figure for OTPs in India, and a target copied from somebody else is either broken on day one or never noticed.
+
+**Q: Which OTP metrics should be on the dashboard?**
+
+A: Four are enough: codes asked for per minute, the share delivered within 60 seconds, the share entered correctly, and the OTPs left in the wallet. Split the second by operator if you know it, since most route problems hit one operator.
+
+**Q: How do I get alerted when OTP SMS stop arriving?**
+
+A: Poll `GET /messages/:id` for each send, store the result, and run a check every minute over the last 50 codes. Page when 10 of them failed or took longer than 60 seconds. Counting codes in place of minutes keeps the alert useful at night, as long as at least ten codes are asked for in six hours.
+
+**Q: Is my server's uptime a good measure of OTP health?**
+
+A: No. Your server can answer every request while no code arrives. Measure from the tap on Send to the SMS on the phone, and keep uptime as a separate figure.
+
+---
+
+Run the report on your last four weeks, write the target down, and put the 50-code alert live before you tune it. To collect the figures on our route, [create a StartMessaging account](https://app.startmessaging.com/register).

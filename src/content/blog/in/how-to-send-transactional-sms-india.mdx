@@ -1,208 +1,224 @@
 ---
-title: "How to Send Transactional SMS in India: Order Updates, Payment Receipts, and Delivery Alerts (2026)"
-description: "Send transactional SMS API India. Integrate Node.js & Python code for order updates & delivery alerts. Learn DLT requirements vs. DLT-free OTP routing."
+title: "How to Send Transactional SMS in India: DLT to Working Code"
+description: "How to send transactional SMS in India: which category each order update falls in, the DLT registration it needs, what the API request carries, and tested code."
 publishedAt: "2026-06-16"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: "tutorials"
 country: "in"
 author: "StartMessaging Team"
 keywords:
+  - "transactional sms in india"
+  - "how to send transactional sms in india"
   - "transactional sms api india"
   - "send order update sms india"
   - "payment receipt sms api"
   - "delivery alert sms india"
-  - "transactional sms without dlt"
-  - "dlt compliance for sms"
+  - "service sms vs transactional sms"
+  - "dlt template for order confirmation"
 relatedSlugs:
   - "dlt-registration-step-by-step-india"
   - "dlt-template-variables-rules-india"
   - "transactional-vs-promotional-sms-india"
   - "otp-delivery-rates-india"
 featured: false
+summary: "Order updates, receipts and delivery alerts by SMS in India go out on your own DLT registration: a registered entity, a header, and one approved template per message. Your request to the SMS provider carries the number, the exact text and those three IDs. Login codes are the one kind that can travel on a provider's registration instead."
 ---
 
-Indian consumer businesses run on instant notifications. When a user buys a product, pays a utility bill, or requests a login code, they expect an SMS within seconds. If that message gets delayed or fails, customer support channels overflow and conversion rates drop immediately. 
+To send transactional SMS in India you need three registrations of your own on a DLT portal, an entity, a header and a content template for each message, and an SMS provider that sends on them. Every request then carries the phone number, the registered text with its values filled in, the header, the Entity ID and the template ID.
 
-Integrating a transactional sms api india requires more than just calling an endpoint. Indian developers must navigate a complex regulatory framework overseen by the Telecom Regulatory Authority of India ([TRAI](/blog/trai-sms-rules-india)), manage carrier scrubbing rules, and design resilient fallback systems. This tutorial shows you how to send transactional messages like order updates, payment receipts, and delivery alerts to Indian phone numbers using Node.js and Python, while explaining how to handle the country's strict Distributed Ledger Technology (DLT) compliance.
+Login codes are the exception. A provider can send those on its own registration, which is what our [OTP API](/otp-api) does; that route cannot carry an order update, a receipt or a delivery alert. This post is for a developer who has to send all of these. It sorts each event into its TRAI category, shows what the request must contain, and gives a small Node.js sender that we ran against a local stub. This is informational content, not legal advice.
 
-## Understanding TRAI Rules for Transactional SMS in India
+## Which of Your Messages Are Transactional, and Which Are Service?
 
-Before writing code, you need to understand how the Indian government categorizes SMS traffic. TRAI mandates that all commercial text messages sent over Indian telecom networks fall into distinct categories. Sending transactional SMS in India requires compliance with these specific definitions.
+A message is transactional when it answers a transaction the customer started and goes out within thirty minutes of it; most other updates to your own customers are service messages. Both definitions are in TRAI's [consolidated regulations](https://www.trai.gov.in/sites/default/files/2026-11/CR_10112026.pdf) (file dated 10 November 2026, read on 25 December 2026), at 2(bt) and 2(bh). Neither kind needs explicit consent when it goes to your own customer, and Schedule II says neither is blocked by a Do Not Disturb preference or in any time band.
 
-The first category is Transactional SMS. Under strict TRAI guidelines, transactional messages are limited to transactional banking alerts sent by registered banks. These include OTPs, transaction receipts, and balance alerts. If you are a standard e-commerce company, SaaS application, or logistics platform, your notifications are technically classified as Service Implicit messages. 
+| Event in your app | Category | Words in the regulation that decide it | Suffix on the sender name |
+|---|---|---|---|
+| Order or payment confirmed, sent within thirty minutes | Transactional | "transaction alerts and confirmations" | -T |
+| OTP that approves a payment | Transactional | "OTP from banks, non-bank-entities like e-commerce" | -T |
+| Shipped, out for delivery, delivered | Service | "information regarding delivery of goods or services" | -S |
+| Login, sign-up or password reset code | Service | "OTPs for authentication, such as app login, password reset" | -S |
+| Recall, safety or warranty notice | Service | "its warranty or service, product recall" | -S |
+| Any of these with an offer added | Promotional | "if promotional content is mixed with any type of Transactional or Service Message" | -P |
 
-Service Implicit messages cover order updates, delivery status alerts, appointment reminders, and password resets. In terms of delivery rules, both transactional and service implicit categories behave the same way: they bypass Do-Not-Disturb ([DND](/blog/what-is-dnd-sms)) registries and are delivered 24/7. 
+Three things catch developers out.
 
-Promotional messages, on the other hand, contain marketing material, discounts, or sales offers. These messages can only be sent between 9:00 AM and 9:00 PM, and they are automatically blocked for any phone number registered on the National Customer Preference Register (NCPR), commonly known as the DND list. If you attempt to send promotional content under a transactional header, telecom operators will block the message and may suspend your sending account.
+- **The thirty-minute clock.** It runs from the transaction, not from the moment your worker picks up the job. By our reading, a confirmation that waited an hour in a queue no longer fits the transactional definition. The code below skips it; if late notices matter to you, register a service template for them and ask the registrar to confirm the category.
+- **The added offer.** "Your order has shipped. Use SAVE20 next time" is a promotional message in full. If it was registered as a service template and draws a complaint, the operator blacklists the template, and five of those in ninety days suspend the sender.
+- **Service details in a confirmation.** Regulation 2(bh) ends by saying a transactional message "containing information pertaining to service shall be treated as a Service Message". By our reading, "Order confirmed, arriving Tuesday" is a service message, so keep delivery details out of the confirmation template.
 
-## Setting Up Your Developer Integration
+The older labels Service Implicit and Service Explicit still appear on some portal forms. [Transactional vs promotional SMS](/blog/transactional-vs-promotional-sms-india) maps them to the current definitions and covers consent and timing.
 
-To start sending transactional notifications, you need access to a messaging gateway that connects to Indian carriers like Jio, Airtel, Vi, and BSNL. We will use the StartMessaging API for this integration. The platform provides pre-registered DLT routes by default, allowing you to test integrations immediately without waiting weeks for carrier entity registration.
+## What DLT Registration Do You Need Before the First Send?
 
-First, sign up for a developer account at the dashboard. Once registered, generate an API key from the developer settings. Your API key starts with `sm_live_` and acts as your authorization token.
+You need an entity, at least one header, one template for each message, and an approved chain to your SMS provider. TRAI's [Advice to Senders](https://trai.gov.in/advice-to-senders) page (read on 25 December 2026) asks for the first three from any bulk sender of "OTP, Transactional messages, Service messages or commercial messages".
 
-Because StartMessaging operates on a [pay-as-you-go](/blog/pay-as-you-go-wallet-inr-sms-api) model, you need to top up your wallet. The billing rate is exactly ₹0.25/OTP for transactional messages sent to Indian numbers. This flat rate covers route optimizations and carrier delivery fees with no monthly maintenance charges.
+1. **Entity.** Register your business once, on any one operator's portal. The portals that publish a total charge ₹5,900 with GST (read on 24 December 2026) and disagree on whether it repeats each year; [what DLT registration is](/blog/what-is-dlt-registration-india) has each portal's wording and approval time.
+2. **Header.** The sender name, for example `ACMEST` (made up). The operator adds the prefix and the suffix from the table.
+3. **Templates.** One per message, each linked to one header. Order confirmed and order shipped are two templates in two categories.
+4. **Provider and chain.** Open an account with an SMS provider that sends DLT traffic, then declare the path your messages take on the portal. TRAI's press release 92/2024 (read on 25 December 2026) says SMS sent "through unregistered paths" has been rejected since 11 December 2024.
 
-## Node.js Integration for Sending Transactional SMS
+Write the templates with your code in mind. Under TRAI's [Direction of 18 November 2025](https://trai.gov.in/sites/default/files/2025-11/Directions_18112025_0.PDF) every variable is tagged by type, and a numeric variable is "digits only". That has a practical result for receipts: `1499` fits a numeric tag and `1499.00` does not, so send whole rupees or register the amount under the alphanumeric tag; [the variable tag rules](/blog/dlt-template-variables-rules-india) sort other awkward values. Links must be registered before a `#url#` variable can carry them.
 
-We will write a complete [Node.js](/blog/send-otp-nodejs) script using the native `fetch` API to send transactional notifications. This code generates a custom payload containing the recipient's phone number, a DLT template ID, and the dynamic variables required by the message template.
+## What Must the Request to a DLT Provider Carry?
 
-You must ensure phone numbers are formatted in E.164 standard, starting with the country code `+91` for India.
+Five values always, and a sixth, the message category, where your provider asks for it; only the field names change.
+
+| Value | Where it comes from | What goes wrong |
+|---|---|---|
+| Phone number | Your user record, stored as `+91` and ten digits | A number in the wrong format is refused at once |
+| Message text | The registered template with its values filled in | One changed space or word fails the operator's template check |
+| Header | Your DLT portal | It is not the header this template is linked to |
+| Entity ID | Your DLT portal | Missing or mistyped, and every message fails |
+| Template ID | Your DLT portal, one per message | The ID belongs to a different template |
+| Category or message type | The template's registration | It does not match the template |
+
+For example, Amazon SNS calls the two IDs `AWS.MM.SMS.EntityId` and `AWS.MM.SMS.TemplateId` and marks both as required for India, while Exotel's SMS API calls them `DltEntityId` (mandatory) and `DltTemplateId` (optional). We read both references on 25 December 2026, at `docs.aws.amazon.com/sns/latest/dg/sms_sending-overview.html` and `developer.exotel.com/docs/sms-api/api-reference/send-sms`. The [developer guide to DLT registration](/blog/dlt-registration-india-developer-guide) goes further into the IDs, the variable tags and a pre-send template check.
+
+## How Do You Send Order Updates From Node.js?
+
+Keep the registered text beside its template ID, build the message from it, and claim each event once before you call the provider. The template text here uses the placeholders Vi's portal uses, `Acme Store` is a made-up name, and the request fields inside `sendViaProvider` are examples to replace with your provider's own.
 
 ```javascript
-// send-transactional-sms.js
-import { randomUUID } from 'crypto';
-
-// The base endpoint for sending transactional notifications
-const API_URL = 'https://api.startmessaging.com/otp/send';
-const API_KEY = 'sm_live_your_actual_api_key_here'; // Replace with your real API key
-
-async function sendTransactionalAlert(phoneNumber, variables, templateId = null) {
-  // Use a unique idempotency key to prevent duplicate SMS delivery on network retries
-  const idempotencyKey = randomUUID();
-
-  const payload = {
-    phoneNumber: phoneNumber,
-    variables: variables
-  };
-
-  // If you are using your own custom DLT registration, provide the approved Template ID
-  if (templateId) {
-    payload.templateId = templateId;
-  }
-
-  try {
-    const response = await fetch(API_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': API_KEY,
-        'X-Idempotency-Key': idempotencyKey
-      },
-      body: JSON.stringify(payload)
-    });
-
-    const result = await response.json();
-
-    if (!response.ok) {
-      throw new Error(`API error: ${result.error?.message || response.statusText}`);
-    }
-
-    console.log('Transactional SMS queued successfully.');
-    console.log(`Request ID: ${result.requestId}`);
-    console.log(`Message ID: ${result.data.messageId}`);
-    return result.data;
-  } catch (error) {
-    console.error('Failed to send transactional SMS:', error.message);
-    throw error;
-  }
-}
-
-// Example: Sending an order update notification
-const customerPhone = '+919876543210';
-const orderDetails = {
-  otp: 'ORD-5521', // The API requires an 'otp' field which can double as your order ID or code
-  appName: 'ShopKart India'
+// notify.mjs: order updates on your own DLT registration, through your SMS provider
+const TEMPLATES = {
+  order_confirmed: {
+    id: process.env.DLT_TEMPLATE_ORDER_CONFIRMED,
+    category: 'transactional',
+    text: 'Your order {#alp#} is confirmed. Total Rs {#num#}. Acme Store',
+  },
+  order_shipped: {
+    id: process.env.DLT_TEMPLATE_ORDER_SHIPPED,
+    category: 'service',
+    text: 'Your order {#alp#} has been shipped. Track it here: {#urg#} Acme Store',
+  },
 };
+const THIRTY_MINUTES = 30 * 60 * 1000;
 
-sendTransactionalAlert(customerPhone, orderDetails)
-  .then(data => console.log('Delivery details:', data))
-  .catch(err => console.error('Execution failed:', err));
-```
-
-The script above initializes a POST request to the API. We pass the API key in the `X-API-Key` header. We also attach an `Idempotency-Key` using a UUID. If a network timeout occurs and your server retries the request, StartMessaging checks the idempotency key and prevents sending a second, duplicate message to the user while ensuring you are only charged once.
-
-## Python Integration for Sending Transactional SMS
-
-For Python backends, we will use the `requests` library to connect to the SMS gateway. This implementation includes standard error handling for network exceptions and processes the JSON response from the API.
-
-You must install the dependency using `pip install requests` before running this script in your environment.
-
-```python
-# send_transactional_sms.py
-import uuid
-import requests
-
-API_URL = "https://api.startmessaging.com/otp/send"
-API_KEY = "sm_live_your_actual_api_key_here" # Replace with your real API key
-
-def send_transactional_alert(phone_number, variables, template_id=None):
-    # Enforce idempotency on all POST requests to prevent double sending
-    headers = {
-        "Content-Type": "application/json",
-        "X-API-Key": API_KEY,
-        "Idempotency-Key": str(uuid.uuid4())
-    }
-
-    payload = {
-        "phoneNumber": phone_number,
-        "variables": variables
-    }
-
-    # Pass the DLT template ID if using your own custom registration path
-    if template_id:
-        payload["templateId"] = template_id
-
-    try:
-        response = requests.post(API_URL, json=payload, headers=headers, timeout=10)
-        
-        # Raise HTTPError for bad responses (4xx or 5xx)
-        response.raise_for_status()
-        
-        result = response.json()
-        print("Transactional SMS dispatched successfully.")
-        print(f"Request ID: {result.get('requestId')}")
-        return result.get("data")
-        
-    except requests.exceptions.Timeout:
-        print("Request to StartMessaging timed out. Initiate retry with the same headers.")
-        raise
-    except requests.exceptions.RequestException as e:
-        print(f"Network request failed: {e}")
-        raise
-
-# Example: Sending a delivery status alert
-recipient = "+919876543210"
-alert_vars = {
-    "otp": "DEL-992", # Custom transactional identifiers go into the 'otp' placeholder
-    "appName": "QuickCart Delhi"
+// Builds the SMS from the registered text, so the fixed part cannot drift.
+export function render(template, values) {
+  let used = 0;
+  const text = template.text.replace(/\{#(num|alp|urg)#\}/g, (_, tag) => {
+    const value = String(values[used++] ?? '');
+    if (!value) throw new Error(`value ${used} is missing`);
+    if (tag === 'num' && !/^\d+$/.test(value)) throw new Error(`value ${used} must be digits only`);
+    return value;
+  });
+  if (used !== values.length) throw new Error('more values than variables');
+  return text;
 }
 
-try:
-    sms_data = send_transactional_alert(recipient, alert_vars)
-    print("Message Status:", sms_data.get("status"))
-except Exception as err:
-    print("Failed to complete sending process:", err)
+// The field names below are examples. Use the ones in your provider's reference.
+async function sendViaProvider({ phoneNumber, text, template, reference }) {
+  const response = await fetch(process.env.SMS_PROVIDER_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${process.env.SMS_PROVIDER_KEY}`,
+    },
+    body: JSON.stringify({
+      to: phoneNumber,
+      header: process.env.DLT_HEADER,
+      text,
+      entityId: process.env.DLT_ENTITY_ID,
+      templateId: template.id,
+      category: template.category,
+      reference,
+    }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!response.ok) throw new Error(`provider answered ${response.status}`);
+  return response.json();
+}
+
+// `claimed` stands in for a database table with a unique key on the reference.
+export async function notify({ event, eventId, occurredAt, phoneNumber, values }, claimed) {
+  const template = TEMPLATES[event];
+  if (!template) throw new Error(`no registered template for ${event}`);
+  if (template.category === 'transactional' && Date.now() - occurredAt > THIRTY_MINUTES) {
+    return { skipped: 'more than 30 minutes after the transaction' };
+  }
+  const text = render(template, values);
+  const reference = `${event}-${eventId}`;
+  if (claimed.has(reference)) return { skipped: 'already sent' };
+  claimed.add(reference);
+  const result = await sendViaProvider({ phoneNumber, text, template, reference });
+  return { reference, providerMessageId: result.id };
+}
 ```
 
-The Python code handles timeouts by catching `requests.exceptions.Timeout` explicitly. In high-throughput systems, catching network timeouts allows your application to safely re-queue the job and trigger a retry. By retaining the same `Idempotency-Key` header during the retry, you ensure that the downstream carriers do not deliver duplicate alerts if the initial request actually reached the gateway.
+We ran this on Node.js 26.4 against a stub server on the same machine, not against a real SMS provider. Five calls went in: a new order, the same order again, an amount with paise, an order from 31 minutes ago, and a shipping update.
 
-## Navigating the DLT Template Scrubbing Process
+```text
+{ reference: 'order_confirmed-A1042', providerMessageId: 'stub-1' }
+{ skipped: 'already sent' }
+Error: value 2 must be digits only
+{ skipped: 'more than 30 minutes after the transaction' }
+{ reference: 'order_shipped-A1042', providerMessageId: 'stub-2' }
+```
 
-Under TRAI's Telecom Commercial Communications Customer Preference Regulations (TCCCPR), every transactional SMS must pass through carrier-level DLT systems. If you use standard messaging providers, you must register your business entity (PE) on a portal like Jio DLT, Airtel DLT, or Videocon DLT.
+Three changes turn it into production code:
 
-The DLT workflow involves registering a Header (the 6-character sender ID, like `SHPKRT`) and registering Content Templates. A template defines the exact text allowed in the SMS. For example: `Your order {#var#} has been shipped. Thank you for shopping with {#var#}.`
+- **Make the claim durable.** Replace the `Set` with an insert into a table that has a unique key on `reference`, so two workers cannot both send.
+- **Decide what a failure means.** If the provider refuses the request, release the claim and retry after the fix. After a timeout you do not know whether the SMS went, so look the message up by its reference before you send again.
+- **Send from a queue, after the order is saved.** A slow provider should delay the SMS and never the checkout.
 
-When your application triggers an SMS API call, telecom operators run the message through a template scrubbing process. The operator check matches the message text against your approved DLT templates. If a variable contains unsupported characters, or if the text deviates from the approved template format, the operator rejects the SMS instantly. This results in a "Template Matching Failed" error.
+## Which Part Does StartMessaging Cover Without Your Own DLT?
 
-StartMessaging provides a way to bypass this registration bottleneck. Because the platform maintains pre-approved DLT templates and routing channels, you can send transactional alerts immediately. The API maps your variables into pre-approved layouts, avoiding DLT setup times and template rejections.
+Login, sign-up and password reset codes, and nothing else on the self-serve API. Every OTP goes out as one approved message under our registered sender: `Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.` You cannot change the text or the sender name, so there is no field that could hold an order number.
+
+```bash
+curl -X POST https://api.startmessaging.com/otp/send \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -H "X-Idempotency-Key: $(uuidgen)" \
+  -d '{
+    "phoneNumber": "+919876543210"
+  }'
+```
+
+The API generates a 6-digit code, and `POST /otp/verify` checks what the user types against the `data.requestId` you got back. A one-time KYC, usually reviewed within 1 to 2 business days, comes before the first send. Each OTP costs ₹0.25, charged when the operator confirms delivery; Razorpay's fee is added when you top up the wallet. The [SMS API reference](/docs/sms/send-sms) has every field and error.
+
+| What you send | Route |
+|---|---|
+| Login, sign-up and password reset codes | A provider's registration, such as [DLT-free OTP](/dlt-free-otp), if its fixed wording suits you |
+| Order, payment, delivery and refund messages | Your own DLT registration |
+| Offers | Your own registration, a promotional template and an opt-out in the message |
+
+Our terms of use say other SMS types, and sending on your own DLT header and templates, are available on request; you hold the registration for those. [What you can and cannot send without DLT](/blog/send-sms-without-dlt-what-you-can-send) quotes the rule behind each limit.
+
+## Why Was a Transactional SMS Accepted but Not Delivered?
+
+Usually because the operator's DLT check ran after your provider had already accepted the request. Read the delivery report, not the send response.
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| Every message fails | Wrong Entity ID, or the provider chain is not approved | Check both on the portal |
+| One message type fails | The text or template ID differs from the registration | Copy the registered text from the portal again |
+| It fails for some customers only | A value does not fit its tag, such as an amount with paise or an unregistered link | Test the longest and oddest real values |
+| It worked for months and then stopped | Unused for ninety days, or the yearly self-certification was missed | Reactivate or certify it on the portal |
+| The customer got it twice | A retry with no claim on the event | The unique `reference` above |
+
+The ninety-day and self-certification rules are in the same consolidated regulations. The [scrubbing guide](/blog/trai-message-scrubbing-india) reads the operators' error codes one by one.
 
 ## Frequently Asked Questions
 
-**Q: Do I need my own DLT registration to send transactional SMS in India?**
+**Q: Can I send transactional SMS in India without DLT registration?**
 
-A: If you use a standard raw SMS gateway, yes. You must register your business entity and get templates approved, which takes 2–4 weeks. If you route through StartMessaging, you can use pre-approved DLT channels immediately, eliminating the registration delay.
+A: Not order updates, receipts or alerts: each needs a template registered to a sender, which means your own registration. The exception is a login code sent on a provider's registration in the provider's wording. StartMessaging sends that kind only on its self-serve API.
 
-**Q: Can I send transactional and service implicit SMS at night?**
+**Q: Is an order confirmation SMS transactional or service?**
 
-A: Yes. Transactional and Service Implicit messages are exempt from the night-time restriction (9:00 PM to 9:00 AM) that applies to promotional campaigns. They are delivered 24/7.
+A: Transactional if it answers the customer's order, goes out within thirty minutes and carries no service details such as a delivery date, under regulations 2(bt) and 2(bh). A later update on the same order, such as shipped or delivered, is a service message under 2(bh)(i). They need separate templates.
 
-**Q: What happens if an SMS fails to deliver due to operator network issues?**
+**Q: Can transactional SMS be sent at night or to DND numbers?**
 
-A: Telecom carrier outages happen. StartMessaging monitors route quality in real time and automatically redirects failed messages through backup carrier paths (like Airtel or Jio) to ensure delivery rates remain in the 97–99% range.
+A: Yes. Schedule II of TRAI's regulations says transactional and service messages are not blocked in any time band, and the BLOCK PROMO preference blocks promotional messages only. The default 10:00 to 21:00 window applies to promotional messages.
 
-**Q: What is the maximum character limit for an Indian transactional SMS?**
+**Q: What does a transactional SMS cost in India?**
 
-A: A standard single SMS contains up to 160 characters. If your message exceeds 160 characters, it is split into multi-part messages. Multi-part messages are charged per segment, so keeping your templates brief helps optimize costs.
+A: The entity registration is ₹5,900 with GST on the portals that publish a total, and your SMS provider then charges per message, usually with 18% GST added. Our [OTP price comparison](/blog/otp-api-pricing-comparison-india) lists dated rates from several Indian providers.
 
-Ready to start sending notifications without DLT delays? Sign up for a free developer account at [StartMessaging Dashboard](https://app.startmessaging.com) and begin testing your Node.js or Python integration immediately.
+---
+
+Register the two or three templates your customers rely on most, then send each one to handsets on all four networks before customers see it. If login codes are all that is blocking your launch, [create a StartMessaging account](https://app.startmessaging.com/register) and send those on our registration while yours is in progress.

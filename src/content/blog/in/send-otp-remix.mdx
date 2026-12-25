@@ -1,166 +1,550 @@
 ---
-title: "How to Send OTP with Remix (2026)"
-description: "Remix OTP login tutorial using the StartMessaging API: action functions, server-only utilities, signed cookies for the session, and Zod validation of inputs."
+title: "How to Send OTP in Remix and React Router 8 (Framework Mode)"
+description: "Send OTP in Remix, now React Router 8: one login route with a loader and an action, a signed cookie session saved by middleware, and tests on the real build."
 publishedAt: "2026-05-07"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "send otp remix"
-  - "remix otp tutorial"
+  - "remix otp login"
+  - "react router otp login"
+  - "react router 8 authentication"
   - "remix authentication otp"
+  - "react router session middleware"
   - "remix sms otp"
 relatedSlugs:
   - "send-otp-nextjs-app-router"
   - "send-otp-sveltekit"
-  - "send-otp-nodejs"
   - "send-otp-express"
+  - "send-otp-nodejs"
 featured: false
+summary: "Remix v2 has reached end of life and continues as React Router in framework mode, now version 8. An OTP login there is one route: its action posts the number to /otp/send, keeps the request id in a signed cookie session, then posts the code to /otp/verify. Middleware loads and saves the session, so no response can forget it."
 ---
 
+To send OTP in Remix, use one login route whose `action` handles two buttons. The first posts the number to `POST /otp/send` and keeps the returned `requestId` in the session; the second posts that id with the typed code to `POST /otp/verify` and stores the number the API returns. The platform makes, texts and checks the 6-digit code.
 
-Remix actions + server-only utilities are a clean fit for OTP login.
-        This tutorial wires up 
-        [StartMessaging](/otp-api) with Zod validation and
-        a signed-cookie session.
+This tutorial builds that login on the [StartMessaging OTP API](/otp-api) with React Router 8, because that is where Remix v2 went. It uses the framework's own signed cookie session, adds no package, and spends its time on the three things that go wrong in this framework: a session that is changed but never saved, a cookie that outlives its `maxAge`, and a double tap that texts two codes.
 
+## Which Remix do you have?
 
-## Project Setup
-      
+The name now covers two different frameworks, so check your `package.json` before you copy code from anywhere, this page included.
+
+| Your dependency | What it is | What to do |
+|---|---|---|
+| `@remix-run/react` 2.x | Remix v2. Its docs say it "is end-of-life" and that "its direct successor is React Router v7" | [Upgrade to React Router 7](https://reactrouter.com/upgrading/remix), then to 8, and follow this page |
+| `react-router` with `@react-router/dev` | The same framework under its new name: loaders, actions, `<Form>`. Version 8.5.5 today | Follow this page |
+| `remix` 3.x | A new framework from the same team with its own router and UI, released on 1 October 2026 | This code does not fit; the two API calls still do |
+
+All three rows were read on 25 December 2026, from the [Remix v2 docs](https://v2.remix.run/docs), remix.run and the npm registry. React Router can also be used as a plain client-side router. You need framework mode here, because only that has server actions to hold the API key.
+
+## Set up a React Router 8 project
+
+React Router 8 needs Node.js 22.22 or newer. Create a project and delete the sample page:
+
 ```bash
-pnpm create remix@latest otp-remix
-cd otp-remix && pnpm install
-pnpm add zod
+npx create-react-router@latest otp-login
+cd otp-login
+rm -r app/welcome app/routes/home.tsx
 ```
 
+Put two secrets in `.env`, which the template already ignores in git:
 
-## Environment Variables
-      
 ```bash
-# .env
-SM_API_KEY=sm_live_xxxxxxxxxxxxxxxx
-SM_BASE_URL=https://api.startmessaging.com
-SESSION_SECRET=replace-me
+STARTMESSAGING_API_KEY=sm_live_your_api_key_here
+SESSION_SECRET=the_64_characters_from_openssl_rand_hex_32
 ```
 
+The key is on the **API Keys** page of a [StartMessaging account](https://app.startmessaging.com/register). Until mobile verification and KYC are finished, a send answers `403 FORBIDDEN`. An OTP costs ₹0.25 when delivered. Then name two routes in `app/routes.ts`:
 
-## Server-Only StartMessaging Utility
-      
 ```typescript
-// app/lib/sm.server.ts
-import { randomUUID, randomInt } from 'node:crypto';
+// app/routes.ts
+import { type RouteConfig, route } from "@react-router/dev/routes";
 
-export async function smSend(phoneNumber: string) {
-  const res = await fetch(`${process.env.SM_BASE_URL}/otp/send`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-API-Key': process.env.SM_API_KEY! },
-    body: JSON.stringify({
-      phoneNumber,
-      // Generated on the server; StartMessaging delivers it
-      variables: { otp: String(randomInt(100000, 1000000)) },
-      idempotencyKey: randomUUID(),
-    }),
-  });
-  if (!res.ok) throw new Error((await res.json()).message ?? 'OTP send failed');
-  return (await res.json()).data as { otpRequestId: string; messageId: string; status: string };
-}
-
-export async function smVerify(requestId: string, otpCode: string) {
-  const res = await fetch(`${process.env.SM_BASE_URL}/otp/verify`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-API-Key': process.env.SM_API_KEY! },
-    body: JSON.stringify({ requestId, otpCode }),
-  });
-  if (!res.ok) throw new Error('Verification failed');
-  return true;
-}
+export default [
+  route("login", "routes/login.tsx"),
+  route("account", "routes/account.tsx"),
+] satisfies RouteConfig;
 ```
 
+## Step 1: Keep the API key in a .server file
 
-## Action: Send and Verify
-      
+A file name that ends in `.server.ts` can never reach the browser. Save the client as `app/lib/otp.server.ts`:
+
 ```typescript
-// app/routes/login.tsx
-import { type ActionFunctionArgs, json, redirect } from '@remix-run/node';
-import { z } from 'zod';
-import { smSend, smVerify } from '~/lib/sm.server';
-import { commitSession, getSession } from '~/lib/session.server';
+// app/lib/otp.server.ts
+import { setTimeout as sleep } from "node:timers/promises";
 
-export async function action({ request }: ActionFunctionArgs) {
-  const session = await getSession(request);
-  const form = await request.formData();
-  const intent = form.get('intent');
+const BASE_URL = process.env.STARTMESSAGING_BASE_URL ?? "https://api.startmessaging.com";
 
-  if (intent === 'send') {
-    const phone = z.string().regex(/^\\+91\\d{10}$/).parse(form.get('phoneNumber'));
-    const { otpRequestId } = await smSend(phone);
-    session.set('otpReq', otpRequestId);
-    return json({ stage: 'verify' }, { headers: { 'Set-Cookie': await commitSession(session) }});
-  }
-  if (intent === 'verify') {
-    const code = z.string().regex(/^\\d{4,8}$/).parse(form.get('otpCode'));
-    const requestId = session.get('otpReq');
-    if (!requestId) return json({ error: 'No active OTP' });
-    await smVerify(requestId, code);
-    session.unset('otpReq');
-    session.set('userPhone', 'verified');
-    return redirect('/dashboard', { headers: { 'Set-Cookie': await commitSession(session) }});
+export class OtpError extends Error {
+  constructor(
+    readonly code: string, // error.code from the API: branch on this
+    readonly status = 0, // 0 when no answer arrived
+    readonly attemptsLeft?: number,
+  ) {
+    super(`${code} (HTTP ${status})`);
   }
 }
+
+async function post(path: string, body: object, headers: Record<string, string> = {}) {
+  let res: Response;
+  try {
+    res = await fetch(BASE_URL + path, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-API-Key": process.env.STARTMESSAGING_API_KEY ?? "",
+        ...headers,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch {
+    throw new OtpError("NO_ANSWER");
+  }
+  const json = await res.json().catch(() => null);
+  if (res.ok && json?.data) return json.data;
+  const error = json?.error;
+  throw new OtpError(error?.code ?? "UNEXPECTED_RESPONSE", res.status, error?.details?.attemptsLeft);
+}
+
+type Sent = { requestId: string; expiresAt: string };
+
+/** Texts a platform-generated code. One key never texts twice, so a lost call is repeated. */
+export async function sendOtp(phoneNumber: string, key: string): Promise<Sent> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await post("/otp/send", { phoneNumber }, { "X-Idempotency-Key": key });
+    } catch (err) {
+      const { code, status } = err as OtpError;
+      const repeat = status >= 500 || code === "NO_ANSWER" || code === "IDEMPOTENCY_IN_PROGRESS";
+      if (!repeat || attempt === 3) throw err;
+      await sleep(attempt * 1000);
+    }
+  }
+}
+
+const checking = new Map<string, Promise<{ phoneNumber: string }>>();
+
+/** Returns the proven number. Never repeated: each call uses up a try. Two taps share one call,
+ * and a right answer is kept for 10 seconds, because the second tap may still be on its way. */
+export async function verifyOtp(requestId: string, otpCode: string): Promise<string> {
+  const id = `${requestId} ${otpCode}`;
+  if (!checking.has(id)) {
+    const call = post("/otp/verify", { requestId, otpCode });
+    const forget = () => checking.delete(id);
+    checking.set(id, call);
+    call.then(() => setTimeout(forget, 10_000).unref(), forget);
+  }
+  return (await checking.get(id)!).phoneNumber;
+}
 ```
 
+When we used `sendOtp` in an exported component to test this, the build stopped with `Server-only module referenced by client`. The send takes an idempotency key from the caller, so a repeat never texts twice. The verify is never repeated. Two taps on Verify share one call and both get its answer. Without that, a visitor whose JavaScript had not loaded saw "That code no longer works" and was not signed in. The right answer is kept for 10 seconds, for a second tap still on its way. It is no use to anyone else, since the request id comes from this browser's signed cookie. It lives in one Node process, so behind several, a second tap can still miss it. Fields and error codes are in the [SMS OTP API reference](/docs/sms/send-sms).
 
-## Session via Signed Cookie
-      
+## Step 2: Load and save the session in middleware
+
+React Router has a signed cookie session built in, but it saves nothing by itself. Every response that changes the session must carry the `Set-Cookie` header from `commitSession`, and one forgotten header loses the `requestId`. Middleware settles that once for the whole app. Create `app/lib/session.server.ts`:
+
 ```typescript
 // app/lib/session.server.ts
-import { createCookieSessionStorage } from '@remix-run/node';
+import { createContext, createCookieSessionStorage, redirect } from "react-router";
+import type { MiddlewareFunction, Session } from "react-router";
 
-const { getSession: gs, commitSession, destroySession } =
-  createCookieSessionStorage({
-    cookie: {
-      name: 'session',
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: process.env.NODE_ENV === 'production',
-      secrets: [process.env.SESSION_SECRET!],
-      maxAge: 30 * 60,
-    },
-  });
+type SessionData = {
+  sendKey: string; // the idempotency key for the next OTP
+  pending: { requestId: string; phone: string; sentAt: number };
+  user: { phone: string; since: number };
+};
 
-export const getSession = (request: Request) =>
-  gs(request.headers.get('Cookie'));
-export { commitSession, destroySession };
+const secret = process.env.SESSION_SECRET;
+if (!secret || secret.length < 32) throw new Error("SESSION_SECRET needs 32 characters or more");
+
+const WEEK = 7 * 86_400;
+const storage = createCookieSessionStorage<SessionData>({
+  cookie: {
+    name: "__session",
+    secrets: [secret], // signs the cookie; the visitor can read it, not change it
+    httpOnly: true,
+    sameSite: "lax",
+    secure: import.meta.env.PROD,
+    path: "/",
+    maxAge: WEEK,
+  },
+});
+
+export const sessionContext = createContext<Session<SessionData>>();
+
+/** Loads the session before every loader and action, and saves it after them if it changed. */
+export const sessionMiddleware: MiddlewareFunction<Response> = async ({ request, context }, next) => {
+  const session = await storage.getSession(request.headers.get("Cookie"));
+  const before = JSON.stringify(session.data);
+  context.set(sessionContext, session);
+
+  const response = await next();
+  if (JSON.stringify(session.data) !== before) {
+    response.headers.append("Set-Cookie", await storage.commitSession(session));
+  }
+  return response;
+};
+
+/** For routes that need a signed-in number. */
+export const requirePhone: MiddlewareFunction<Response> = ({ context }) => {
+  const user = context.get(sessionContext).get("user");
+  // maxAge is advice to the browser. The age is checked here, on the server.
+  if (!user || Date.now() - user.since > WEEK * 1000) throw redirect("/login");
+};
 ```
 
+Two lines need an explanation:
 
-## The Form Component
-      
+- **The `before` comparison.** Navigations, fetchers and prefetching can overlap. If every response wrote the cookie, a slow one could put an old session back over a new one. Writing only on a change avoids most of that.
+- **The `since` check.** `maxAge` tells the browser when to drop the cookie. The signed value itself has no end date, so a copied cookie would work until you change the secret. When we removed the check, a session replayed 8 days later still opened the account page. Logging out has the same limit. It clears the browser's copy, and a copied cookie works until the week is over.
+
+Attach it in `app/root.tsx`, next to the exports that are already there:
+
 ```typescript
-// app/routes/login.tsx (default export)
-import { Form, useActionData } from '@remix-run/react';
-export default function Login() {
-  const data = useActionData<typeof action>();
+import { sessionMiddleware } from "~/lib/session.server";
+
+export const middleware: Route.MiddlewareFunction[] = [sessionMiddleware];
+```
+
+## Step 3: Write the login route
+
+One file holds the loader, the action and the form. The buttons share a name, `intent`, and the action switches on it. Create `app/routes/login.tsx`:
+
+```tsx
+// app/routes/login.tsx
+import { randomUUID } from "node:crypto";
+import { data, Form, redirect, useNavigation } from "react-router";
+import { OtpError, sendOtp, verifyOtp } from "~/lib/otp.server";
+import { sessionContext } from "~/lib/session.server";
+import type { Route } from "./+types/login";
+
+export function loader({ context }: Route.LoaderArgs) {
+  const session = context.get(sessionContext);
+  if (!session.has("sendKey")) session.set("sendKey", randomUUID());
+  return { sentTo: session.get("pending")?.phone ?? null };
+}
+
+export async function action({ request, context }: Route.ActionArgs) {
+  const session = context.get(sessionContext);
+  const form = await request.formData();
+
+  try {
+    switch (form.get("intent")) {
+      case "send": {
+        const phone = toIndianMobile(String(form.get("phone") ?? ""));
+        if (!phone) return refuse(400, "Enter a 10-digit Indian mobile number.");
+        const last = session.get("pending");
+        if (last?.phone === phone && Date.now() - last.sentAt < 30_000) {
+          return refuse(429, "Wait 30 seconds before asking for another code.");
+        }
+        // Two taps carry the same cookie, so the same key, so one SMS.
+        const key = `${session.get("sendKey") ?? randomUUID()}:${phone}`;
+        let sent = await sendOtp(phone, key);
+        // A key left over from a lost answer can replay a code that has expired since.
+        if (Date.parse(sent.expiresAt) < Date.now()) sent = await sendOtp(phone, randomUUID());
+        session.set("pending", { requestId: sent.requestId, phone, sentAt: Date.now() });
+        session.unset("sendKey"); // the loader makes a new one for the next OTP
+        return data({ message: null });
+      }
+      case "verify": {
+        const code = String(form.get("code") ?? "").trim();
+        if (!/^\d{6}$/.test(code)) return refuse(400, "Enter the 6 digits from the SMS.");
+        const pending = session.get("pending");
+        if (!pending) return refuse(400, "Ask for a code first.");
+        const phone = await verifyOtp(pending.requestId, code); // throws unless it is right
+        session.unset("pending");
+        session.set("user", { phone, since: Date.now() });
+        return redirect("/account");
+      }
+      default: // "Change number"
+        session.unset("pending");
+        return data({ message: null });
+    }
+  } catch (err) {
+    if (err instanceof OtpError) return explain(err);
+    throw err; // anything else belongs to the ErrorBoundary
+  }
+}
+
+const refuse = (status: number, message: string) => data({ message }, { status });
+
+function explain(err: OtpError) {
+  switch (err.code) {
+    case "OTP_INVALID":
+      if (err.attemptsLeft) return refuse(400, `That code is not right. Tries left: ${err.attemptsLeft}.`);
+    // the last try was wrong: fall through
+    case "OTP_ATTEMPTS_EXCEEDED":
+      return refuse(400, "No tries left. Ask for a new code.");
+    case "OTP_EXPIRED":
+      return refuse(410, "That code has expired. Ask for a new one.");
+    case "OTP_ALREADY_VERIFIED":
+    case "NOT_FOUND":
+      return refuse(409, "That code no longer works. Ask for a new one.");
+    case "RATE_LIMIT_EXCEEDED":
+      if (err.status === 400) return refuse(429, "Too many codes to this number. Wait 5 minutes.");
+  }
+  console.error("OTP call failed:", err.message); // key, KYC, balance, network: ours to fix
+  return refuse(503, "We could not do that just now. Try again in a minute.");
+}
+
+function toIndianMobile(typed: string) {
+  // The + stays: without it, +65 8123 4567 would pass as an Indian number.
+  const match = /^(?:\+91|91|0)?([6-9]\d{9})$/.exec(typed.replace(/[\s().-]/g, ""));
+  return match && `+91${match[1]}`;
+}
+
+export default function Login({ loaderData, actionData }: Route.ComponentProps) {
+  const busy = useNavigation().state !== "idle";
+  const { sentTo } = loaderData;
+
   return (
-    <>
-      <Form method="post">
-        <input name="phoneNumber" placeholder="+919876543210" />
-        <button name="intent" value="send">Send OTP</button>
-      </Form>
-      {data?.stage === 'verify' && (
+    <main>
+      <h1>Log in</h1>
+      {actionData?.message && <p role="alert">{actionData.message}</p>}
+      {sentTo ? (
+        <>
+          <Form method="post">
+            <label>
+              Code sent to {sentTo}
+              <input name="code" inputMode="numeric" autoComplete="one-time-code" maxLength={6} required />
+            </label>
+            <button name="intent" value="verify" disabled={busy}>Verify</button>
+          </Form>
+          <Form method="post">
+            <input type="hidden" name="phone" value={sentTo} />
+            <button name="intent" value="send" disabled={busy}>Send again</button>
+            <button name="intent" value="restart" disabled={busy}>Change number</button>
+          </Form>
+        </>
+      ) : (
         <Form method="post">
-          <input name="otpCode" placeholder="482910" />
-          <button name="intent" value="verify">Verify</button>
+          <label>
+            Mobile number
+            <input name="phone" type="tel" autoComplete="tel-national" placeholder="98765 43210" required />
+          </label>
+          <button name="intent" value="send" disabled={busy}>Send code</button>
         </Form>
       )}
+    </main>
   );
 }
 ```
 
+How the parts work together:
 
-## FAQ
+1. **The key waits in the session.** The loader puts a `sendKey` in the cookie before the form is used. Two taps carry the same cookie, so both sends carry the same key and the API texts one code. After a successful send the key is dropped, and the loader, which runs again after the action, makes the next one. After a failed send the key stays, so the next press repeats that send. The API remembers a key for 24 hours, longer than a code lives, so the action checks `expiresAt` first.
+2. **Errors are returned with a 4xx or 5xx status.** The framework reloads loader data only after a 2xx answer, so a wrong code leaves the page as it was and shows the message.
+3. **`RATE_LIMIT_EXCEEDED` has two meanings.** With `400` it is 3 codes to one number in 5 minutes, and the user must wait. With `429` your whole app has passed 200 requests in 10 seconds, so it falls through to the logged error.
+4. **The proven number comes from `verifyOtp`.** The session never stores a number the browser sent as the signed-in one.
 
-Same flow in [Next.js](/blog/send-otp-nextjs-app-router), SvelteKit and Express? See our 
-        [tutorials library](/blog).
+The account page asks for a signed-in number with one line of middleware. Create `app/routes/account.tsx`:
 
+```tsx
+// app/routes/account.tsx
+import { Form, redirect } from "react-router";
+import { requirePhone, sessionContext } from "~/lib/session.server";
+import type { Route } from "./+types/account";
+
+export const middleware: Route.MiddlewareFunction[] = [requirePhone];
+
+// Also what makes the middleware run on client-side navigations to this page.
+export function loader({ context }: Route.LoaderArgs) {
+  return { phone: context.get(sessionContext).get("user")!.phone };
+}
+
+export function action({ context }: Route.ActionArgs) {
+  context.get(sessionContext).unset("user");
+  return redirect("/login");
+}
+
+export default function Account({ loaderData }: Route.ComponentProps) {
+  return (
+    <main>
+      <p>Signed in as {loaderData.phone}</p>
+      <Form method="post">
+        <button>Log out</button>
+      </Form>
+    </main>
+  );
+}
+```
+
+Keep its `loader`, even in pages that have nothing to load. On a client-side navigation the server is contacted only when a route has one, and without that request the guard does not run ([React Router middleware guide](https://reactrouter.com/how-to/middleware), read on 25 December 2026).
+
+## Step 4: Test the real build with plain Requests
+
+A React Router server build is a function from `Request` to `Response`, so Node's own test runner can use the whole app: middleware, cookies, action and rendered HTML. No browser, port or test library is involved. Save this as `test/login.test.mjs`:
+
+```javascript
+// test/login.test.mjs: run after `npm run build`
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { beforeEach, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { createRequestHandler } from "react-router";
+
+process.env.STARTMESSAGING_API_KEY = "sm_live_test";
+process.env.SESSION_SECRET = "test-secret-that-is-32-characters-long";
+const handler = createRequestHandler(await import("../build/server/index.js"), "production");
+
+const PHONE = "+919876543210";
+let answers, calls, cookie, requestId, sent;
+
+// Stands in for the API: returns the next queued answer and records the call.
+globalThis.fetch = async (url, init) => {
+  calls.push({ url, body: JSON.parse(init.body), key: init.headers["X-Idempotency-Key"] });
+  const [status, body, delay = 0] = answers.shift();
+  await sleep(delay);
+  if (status === 0) throw new TypeError("fetch failed");
+  return Response.json(body, { status });
+};
+const refused = (status, code, details) => [status, { error: { code, details } }];
+
+// A browser in ten lines: sends the cookie it has, keeps the one it gets.
+async function visit(path, fields) {
+  const init = { headers: { cookie } };
+  if (fields) Object.assign(init, { method: "POST", body: new URLSearchParams(fields) });
+  const res = await handler(new Request(`http://localhost${path}`, init));
+  const set = res.headers.get("set-cookie");
+  if (set) cookie = set.split(";")[0];
+  return { status: res.status, to: res.headers.get("location"), html: await res.text() };
+}
+const send = () => visit("/login", { intent: "send", phone: "98765 43210" });
+const verify = (code = "482913") => visit("/login", { intent: "verify", code });
+
+beforeEach(async () => {
+  answers = [];
+  calls = [];
+  cookie = "";
+  requestId = randomUUID(); // a new one per test, as in life
+  sent = [201, { data: { requestId } }];
+  await visit("/login");
+});
+
+test("a right code opens the account page for the number the API proved", async () => {
+  answers = [sent, [200, { data: { verified: true, phoneNumber: PHONE } }]];
+  assert.equal((await visit("/account")).to, "/login");
+  assert.match((await send()).html, /Code sent to/);
+  assert.equal((await verify()).to, "/account");
+  assert.match((await visit("/account")).html, /\+919876543210/);
+  assert.deepEqual(calls[0].body, { phoneNumber: PHONE });
+  assert.deepEqual(calls[1].body, { requestId, otpCode: "482913" });
+});
+
+test("wrong, expired and used codes open nothing", async () => {
+  answers = [
+    sent,
+    refused(400, "OTP_INVALID", { attemptsLeft: 2 }),
+    refused(410, "OTP_EXPIRED"),
+    refused(409, "OTP_ALREADY_VERIFIED"),
+  ];
+  await send();
+  const wrong = await verify("000000");
+  assert.equal(wrong.status, 400);
+  assert.match(wrong.html, /Tries left: 2/);
+  assert.equal((await verify()).status, 410);
+  assert.equal((await verify()).status, 409);
+  assert.equal((await visit("/account")).to, "/login");
+});
+
+test("two taps and a lost call share one key, the next OTP gets a new one", async () => {
+  answers = [[0], sent, sent, sent];
+  const before = cookie;
+  await send(); // lost, then answered
+  cookie = before; // the second tap left with the same cookie as the first
+  await send();
+  await visit("/login", { intent: "restart" });
+  await send();
+  const keys = calls.map((call) => call.key);
+  assert.equal(new Set(keys.slice(0, 3)).size, 1);
+  assert.notEqual(keys[3], keys[0]);
+});
+
+test("a key that replays an expired code is replaced", async () => {
+  answers = [[201, { data: { requestId: "old", expiresAt: "2026-12-22T11:01:59.894Z" } }], sent];
+  await send();
+  assert.equal(calls.length, 2);
+  assert.notEqual(calls[1].key, calls[0].key);
+});
+
+test("a double click on Verify makes one call, and every answer signs in", async () => {
+  answers = [sent, [200, { data: { verified: true, phoneNumber: PHONE } }, 50]];
+  await send();
+  const before = cookie;
+  const taps = await Promise.all([verify(), verify()]);
+  cookie = before; // a tap that left before the first answer arrived
+  taps.push(await verify());
+  assert.deepEqual(taps.map((tap) => tap.to), ["/account", "/account", "/account"]);
+  assert.equal(calls.length, 2); // one send, one verify
+});
+
+test("a foreign number is refused, not turned into an Indian one", async () => {
+  assert.equal((await visit("/login", { intent: "send", phone: "+65 8123 4567" })).status, 400);
+});
+
+test("a week-old session is refused even if the browser still sends it", async (t) => {
+  answers = [sent, [200, { data: { verified: true, phoneNumber: PHONE } }]];
+  await send();
+  await verify();
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 8 * 86_400_000 });
+  assert.equal((await visit("/account")).to, "/login");
+});
+```
+
+Run `npm run build && node --test`:
+
+```text
+✔ a right code opens the account page for the number the API proved (54.349958ms)
+✔ wrong, expired and used codes open nothing (50.829ms)
+✔ two taps and a lost call share one key, the next OTP gets a new one (1030.768208ms)
+✔ a key that replays an expired code is replaced (13.554833ms)
+✔ a double click on Verify makes one call, and every answer signs in (67.238667ms)
+✔ a foreign number is refused, not turned into an Indian one (7.460334ms)
+✔ a week-old session is refused even if the browser still sends it (12.405416ms)
+```
+
+**What was run.** On 25 December 2026, on Node.js 26.4.0 with React Router 8.5.5, React 19 and Vite 8: the type check, the build and those tests. We then ran the built server against a local stand-in for the API with form posts for a right, a wrong and an expired code, a second use once the 10 seconds were over, all 3 tries spent, a fourth send to one number, a bad key, a `429`, a `500`, dropped connections, and a key whose code had expired. Then we went through it in Chrome, tapping each button twice, with JavaScript on and off, and Verify again with 240 ms of network delay added. The live API was not called, and we did not run this on Remix v2.
+
+## Problems you will hit, and what production needs
+
+Most of these appear when the app moves from `npm run dev` to a server.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `SESSION_SECRET needs 32 characters or more` at start, though `.env` is there | `react-router dev` reads `.env`, `react-router-serve` does not | Set real environment variables on the host |
+| "Ask for a code first." after a good send | The cookie is `Secure` in a production build and the page is on plain HTTP | Serve over HTTPS |
+| `400 Bad Request` on every form post behind a proxy | React Router refuses posts whose `Origin` is not the app's own | Make the proxy pass the real host, or list the origin in `allowedActionOrigins` |
+| `useLoaderData` types are wrong after an upgrade | Remix v2 inferred them from `typeof loader` | Use `Route.ComponentProps` from `./+types/login` |
+
+Add a limit per IP address in the `send` case before launch. The API stops the fourth OTP to one number in 5 minutes, however many addresses ask, but a script that changes numbers still costs ₹0.25 for each delivered SMS. The [OTP rate limiting guide](/blog/otp-rate-limiting-guide) has starting values and a Redis version.
+
+### If you have to stay on Remix v2 for now
+
+The route keeps its shape. Import `redirect` and `createCookieSessionStorage` from `@remix-run/node`, and `Form` and `useNavigation` from `@remix-run/react`. Remix v2 has no route middleware, so call `getSession` at the top of each loader and action, and return `commitSession(session)` in a `Set-Cookie` header from each one that changes it.
+
+## Frequently Asked Questions
+
+**Q: Is Remix dead?**
+
+A: Remix v2 is end-of-life, but its code is not. It continues as React Router in framework mode, which has the same loaders, actions and forms. The Remix name now belongs to Remix 3, a separate framework.
+
+**Q: Should the request id go in a cookie or a database?**
+
+A: The signed cookie is enough. The visitor can read the id but not change it, and it is useless without the code from the SMS. Choose a database session when you need to end sessions from the server, by swapping `createCookieSessionStorage` for `createSessionStorage`.
+
+**Q: Do I need remix-auth or Zod for this?**
+
+A: No. The built-in session and two regular expressions cover it, and the API validates the number again. An auth library earns its place when you add more sign-in methods.
+
+**Q: Can I use a fetcher instead of a Form?**
+
+A: Yes, for a login box inside another page. `<fetcher.Form method="post" action="/login">` posts without a navigation. Read the message from `fetcher.data`, and the redirect after a right code still works.
+
+---
+
+Next, add the IP limit and look up or create your user by the proven number. The same login is written up for [Next.js](/blog/send-otp-nextjs-app-router), [SvelteKit](/blog/send-otp-sveltekit) and [Astro](/blog/send-otp-astro).

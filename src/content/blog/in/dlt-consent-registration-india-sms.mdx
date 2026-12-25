@@ -1,12 +1,13 @@
 ---
-title: "DLT Consent Registration India: Template vs Consent Rules"
-description: "Master DLT consent registration in India. Learn the difference between consent and template approvals under TRAI TCCCPR rules to fix blocked SMS delivery."
+title: "DLT Consent Registration India (2027): Template vs Consent Rules"
+description: "DLT consent registration in India for 2027: consent template vs content template, which SMS need explicit consent, TRAI's seven-day rules and how to revoke."
 publishedAt: "2026-08-26"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: "compliance"
 country: "in"
 author: "StartMessaging Team"
 keywords:
+  - "dlt consent registration"
   - "dlt consent registration india sms"
   - "consent template vs content template dlt"
   - "trai consent registration rules india"
@@ -14,273 +15,218 @@ keywords:
   - "why dlt sms blocked despite template approval"
   - "explicit consent registration trai"
   - "service explicit vs implicit sms dlt"
-  - "dlt free otp alternative india"
+  - "digital consent acquisition trai"
 relatedSlugs:
   - "dlt-registration-india-developer-guide"
   - "dlt-template-approval-guide"
   - "trai-sms-rules-india"
   - "dnd-ncpr-scrubbing-transactional-sms-india"
-image: "/blog/images/dlt-consent-registration-india-sms.webp"
 featured: false
+summary: "Consent registration on DLT has two layers: a consent template stating the purpose and the sender, and a consent per customer on the operators' register. Only promotional SMS and purchase-related service messages rely on it; OTPs, transactional and ordinary service messages do not. A revoked consent is removed within one business day and cannot be sought again for ninety days."
 ---
 
-> *Disclaimer: This article is for informational purposes only and does not constitute legal or regulatory advice. For formal compliance audits under TRAI regulations or the DPDP Act, consult a qualified corporate legal advisor.*
+DLT consent registration is how a business records a customer's permission on the telecom operators' shared consent register, so that its promotional SMS is delivered even when that customer has blocked the category on DND. It has two parts: a consent template you register once, and a consent recorded for each customer, which the regulation's standard route authenticates by OTP.
 
-When Nikhil, senior backend architect at Indian retail loyalty platform BazaarClub, reviewed his delivery analytics following a major customer campaign, he discovered a perplexing anomaly. His team had completed full Distributed Ledger Technology (DLT) onboarding: they registered their [Principal Entity](/blog/peid-registration-india) ID (PE-ID), secured approved 6-character Sender Headers (`BZRCLB`), and obtained approval for their message Content Templates. Yet, when sending order status updates and promotional reward alerts to 50,000 opted-in users, [delivery rates](/blog/otp-delivery-rates-india) dropped to 14% on Reliance Jio and Bharti Airtel networks. The SMS aggregator gateway returned HTTP `200 OK`, but carrier-level scrubbing logs rejected the packets with the error code `SCRUB_FAIL_NO_CONSENT_TEMPLATE`. Nikhil had hit a common regulatory hurdle in Indian business messaging: failing to understand **dlt consent registration india sms** rules and confusing Content Template approval with Consent Template binding.
+One condition decides whether any of this is your job: the category of the message. OTPs, transactional messages and service messages to your own customers need no explicit consent, so a team that sends only login codes through an [OTP API](/otp-api) registers no consent at all. This post is for teams that also send offers or follow up on inquiries. Every rule and date below was read in TRAI's own documents on 24 December 2026: the [consolidated TCCCPR text](https://www.trai.gov.in/sites/default/files/2026-11/CR_10112026.pdf), the [Third Amendment of 18 September 2026](https://www.trai.gov.in/sites/default/files/2026-09/Regulation_18092026.pdf) and TRAI's Directions on digital consent. Portal practice is quoted from Vi's FAQ and labelled as Vi's.
 
-Under the Telecom Commercial Communications Customer Preference Regulations (TCCCPR) governed by [TRAI](https://trai.gov.in), Content Templates define *what* words you are sending, whereas Consent Templates provide verifiable proof of *customer permission*. While authentication OTPs and Service Implicit messages bypass consent binding, Service Explicit and Promotional communications require active DLT Consent Registration. This guide explains the technical difference between Content and Consent templates, details carrier scrubbing rules across message categories, provides a step-by-step registration workflow on Indian operator portals, and presents developer best practices for maintaining zero-downtime messaging compliance.
+> This is informational content, not legal advice.
 
----
+## How Does DLT Consent Registration Work?
 
-## Content Template vs. Consent Template: Decoding the TRAI DLT Architecture
+It works as a second ledger beside the one for message templates: you register the wording of the question once, and the operators record each customer's answer. The regulation defines consent as "any voluntary permission, either explicit or inferred, given by the customer to Sender to receive Commercial Communication related to specific purpose, product or service", and a consent template as content "presented to the customer while acquiring his consent" that "clearly mentions purpose of the consent and details of sender".
 
-Many engineering teams treat DLT registration as a single multi-step checklist: obtain a PE-ID, register a Sender ID, approve text templates, and begin sending API requests. However, TRAI’s TCCCPR framework separates identity, content text, and legal consent into distinct ledger objects on operator DLT portals (such as Jio Trueconnect, Airtel DLT, Vodafone Idea DLT, and BSNL).
+TRAI's Advice to Senders page lists both as steps that apply only where a sender needs them, after the registrations every sender completes. [What DLT registration is](/blog/what-is-dlt-registration-india) covers those. The consent steps run like this:
 
-```
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                              TRAI DLT Compliance Hierarchy                             │
-├────────────────────────────────────────────────────────────────────────────────────────┤
-│ 1. Principal Entity ID (PE-ID)   ──> Corporate Organizational Registration               │
-│ 2. Sender Header (Header-ID)     ──> 6-Character Sender Tag (e.g., BZRCLB or STARTM)      │
-│ 3. Consent Template (Consent-ID) ──> Customer Permission Scope & Opt-In Proof           │
-│ 4. Content Template (Template-ID)──> Approved Message Text String with {#var#} Slots   │
-└────────────────────────────────────────────────────────────────────────────────────────┘
-```
+1. **Hold a registered header.** The regulation defines a consent acquirer as "any sender with registered and valid header(s)", so consent comes after your [Principal Entity](/blog/peid-registration-india) and header are approved.
+2. **Register a consent template.** On Vi's portal (FAQ at `vilpower.in/faq`, read on 24 December 2026) you open Consent template, add a new one, and give a label, the content of the message, the purpose of consent and the details needed to revoke it. Vi says its registrar validates "within 60 mins".
+3. **Show the customer that template.** Schedule I lists "Presenting content of consent acquisition template to the customer before taking consent" and "Taking agreement to the purpose of consent and details of sender".
+4. **Authenticate the customer.** The same list says: "Authenticate customer giving the consent through OTP".
+5. **The operator records the consent.** Schedule II has the register hold the customer's number, the header, the day and time, the validity period, and the type and purpose of the consent.
+6. **Scrubbing uses it.** Before delivery, each number is checked against the preference and consent registers, and Schedule I says consent "shall override choice of preference(s) made by the recipient customer".
 
-### Key Differences Between Content and Consent Templates
+Step 6 has a limit, as we read it. The Schedule lists the time-band and day checks alongside the consent check, and the override is worded for the category preference, so an offer sent on consent is still held to the recipient's time bands. Our post on [DND and NCPR scrubbing](/blog/dnd-ncpr-scrubbing-transactional-sms-india) walks through that check.
 
-A Content Template registers the precise wording of your message (e.g., `"Your order {#var#} has been shipped via {#var#}"`). In contrast, a Consent Template registers the customer relationship context and opt-in acquisition method (e.g., `"Consent collected via web checkout checkbox for account alerts"`).
+## Content Template vs. Consent Template
 
-| Compliance Dimension | DLT Content Template | DLT Consent Template |
+A content template registers what you will say; a consent template registers what the customer was asked. Approval of the first says nothing about the second, which is why a promotional SMS with an approved content template can still be dropped.
+
+| | Content template | Consent template |
 |---|---|---|
-| **Primary Purpose** | Validates exact message text & variable placeholders | Establishes legal proof of customer opt-in consent |
-| **Required For OTPs?** | Yes (Content template mandatory for traditional SMS) | **No** (OTP falls under Service Implicit — consent implied) |
-| **Required For Service Explicit?**| Yes | **Yes** (Mandatory binding required by carriers) |
-| **Required For Promotional SMS?**| Yes | **Yes** (Mandatory binding against NCPR DND scrub) |
-| **Key Portal Data Fields** | Header ID, Message Category, Variables `{#var#}` | Brand Name, Scope of Consent, Opt-in URL / Screenshot |
-| **Lifecycle & Expiry** | Permanent (unless modified or revoked) | Valid for 1 to 5 years (requires periodic renewal) |
-| **Carrier Scrubbing Action** | Drops message if text string alters by > 1 char | Drops message if receiver is on DND without valid consent |
+| What the regulation calls it | Content Template for Transaction, or for Promotion | Consent Template, "CT" |
+| What it holds | The fixed text of a message and its variable parts | The purpose of the consent and the details of the sender, as shown to the customer |
+| Ledger | Content Template Register | Consent Template Register, with each customer's consent on the separate Consent Register |
+| Needed for | Every commercial SMS | Only messages that rely on explicit consent |
+| Linked to a header | Yes. Schedule I: one content template "is not linked with more than one Header" | On Vi: "A consent template is tagged with a header, hence cannot be used with multiple headers" |
+| Language on Vi's portal | Text or regional | "Currently, only english language is supported" |
+| Yearly upkeep | Self-certified every year under regulation 22(1)(c) | The same clause names consent templates too |
+| After a misuse notice | Reviewed within ten business days | Reviewed in the same ten business days |
 
----
+The last two rows come from the regulation. A sender that fails to certify faces automatic suspension of the sender or of the uncertified headers and templates, and the [third amendment guide](/blog/tcccpr-third-amendment-sms-developer-guide) covers the ten-day review that follows a misuse notice.
 
-## Message Categories & Consent Binding Rules (Implicit vs. Explicit vs. Promotional)
+## Which SMS Need Explicit Consent, and Which Do Not?
 
-TRAI classifies commercial communications into distinct traffic categories. Understanding which category your message falls under determines whether you must bind a DLT Consent Template to your API payload.
+Only two kinds of message rely on explicit consent: promotional messages to customers who have blocked them, and service messages that facilitate a purchase still in progress. The rest run on inferred consent or need none. The regulation never says "implicit"; portals such as Vi's use Service Implicit and Service Explicit for what the text calls inferred and explicit consent.
 
-```
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                        TRAI Traffic Classification & Consent Rules                     │
-├───────────────────┬───────────────────┬───────────────────┬────────────────────────────┤
-│ Service Implicit  │ Service Explicit  │ Promotional SMS   │ Authentication OTP         │
-│ (Login OTPs,      │ (Subscription     │ (Marketing offers,│ (Instant verification      │
-│ Transaction PINs) │ updates, alerts)  │ discount codes)   │ codes)                     │
-├───────────────────┼───────────────────┼───────────────────┼────────────────────────────┤
-│ Consent Template: │ Consent Template: │ Consent Template: │ Consent Template:          │
-│ NOT REQUIRED      │ MANDATORY BINDING │ MANDATORY BINDING │ NOT REQUIRED               │
-└───────────────────┴───────────────────┴───────────────────┴────────────────────────────┘
-```
+| Message | Where it sits | Consent the regulation asks for |
+|---|---|---|
+| OTP for app login, password reset or two-factor authentication | Service message, 2(bh)(i), since the Third Amendment | None: such messages "do not require Explicit Consent" |
+| Delivery information, periodic balance alerts, warranty, recall and safety notices to your own customer | Service message, 2(bh)(i) | None |
+| A reply within thirty minutes to a transaction the customer started, such as a bank or e-commerce OTP | Transactional, 2(bt) | None |
+| Messages that facilitate an ongoing purchase | Service message, 2(bh)(ii) | Explicit consent, valid "for a period of seven days or until revoked by the customer, whichever is earlier", renewable at the customer's instance seven days at a time |
+| Follow-up after a customer's inquiry | Relationship, 2(bb)(ii) | Inferred, for an inquiry made within the seven days before the message, "in writing or through digital means" and kept "in a verifiable form by the Sender" |
+| Follow-up after a customer's application | Relationship, 2(bb)(iii) | Inferred, for an application made within the three months before the message |
+| Promotional message | "Promotional messages" definition | Delivered to subscribers who have not blocked the category, or who have given consent. With explicit digital consent it is delivered "irrespective of their preferences registered" |
+| Government message sent through DLT | 2(za) | None, and no option to block it |
 
-### 1. Service Implicit (Implicit Consent)
+Four points follow from the text. No DND preference blocks a service message of either kind; what the 2(bh)(ii) kind needs is the explicit consent itself, and the Third Amendment's memorandum says such messages "are essentially promotional commercial communications". So if the text is an offer, register it as promotional. Promotional content mixed into a transactional or service message makes the whole message promotional, so an offer line turns an order update into a message that needs consent on a DND number. Every promotional message must carry an opt-out "in the same Message". And the seven-day inquiry rule is new: the Third Amendment's explanatory memorandum says senders had been reading "inquiry" to include oral inquiries, so the inquiry now has to exist in writing or digitally. The [transactional vs promotional SMS guide](/blog/transactional-vs-promotional-sms-india) helps place a borderline message.
 
-Service Implicit messages include critical transactional notifications requested directly by the user, such as One-Time Passwords (OTPs), order confirmations, purchase receipts, and password reset codes.
+## Digital Consent Acquisition: What Has TRAI Directed So Far?
 
-Because the user initiates the transaction, consent is legally implied. You do not need to register or bind a DLT Consent Template for Service Implicit messages. However, traditional SMS routes still require an approved DLT Content Template and Header ID.
+TRAI has directed operators to build the facility, run a pilot with banks and accept older consents once they are registered; it had not published a national procedure or date for that registration when we read its site on 24 December 2026.
 
-### 2. Service Explicit (Explicit Consent Required)
+| Date | TRAI document | What it says |
+|---|---|---|
+| 19 July 2018 | TCCCPR 2018 | Creates the consent register, consent templates and the Consent Registration Function |
+| 2 June 2023 | Direction on Digital Consent Acquisition, as summarised in TRAI's press release 50 of 2023 | Operators to develop the facility within two months and roll it out in phases; consent-seeking messages from a common short code, 127xxx, naming the purpose, the scope and the brand; subscriber-initiated consent first; banking, insurance, finance and trading entities first |
+| 13 June 2025 | [Direction on a pilot project](https://www.trai.gov.in/sites/default/files/2025-06/Direction_13062025.pdf) | A three-month pilot in a regulatory sandbox with RBI-regulated banks. Banks upload consents obtained before onboarding and new ones, with an undertaking that they are genuine. The customer's operator sends a notice from 127xxx with a way to opt out, and reminds the customer fortnightly |
+| 10 December 2025 | Press release 150 of 2025 | Nine operators and eleven banks take part; notices come from 127000; the pilot is "intended for full-scale rollout only later" |
+| 18 September 2026 | Third Amendment | Explicit consent now also covers consent obtained "prior to or outside the Consent Registration Function framework, and subsequently registered in the Consent Register in accordance with the procedure specified by the Authority" |
 
-Service Explicit messages consist of transactional updates sent to existing customers that are not directly triggered by an immediate user action. Examples include account balance updates, policy renewal reminders, delivery status alerts, and loyalty point statements.
+The 2023 Direction is listed on TRAI's Directions page without a working download, so that row rests on the press release. One date disagrees inside TRAI's own documents: the Third Amendment's explanatory memorandum speaks of a "Direction dated 10.12.2025" under which the pilot with 11 banks was run, while TRAI's Directions page lists the pilot Direction at 13 June 2025 and has none dated 10 December 2025, the day press release 150 was issued. The table follows the Directions page. The 127xxx code is the [short code](/blog/long-code-vs-short-code-sms-india-otp) operators use for consent messages; since the Third Amendment the Schedule allows "any other code or SMS headers as specified by the Authority" as well, and widens its use from consent-seeking messages to all consent-related ones.
 
-Because these messages are sent asynchronously, TRAI mandates that businesses register a DLT Consent Template documenting how customer permission was obtained. If a customer is registered on the national DND (Do Not Disturb) registry, carriers will block Service Explicit messages unless a valid Consent Template ID is bound to the transmission.
+Three things were not on TRAI's site when we looked:
 
-### 3. Promotional Messaging
+- **The procedure for registering older consents.** The amendment's memorandum says the Authority "will issue further necessary directions". The Directions page, read through its entry of 10 December 2026, listed nothing on consent after 13 June 2025.
+- **A national start date.** The pilot documents speak of a later rollout and name no date.
+- **One validity period for promotional consent.** The register records a validity period for each consent, and the memorandum says the Consent Registration Function "must capture the validity of an explicit consent" where one applies. Vi's FAQ states 12 months for an acquired consent, which is Vi's wording and not the regulation's.
 
-Promotional messages include discount offers, product launches, marketing broadcasts, and upsell campaigns. Promotional SMS is strictly blocked for all phone numbers on the National Customer Preference Register (NCPR) DND list unless explicit consent has been registered on the DLT ledger and scrubbed successfully by telecom switches.
+Vi's portal also documents a CSV upload of existing consents, in a manual dated September 2021. Ask the registrar whether an upload made that way meets the amended definition before you rely on it.
 
----
+## How Is Consent Revoked, and What Are the Timings?
 
-## Step-by-Step Guide to DLT Consent Registration on Indian Operator Portals
+A customer revokes consent through their own operator, the operator removes it within one business day, and the sender may not seek it again for ninety days. Schedule II gives the customer these free modes: an SMS to 1909 with the word revoke and the sender ID, a call to 1909 or to customer care, the IVR, an approved mobile app, or a web portal with OTP.
 
-To prevent carrier packet drops on Service Explicit and Promotional campaigns, engineering and legal teams must complete DLT Consent Registration on their primary DLT operator portal (Jio, Airtel, Vi, or BSNL).
+| Clock | What it governs | Where it is |
+|---|---|---|
+| Seven days | Explicit consent for service messages about an ongoing purchase, renewable by the customer | Regulation 2(bh)(ii) |
+| Seven days | Messages after a written or digital inquiry | Regulation 2(bb)(ii) |
+| Three months | Messages after an application for a product or service | Regulation 2(bb)(iii) |
+| 1 business day | The operator removes a revoked consent from the register | Schedule II, item 7 |
+| Ninety days | Before a sender may re-acquire a revoked consent | Schedule I, item 4(2) |
+| At least 30 days | How long the contact details given for revoking must stay valid | Schedule I, item 4(2) |
+| Yearly | Self-certification of consent templates | Regulation 22(1)(c) |
 
-```
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                        DLT Consent Registration Workflow                               │
-├─────────────────┬──────────────────┬──────────────────┬────────────────┬───────────────┤
-│ 1. Access DLT   │ 2. Define Scope  │ 3. Attach Proof  │ 4. Operator    │ 5. Bind to    │
-│ Portal Console  │ & Brand Details  │ of Opt-In        │ Verification   │ Content ID    │
-└─────────────────┴──────────────────┴──────────────────┴────────────────┴───────────────┘
-```
+Consent registration breaks down in four places.
 
-### Step 1: Draft the Consent Template Scope
+**Consent is beside the point for customers with no DND preference.** TRAI's note on the pilot (`trai.gov.in/sites/default/files/qos/consent.pdf`, read on 24 December 2026) says a customer who is not registered under DND is taken to accept every promotional category, which makes a consent on the register "operationally irrelevant" for that customer. A customer registers by sector or with `BLOCK PROMO`, the all-promotional option that replaced `FULLY BLOCK` in the Third Amendment. The subscriber's side is in [what DND means for SMS](/blog/what-is-dnd-sms).
 
-Log into your DLT portal console (e.g., Jio Trueconnect or Airtel DLT) and navigate to **Consent Management > Add New Consent Template**. Enter clear, non-ambiguous details:
+**A missing consent looks like a delivery failure, not an API error.** The send request succeeds and the refusal arrives in the delivery report, so it shows up as a drop in [delivery rates](/blog/otp-delivery-rates-india) for one template. On the operators' platform the refusal is `CONSENT_FAILED` (660) or `PREFERENCE_NOT_MATCHED` (650) in BSNL's published error sheet, which our [scrubbing runbook](/blog/trai-message-scrubbing-india) reads in full, and providers translate those into their own codes. As one documented example, Exotel's status reference (`developer.exotel.com/docs/sms-api/api-reference/status-codes`, read on 24 December 2026) lists 23084 `FAILED_DLT_CONSENT_ERROR` for a recipient who needs consent registration and 23005 `FAILED_REJECTED_DND` for a recipient on the DND registry. Our [developer guide to DLT registration](/blog/dlt-registration-india-developer-guide) has the wider table.
 
-* **Consent Template Name:** Choose an internal descriptive title (e.g., `BazaarClub_Order_Notification_Consent_v1`).
-* **Brand Name:** Your registered business or brand name (e.g., `BazaarClub`).
-* **Scope of Consent:** Clearly state what types of communications the customer agreed to receive. Example:
-  > *"BazaarClub collects consent to send transactional account updates, order tracking alerts, loyalty reward summaries, and promotional event notifications to registered mobile numbers."*
+**A consent you cannot show.** When a customer complains and the sender claims consent, the memorandum says the operator verifies it with the sender and the consent "must, on its face, appear genuine to an objective, reasonable observer". The regulation text we read sets no retention period for a sender's own evidence, so keep it for as long as you rely on the consent.
 
-### Step 2: Upload Proof of Opt-In Mechanism
+**TRAI consent is not DPDP consent.** Regulation 2(k) now says nothing in TCCCPR exempts a sender from the Digital Personal Data Protection Act, 2023, and the memorandum says a revocation under TCCCPR "does not, by itself, amount to withdrawal of consent under" that Act. The [consent manager post](/blog/dpdp-consent-managers-apps-phone-numbers) covers the data side.
 
-TRAI rules mandate that businesses provide verifiable proof of how user opt-in is collected. You must upload supporting evidence:
+## What Should You Do in Your Situation?
 
-* **Web Sign-Up Screenshot:** A clear screenshot of your website registration form showing an un-prechecked opt-in checkbox with text reading: *"I agree to receive transaction updates and promotional SMS from BazaarClub."*
-* **Mobile App UI Screenshot:** Visual proof of your application's mobile onboarding screen.
-* **Privacy Policy URL:** A live link to your organization's public Privacy Policy detailing data handling under India's Digital Personal Data Protection (DPDP) Act.
+Find the row for what you send; most teams that send only login codes stop at the first one.
 
-### Step 3: Operator Verification and Content Template Binding
+| You send | Consent registration | What to do |
+|---|---|---|
+| Login OTPs only | None | Keep the OTP template free of any offer text |
+| OTPs, order updates and account alerts to your own customers | None | Register each template in the right category and mix in no promotional content |
+| Follow-ups to people who asked about a product | None, for seven days | Store the written or digital inquiry and stop when the seven days are up |
+| Offers to customers who have a DND preference | Required | Register a consent template, take consent with OTP, and send only while it stands |
+| Offers to customers with no DND preference | Not what decides delivery | Carry the opt-out in every message and expect the preference to change |
 
-Once submitted, telecom operator compliance teams review the application within 2 to 7 business days. Upon approval, the DLT portal issues a unique 19-digit **Consent Template ID** (e.g., `1001592847192837465`).
+If you do register consent, your own database has to track three clocks. The functions below are the arithmetic, with made-up sample values; `ABCDEF` is a placeholder header. We ran them on Node.js 26.4.
 
-Finally, navigate to your DLT Content Template dashboard, select your approved Service Explicit or Promotional content templates, and link the newly issued Consent Template ID. Carrier scrubbing engines will now validate messages against this active ledger link.
+```javascript
+// consent-clocks.mjs
+// The three clocks TCCCPR sets around consent, as plain date arithmetic.
 
----
+const DAY = 24 * 60 * 60 * 1000;
+const daysBetween = (from, to) => Math.floor((to - from) / DAY);
 
-## Technical Implementation: Managing Opt-In Consent & DLT Headers in Node.js
-
-From a software architecture perspective, developers must manage user opt-in states in their database while using reliable messaging APIs that simplify regulatory overhead.
-
-### Managing Opt-In Consent Logs in Node.js / Express
-
-When storing user consent to comply with DPDP Act and TRAI audit requirements, log timestamps, IP addresses, and consent version hashes:
-
-```typescript
-import crypto from 'crypto';
-import express, { Request, Response } from 'express';
-
-const app = express();
-app.use(express.json());
-
-interface UserConsentRecord {
-  userId: string;
-  phoneNumber: string;
-  consentGiven: boolean;
-  consentTimestamp: string;
-  ipAddress: string;
-  consentTemplateId: string;
-  consentHash: string;
+// Regulation 2(bb)(ii): a written or digital inquiry supports messages for seven days.
+export function inquiryStillOpen(inquiryAt, now) {
+  return daysBetween(inquiryAt, now) < 7;
 }
 
-// In-Memory / Database Consent Store
-const consentDatabase = new Map<string, UserConsentRecord>();
-
-app.post('/api/user/register-consent', (req: Request, res: Response) => {
-  const { userId, phoneNumber, consentGiven, consentTemplateId } = req.body;
-  const ipAddress = req.ip || '127.0.0.1';
-
-  if (!userId || !phoneNumber || consentGiven !== true) {
-    return res.status(400).json({ error: 'Valid user ID, phone number, and explicit consent check are required.' });
-  }
-
-  const timestamp = new Date().toISOString();
-  // Create cryptographic hash of consent payload for DPDP Act audit verification
-  const consentHash = crypto
-    .createHash('sha256')
-    .update(`${userId}:${phoneNumber}:${timestamp}:${consentTemplateId}`)
-    .digest('hex');
-
-  const record: UserConsentRecord = {
-    userId,
-    phoneNumber,
-    consentGiven: true,
-    consentTimestamp: timestamp,
-    ipAddress,
-    consentTemplateId: consentTemplateId || '1001592847192837465', // DLT Consent ID
-    consentHash,
-  };
-
-  consentDatabase.set(userId, record);
-
-  console.log(`[Consent Logged] User ${userId} opt-in registered. Hash: ${consentHash}`);
-
-  return res.status(200).json({
-    success: true,
-    message: 'User consent logged successfully for TRAI / DPDP audit compliance.',
-    consentHash,
-  });
-});
-```
-
-### Bypassing DLT Consent Complexity for Authentication OTPs
-
-While Service Explicit notifications require manual DLT Consent Registration and template binding, authentication OTPs fall under Service Implicit rules. To bypass DLT registration delays entirely for authentication flows, developers can use [StartMessaging's DLT-Free OTP API](/dlt-free-otp).
-
-```typescript
-// Sending OTP via StartMessaging (Bypasses DLT Consent Registration Overhead)
-import crypto from 'crypto';
-
-async function sendAuthenticationOtp(phoneNumber: string) {
-  // Your backend generates the code; StartMessaging delivers it
-  const otp = crypto.randomInt(100000, 1000000).toString();
-
-  const response = await fetch('https://api.startmessaging.com/otp/send', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-API-Key': process.env.STARTMESSAGING_API_KEY!,
-    },
-    body: JSON.stringify({
-      phoneNumber, // e.g. +919876543210
-      variables: { otp },
-    }),
-  });
-
-  const result = await response.json();
-  if (!response.ok) {
-    throw new Error(result.error?.message || 'OTP dispatch failed.');
-  }
-
-  // Authentication OTP delivered via pre-approved enterprise DLT routes at ₹0.25/OTP
-  // Keep data.otpRequestId: you pass it as requestId to POST /otp/verify
-  return result.data; // { otpRequestId, messageId, status: "queued" }
+// Regulation 2(bh)(ii): explicit consent for an ongoing purchase lasts seven days
+// or until revoked, and the customer can renew it seven days at a time.
+export function purchaseConsentValid(consent, now) {
+  if (consent.revokedAt) return false;
+  const start = consent.renewedAt ?? consent.grantedAt;
+  return daysBetween(start, now) < 7;
 }
+
+// Schedule I, item 4(2): after a revocation or opt-out, ask again only after ninety days.
+export function canAskAgain(revokedAt, now) {
+  return daysBetween(revokedAt, now) > 90;
+}
+
+// What your own consent row should hold. The first five fields are the ones
+// Schedule II has the operators' consent register record.
+const consent = {
+  phoneNumber: '+919876543210',
+  header: 'ABCDEF',
+  grantedAt: new Date('2027-01-04T10:00:00+05:30'),
+  validUntil: null,
+  purpose: 'offers on running shoes',
+  consentTemplateId: 'from the portal',
+  channel: 'web form, confirmed by OTP',
+  renewedAt: null,
+  revokedAt: null,
+};
+
+const on = (date) => new Date(date + 'T10:00:00+05:30');
+
+console.log(inquiryStillOpen(on('2027-01-04'), on('2027-01-10'))); // day 6
+console.log(inquiryStillOpen(on('2027-01-04'), on('2027-01-11'))); // day 7
+console.log(purchaseConsentValid(consent, on('2027-01-10')));      // day 6
+console.log(purchaseConsentValid(consent, on('2027-01-11')));      // day 7, not renewed
+console.log(canAskAgain(on('2027-01-04'), on('2027-03-15')));      // 70 days after revocation
+console.log(canAskAgain(on('2027-01-04'), on('2027-04-06')));      // 92 days after revocation
 ```
 
----
+It prints `true`, `false`, `true`, `false`, `false`, `true`. The regulation does not spell out how the first and last day of each period are counted, so the functions take the cautious reading: seven full days end a seven-day period, and ninety full days must pass before you ask again.
 
-## Regulatory Audit & DPDP Act Compliance Checklist for Developers
+The first row of the table is where the StartMessaging OTP API sits. Through it we send OTPs only, as one approved message on our own registration: `Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.` An OTP for authentication is a service message that needs no explicit consent, so there is no consent template to register, and the request has no consent or DLT field in it:
 
-To maintain full compliance across TRAI regulations and India's Digital Personal Data Protection (DPDP) Act, engineering teams should implement this operational checklist:
-
-```
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                        Compliance & Audit Control Checklist                            │
-├───────────────────┬───────────────────┬───────────────────┬────────────────────────────┤
-│ 1. Bind Consent   │ 2. Audit Opt-In   │ 3. Handle Opt-Out │ 4. Maintain Audit Logs     │
-│ Verify DLT IDs    │ Log IP address &  │ Process revocation│ Store timestamped hashes   │
-│ link to Explicit  │ timestamp during  │ requests within   │ for 24+ months for TRAI    │
-│ content templates │ user sign-up      │ 24 hours          │ audit inspection           │
-└───────────────────┴───────────────────┴───────────────────┴────────────────────────────┘
+```bash
+curl -X POST https://api.startmessaging.com/otp/send \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -H "X-Idempotency-Key: $(uuidgen)" \
+  -d '{
+    "phoneNumber": "+919876543210"
+  }'
 ```
 
-1. **Verify DLT Consent Binding for Explicit Traffic:** Audit your DLT portal dashboard to ensure every Service Explicit and Promotional Content Template has an active, bound Consent Template ID.
-2. **Enforce Un-prechecked Checkboxes:** Under the DPDP Act and TRAI guidelines, consent checkboxes on signup forms must not be pre-selected. The user must perform an affirmative action to opt in.
-3. **Automate Consent Revocation (Opt-Out):** If a user texts "STOP" or unchecks communication preferences in their account settings, your database must immediately flag the record and suppress further Service Explicit messages within 24 hours.
-4. **Maintain Timestamped Audit Logs:** Store consent records (including user ID, IP address, timestamp, and consent version) in an immutable log format for a minimum of 24 months to satisfy TRAI regulatory audits.
-5. **Separate Authentication OTP Pipelines:** Isolate authentication OTP traffic onto dedicated Service Implicit or DLT-free routes. Never combine marketing text with login codes, as doing so reclassifies the message as Promotional and triggers DND consent scrubbing drops.
-
----
+That sends a 6-digit code we generate, at ₹0.25 per OTP charged when the operator confirms delivery. The only thing added is Razorpay's gateway fee when you top up: 2% plus GST on that fee. You cannot change the text or the sender name, and a one-time KYC, usually reviewed within 1 to 2 business days, comes before the first send; [sending OTP without your own DLT registration](/dlt-free-otp) has the steps. Our terms of use say other SMS types, such as transactional alerts or promotional messages, and sending on your own DLT header and templates are available on request, and on that route the consent rules above apply to your promotional traffic.
 
 ## Frequently Asked Questions
 
 **Q: Is DLT consent registration required for sending SMS OTPs in India?**
 
-A: No. One-Time Passwords (OTPs) and transactional verification codes fall under the Service Implicit message category. Because the user explicitly requests an OTP during login or checkout, consent is legally implied. Service Implicit messages require a valid DLT Content Template and Header ID on traditional SMS routes, but they do not require a separate DLT Consent Template.
+A: No. An OTP for app login, password reset or two-factor authentication is a service message under regulation 2(bh)(i), which says such messages "do not require Explicit Consent", and an OTP for a customer-initiated transaction is transactional under 2(bt). Both still need a registered sender, header and content template, your own or your provider's.
 
 **Q: What is the main difference between a DLT content template and a consent template?**
 
-A: A DLT Content Template defines the exact text string, character length, and dynamic variable placeholders (`{#var#}`) of your message. A DLT Consent Template registers the legal scope of permission obtained from the customer (e.g., website opt-in form proof and privacy policy link). Content templates validate *what* you say, while consent templates prove *that you have permission* to send it.
+A: A content template is the registered text of a message, with its fixed and variable parts. A consent template is the wording shown to a customer when you ask for permission, and the regulation says it must state the purpose of the consent and the details of the sender. Each customer's consent is then recorded separately on the consent register.
 
-**Q: Why are my Service Explicit SMS messages failing delivery even after content template approval?**
+**Q: Why are my promotional SMS blocked even after content template approval?**
 
-A: If your Service Explicit or Promotional content template is approved but not bound to an active, approved DLT Consent Template ID, telecom operator switches automatically subject the traffic to National Customer Preference Register (NCPR) DND scrubbing. If a recipient has active DND enabled on their mobile number, the carrier drops the message due to missing consent proof.
+A: Because template approval covers the text, and delivery is decided by the recipient's registers. A promotional message reaches a customer who has not blocked the category, or one whose explicit consent to you is on the consent register. If the customer has a DND preference and no consent is recorded, the message is not delivered.
 
-**Q: How long does a registered DLT consent template remain valid in India?**
+**Q: How does a customer revoke consent given to a business?**
 
-A: DLT Consent Templates are typically approved with a validity period of 1 to 5 years, depending on the telecom operator portal (Jio, Airtel, Vi, BSNL). Businesses must periodically renew their consent templates and re-verify their customer opt-in acquisition mechanisms to maintain active status on the DLT ledger.
+A: Through their own operator: an SMS to 1909 with the word revoke and the sender ID, a call to 1909 or customer care, the IVR, an approved app, or a web portal with OTP. Schedule II gives the operator 1 business day to remove the consent, and Schedule I bars the sender from re-acquiring it for ninety days.
+
+**Q: How long is a consent valid under TRAI's rules?**
+
+A: It depends on the kind. Explicit consent for service messages about an ongoing purchase lasts seven days and can be renewed by the customer. For promotional consent the regulation fixes no single period: the register records a validity period for each consent. Vi's FAQ states 12 months, as read on 24 December 2026.
 
 ---
 
-After binding his approved DLT Consent Templates to BazaarClub’s Service Explicit campaigns and migrating authentication OTPs to StartMessaging’s DLT-free OTP API (at ₹0.25/OTP), Nikhil resolved his delivery failures. Promotional alerts reached opted-in customers successfully, while login OTPs delivered in under 3 seconds with zero DLT consent overhead.
-
-Looking for zero-friction OTP verification for your app? [Sign up for StartMessaging](https://app.startmessaging.com/register) to start sending DLT-free SMS OTPs at ₹0.25/OTP, or explore our [OTP API documentation](/otp-api) to ship reliable authentication in under 5 minutes.
+Sort your templates by category first, because that decides whether you need consent registration at all. If login codes are the only SMS your product sends, [create a StartMessaging account](https://app.startmessaging.com/register) and send them with no consent template to register.

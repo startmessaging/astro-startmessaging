@@ -1,81 +1,166 @@
 ---
-title: "OTP Delivery Status: Polling APIs vs Webhooks in Production"
-description: "Polling vs webhooks for OTP delivery status in production: delivery receipts, retry logic without duplicate sends, and patterns for TRAI-compliant SMS."
+title: "Polling vs Webhooks for OTP Delivery Status: Costs and Limits"
+description: "Polling vs webhooks for OTP delivery status: how each design works, the request arithmetic at 100 OTPs a minute, where each one fails and a decision table."
 publishedAt: "2026-04-16"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "SMS delivery status API"
-  - "OTP delivery webhook"
-  - "poll SMS status"
+  - "polling vs webhooks"
+  - "webhook vs polling"
+  - "sms delivery status polling"
+  - "delivery status webhook"
+  - "api polling rate limit"
+  - "otp delivery receipt"
   - "message status callback"
-  - "SMS API idempotency"
-  - "delivery receipt OTP"
-  - "transactional SMS delivery status"
-  - "DLT SMS delivery receipt India"
-  - "TRAI SMS OTP tracking"
-  - "bulk SMS status API"
-  - "OTP SMS gateway India"
+  - "whatsapp webhook vs polling"
 relatedSlugs:
+  - "webhooks-otp-delivery-status-guide"
   - "idempotency-keys-otp"
   - "otp-verification-flow"
   - "migrate-sms-provider-checklist"
 featured: false
+summary: "Polling means your server asks for a message's status on a schedule; a webhook means the provider calls you when it changes. StartMessaging's SMS OTP API offers polling only; its WhatsApp API sends webhooks. At a steady 100 OTPs a minute, sending, verifying and a 7-check backoff use at most 900 of the 1,200 requests allowed per IP each minute."
 ---
 
+Polling vs webhooks comes down to who makes the request. With polling, your server asks the provider for a message's status on a schedule. With webhooks, the provider calls your HTTPS endpoint when the status changes. Polling spends requests against a rate limit; webhooks need a public, signed receiver that is always up.
 
-Our 
-        [deliverability checklist](/blog/otp-sms-deliverability-checklist) 
-        focuses on templates, numbers, and carriers. This post covers a separate
-        topic: **how your backend learns whether an OTP SMS was delivered** 
-        and how to act on that signal—without re-explaining DLT or sender IDs.
+On StartMessaging the channel decides for you. The [SMS OTP API](/otp-api) has no delivery webhooks, so SMS status is polled with `GET /messages/:id`, and the WhatsApp API pushes signed `message.*` events. This post has one job: comparing the two designs, with the request arithmetic at 100 OTPs a minute against our documented limits (200 requests in 10 seconds on send and on verify, 1,200 a minute per IP), the ways each one fails and a decision table. It has no build steps. The code for both is in [tracking OTP delivery status end to end](/blog/webhooks-otp-delivery-status-guide).
 
+## How polling and webhooks each report a delivery status
 
-## Different From Deliverability Guides
+Both designs answer the same question, "what happened to message X?", and differ in who starts the conversation.
 
-Deliverability asks "will the message arrive?" Status tracking
-        asks "did it arrive yet, and what state is it in?" You need
-        both for support tooling and for smart resend UX.
+**Polling.** The send response gives you a message id. You call a status endpoint with that id, read the current status, and repeat until it is final. You choose the timing, you can ask from anywhere that can make an outbound HTTPS request, and nothing is lost if your server is down: the status waits at the API until you ask. The cost is that you learn of a change only at your next check.
 
+That delay is the gap between checks. Say you check at 2, 7, 17, 37, 77, 157 and 277 seconds after the send, the schedule the build tutorial uses:
 
-## Polling the Messages API
+| The status becomes final at | The next check is at | You learn it this late |
+|---|---|---|
+| 1 second | 2 seconds | 1 second |
+| 4 seconds | 7 seconds | 3 seconds |
+| 20 seconds | 37 seconds | 17 seconds |
+| 100 seconds | 157 seconds | 57 seconds |
 
-After you call send OTP, you receive an identifier. Polling means
-        calling a status endpoint on a schedule until the terminal state
-        (delivered, failed, expired) appears. Advantages: simple mental model,
-        works behind strict firewalls. Disadvantages: latency to learn failure,
-        wasted requests if you poll too often.
+The arrival times in the first column are examples for the arithmetic, not measurements. Checking more often shrinks the delay and multiplies the requests, which is the whole trade.
 
+**Webhooks.** You register an HTTPS address once and receive a signing secret. Each time a status changes, the provider sends a `POST` with a JSON body and a signature. You verify the signature, store the event and answer `2xx`. You make no request at all, and you learn of a change as fast as one HTTP request can reach you. In exchange you run a public endpoint, and you inherit three properties of any push system: an event can arrive twice, events can arrive out of order, and anyone on the internet can post to your address, which is why the signature exists.
 
-Combine polling with 
-        [idempotency keys](/blog/idempotency-keys-otp) 
-        so a background job that rechecks status never accidentally triggers a
-        second billable send.
+If you are new to the flow around this, [how OTP works step by step](/blog/how-otp-works-step-by-step) shows where delivery sits between the send and the verification.
 
+## What each StartMessaging API offers today
 
-## Webhooks and Event-Driven Flows
+The SMS OTP API offers polling only, and the WhatsApp API offers webhooks with a lookup endpoint beside them. Everything in this table is from the [SMS OTP API reference](/docs/sms/send-sms), the [WhatsApp webhooks reference](/docs/whatsapp/webhooks) and the [API limits page](/limits).
 
-Webhooks push status changes to your HTTPS endpoint. They reduce poll
-        traffic and speed up analytics when your provider supports them. Costs:
-        you must verify signatures, handle retries, and keep endpoints highly
-        available. Many teams use a queue: webhook handler enqueues an event,
-        workers update user-visible state.
+| | SMS OTP API | WhatsApp API |
+|---|---|---|
+| Delivery webhooks | None | `message.sent`, `message.delivered`, `message.read`, `message.failed`, signed with HMAC-SHA256 |
+| Status lookup | `GET /messages/:id` | `GET /api/v1/messages/{id}` |
+| Statuses | `initiated`, `queued`, `sent`, `delivered`, `failed` | `queued`, `sent`, `delivered`, `read`, `failed` |
+| Request limits | 200 requests in 10 seconds on send and on verify; 1,200 a minute per IP across all endpoints | Per workspace, by plan: 60 a minute on Developer Free up to 1,200 on Business |
+| Past the limit | `429`. The reference names a `Retry-After` header on the send limit's `429` and states none for the verify limit or the per-IP limit | `429` with a `Retry-After` header |
+| Webhook endpoints | Not applicable | 5 on the free trial, 2 on Developer, 1 on Team, 5 on Business |
+| Retries of a failed delivery | Not applicable | After 1 minute, 5 minutes, 30 minutes, 2 hours, 6 hours and 12 hours |
 
+So for an SMS OTP the design question is not "polling or webhooks?" but "how do I poll without wasting requests?". For WhatsApp it is "what do I still need besides the webhook?". The next two sections take them in turn.
 
-## Linking Status to User Experience
+One note on the `429` row. The HTTP specification defines `429 Too Many Requests` as too many requests "in a given amount of time" and adds that it "does not define how the origin server identifies the user, nor how it counts requests" ([RFC 6585, section 4](https://www.rfc-editor.org/rfc/rfc6585#section-4), read on 24 December 2026). That is why the limit rows differ: our SMS API counts per IP address and our WhatsApp API counts per workspace. Read the counting rule of any API before you size a poller against it.
 
-When status is *failed*, your UI should offer resend—not silent
-        failure. When status is *delayed*, show honest timing copy. Align
-        with the state machine described in 
-        [our OTP verification flow guide](/blog/otp-verification-flow)
-        . If you switch providers, replay the same patterns using 
-        [migration practices](/blog/migrate-sms-provider-checklist)
-        .
+## What polling costs in requests at 100 OTPs a minute
 
+At a steady 100 OTPs a minute, sending, verifying and a poller that backs off use at most 900 of the 1,200 requests a minute the SMS API allows per IP, and a poller on a fixed 2-second interval can push that to 3,200. No page of ours lists a charge for a status request: the SMS OTP API's price is ₹0.25 per delivered OTP. What a status request spends is request budget, and your sends and verifies draw on the same budget.
 
-## FAQ
+Say an app sends 100 SMS OTPs a minute at its peak, with one send and one verify per OTP. Take two cases. Healthy: every message reaches a final status 5 seconds after the send. Incident: an operator problem leaves every message at `sent`, so no check ever sees a final status. Requests a minute are 100 × (2 + status checks per OTP).
 
-See above.
+Two assumptions sit behind every count. The OTPs arrive at a steady rate, not in bursts. And a check made in the very second a message becomes final already sees the final status; without that, the 1-second poller needs a sixth check on a healthy day and its total is 100 × 8 = 800, not 700, while the other two rows stay as they are.
 
+| Polling design | Checks per OTP, healthy | Requests a minute, healthy | Checks per OTP, incident | Requests a minute, incident |
+|---|---|---|---|---|
+| Backoff at 2, 7, 17, 37, 77, 157, 277 seconds, then stop | 2 | 100 × 4 = 400 | 7 | 100 × 9 = 900 |
+| Every 2 seconds, give up at 60 seconds | 3 | 100 × 5 = 500 | 30 | 100 × 32 = 3,200 |
+| Every second, give up at 60 seconds | 5 | 100 × 7 = 700 | 60 | 100 × 62 = 6,200 |
+
+Three things follow from the table.
+
+1. **On a healthy day all three fit.** 400, 500 and 700 are each under 1,200. This is why a fixed interval looks fine in testing.
+2. **Polling load peaks during an incident.** The messages that never become final are the ones polled longest. The backoff rises from 400 to 900, which is 75% of the limit. The 2-second poller rises from 500 to 3,200, 2.7 times the limit, and the 1-second poller to 6,200, 5.2 times the limit.
+3. **Over the limit, logins fail too.** The 1,200 is counted across all endpoints, so once status checks exhaust it, `POST /otp/send` and `POST /otp/verify` from the same IP get `429` as well. A poller with no cap turns a delivery problem into a login outage.
+
+Size for the incident column. Dividing 1,200 by the requests per OTP gives the highest steady rate one IP can carry: 1,200 / 9 = 133 OTPs a minute with the backoff, 1,200 / 32 = 37 with the 2-second poller and 1,200 / 62 = 19 with the 1-second poller. In an incident fewer users reach the verify step, which lowers each total by up to 100; it does not change the order.
+
+Which limit you meet first depends on the shape of the traffic. At a steady rate it is the per-IP limit: 100 sends spread evenly over a minute is about 17 in 10 seconds against the 200 allowed on `POST /otp/send`, the same holds for verify, and keeping up 200 sends every 10 seconds would on its own be 1,200 requests a minute, the whole per-IP budget. In a burst it is the 10-second limit: the 201st send inside 10 seconds gets a `429` from the send limit when only 201 of the minute's 1,200 requests are used. So the 10-second limits cap bursts on send and on verify, and the per-IP limit caps the minute's total, which is what status checks draw down. The reference lists no 10-second limit for `GET /messages/:id`, so a burst of status checks is bounded only by the per-IP limit and by your own cap.
+
+The same sum applies if you poll the WhatsApp API where you could have used webhooks. On the Team plan a workspace has 300 requests a minute. Sending 100 messages a minute uses 100 of them; polling each message twice adds 200 and uses the rest. With webhooks the same traffic uses 100. Our guide to [fixing OTP rate limit errors](/blog/otp-rate-limit-error-fix) covers what to do once a `429` has already started.
+
+## What webhooks cost you to run
+
+Webhooks cost no status requests, but they move the work to your side: you run a receiver that is public, verified and tolerant of repeats. The events are requests we make to you, so they spend none of your plan's request budget. Per message you can receive up to three status events (`sent`, `delivered`, `read`), so 100 messages a minute means up to 300 inbound requests a minute for your endpoint to answer.
+
+What the receiver has to do, from the webhooks reference:
+
+- **Be reachable.** A public `https://` address on port 443. Localhost and private addresses are refused.
+- **Verify every delivery.** Compute HMAC-SHA256 over the `X-SM-Timestamp` value, a dot and the raw body with the whole `whsec_` secret, compare it with each `v1=` value in `X-SM-Signature`, and refuse a timestamp more than 5 minutes from your clock.
+- **Answer fast.** A request has 10 seconds in all. Anything other than a `2xx`, a redirect included, counts as a failure.
+- **Expect repeats and disorder.** Delivery is at least once and unordered. Deduplicate on the event `id` in the body and never move a status backwards.
+- **Stay within the plan's endpoints.** Team includes one, so staging and production cannot each have their own in one workspace.
+
+A webhook also cannot tell you about silence. A phone that stays switched off produces no delivery event while it is off, so "no event yet" and "my endpoint missed it" look the same from your side. The fix is a deadline: if a message has no final status after a few minutes, look it up once with `GET /api/v1/messages/{id}`. That is polling again, used as a repair and costing one request per unsettled message, not one per message.
+
+## Where each design fails
+
+Polling fails by spending too much or stopping too soon; webhooks fail by missing, repeating or reordering events. The retry and disable rules below are from the webhooks reference.
+
+| Situation | Polling | Webhooks |
+|---|---|---|
+| Your server is down for 10 minutes | Nothing is lost; ask when you are back | Deliveries fail and are retried after 1 minute, then 5, then 30. An event from the first minutes of the outage fails at 0, 1 and 6 minutes and reaches you on the retry at 36 minutes |
+| Your server is down for a day | Nothing is lost if the schedule is stored in a database | Each event gets seven attempts in about 20 hours. An endpoint is turned off after 50 exhausted deliveries in a row, or 24 hours of failing with at least 3 exhausted, and events are not kept while it is off |
+| Messages stall at `sent` | Requests rise to the poller's maximum; a fixed interval can exhaust the per-IP limit | No events arrive; without a deadline you never notice |
+| A deploy restarts the process | Timers held in memory vanish and rows stay without an outcome | Requests during the restart fail and return a minute later |
+| The same change is processed twice | Only if two workers pick the same row | Normal: delivery is at least once |
+| Someone forges a status | Not a concern: you made the request yourself, over HTTPS, with your key | Possible until you verify the signature and the timestamp |
+| The status changes after you stopped | Missed unless a later re-check runs; an SMS OTP is charged when the operator confirms delivery, which can be after your last check, and the reference does not say how long `sent` can last | Still delivered to you, as long as the endpoint is up |
+
+Two rows deserve a second look. The first row means a webhook is fast only when your endpoint answers the first attempt: the first retry is a full minute later, which is a long time on a login screen, and three failures in a row deliver an event 36 minutes late, long after a 5-minute or 10-minute login code has expired. And the last row is why a polling design needs a slow second pass: a message recorded as unconfirmed can still be delivered and charged later, and only a re-check will show it. The reference does not say how long a message can stay at `sent`, so no documented cut-off tells you when to stop re-checking; that is your call.
+
+## Which one to use: a decision table
+
+Use webhooks where the API offers them and you can run a public endpoint, poll with a backoff and a stop condition everywhere else, and add the other design as a repair when every message must end with a recorded outcome.
+
+| Your situation | Use | Why |
+|---|---|---|
+| SMS OTP through StartMessaging | Polling with a backoff, at most 7 checks | The SMS OTP API has no delivery webhooks |
+| WhatsApp OTP or messages through StartMessaging | Webhooks, plus one lookup at a deadline | Events are pushed; the lookup covers a missed event and a silent phone |
+| You need a status only when a user complains | One request on demand | No schedule at all: one request per question |
+| No public HTTPS address (a cron job, a script, a network that accepts no inbound traffic) | Polling | A webhook needs a public address on port 443 |
+| The status drives the screen within a few seconds | Webhooks where offered; otherwise tight first checks | Polling's delay is the gap between checks |
+| Volume is near the request limit | Webhooks where offered; otherwise fewer checks, not faster ones | Every check is a request taken from sends and verifies |
+| Every message must end with a recorded outcome | Both | Each design has one way to miss a late change |
+
+If you send through more than one provider, keep the choice out of your business code. An [SMS API abstraction layer](/blog/sms-api-abstraction-layer-multiple-providers) can expose one "status changed" event to the rest of the system whether it came from a poll or a push, and the login screen then follows the states in the [OTP verification flow](/blog/otp-verification-flow) without knowing which.
+
+## Frequently Asked Questions
+
+**Q: Is polling or a webhook better for OTP delivery status?**
+
+A: A webhook is better when the provider offers one and you can run a public, verified endpoint: it costs no status requests and reports a change as it happens. Polling is better when you have no public endpoint, need a status only now and then, or the API offers nothing else. For records that must be complete, use one as the main path and the other as a repair.
+
+**Q: Does StartMessaging send SMS delivery webhooks?**
+
+A: No. The SMS OTP API has no delivery webhooks; you poll `GET /messages/:id` with the `messageId` from the send response. The WhatsApp API does send webhooks, including `message.sent`, `message.delivered`, `message.read` and `message.failed`, each signed with HMAC-SHA256.
+
+**Q: How many API requests does polling an OTP status use?**
+
+A: As many as your schedule allows per message. A backoff that checks at 2, 7, 17, 37, 77, 157 and 277 seconds and stops at a final status uses 1 or 2 requests when a message is final within 7 seconds and 7 at most. At 100 OTPs a minute that is at most 900 requests a minute with sends and verifies included, against a limit of 1,200 a minute per IP.
+
+**Q: Do webhooks count against my API rate limit?**
+
+A: No. Webhook deliveries are requests StartMessaging makes to your endpoint, so they spend none of your plan's requests a minute. Looking a message up with `GET /api/v1/messages/{id}` is a request of yours and does count.
+
+**Q: What happens to webhook events while my server is down?**
+
+A: Each failed delivery is retried after 1 minute, 5 minutes, 30 minutes, 2 hours, 6 hours and 12 hours, which is seven attempts in about 20 hours. An endpoint that keeps failing is turned off, and events are not kept while it is off. After an outage, look up the messages that still have no final status.
+
+---
+
+Poll SMS OTP status with a backoff that stops, take WhatsApp status from webhooks with one lookup as a repair, and size any poller for the day messages stall. The working code for both is in the [delivery status tracking tutorial](/blog/webhooks-otp-delivery-status-guide), and you can create an API key at [app.startmessaging.com](https://app.startmessaging.com/register).

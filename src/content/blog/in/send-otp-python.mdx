@@ -1,411 +1,496 @@
 ---
-title: "Send OTP via SMS in Python (Requests)"
-description: "Python tutorial to send and verify SMS OTPs with the requests library and StartMessaging API, plus Flask and Django integration examples and rate limiting."
+title: "Send OTP in Python with requests: SMS Verification Tutorial"
+description: "Send OTP in Python with requests: a small client with safe retries, a terminal script to try it, a Flask login and pytest tests that never send a real SMS."
 publishedAt: "2026-01-18"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
+  - "send otp in python"
   - "send otp python"
   - "python otp sms"
   - "otp api python requests"
   - "python sms verification"
-  - "startmessaging python"
+  - "python otp verification code"
   - "flask otp sms"
-  - "django otp verification"
+  - "python otp without dlt"
 relatedSlugs:
+  - "send-otp-django"
+  - "send-otp-flask"
+  - "send-otp-fastapi"
   - "send-otp-nodejs"
-  - "otp-verification-flow"
 featured: false
+summary: "Python needs one library, requests, and two HTTPS calls to verify a phone number by SMS. The platform creates the 6-digit code, so your program keeps only a request id. This tutorial builds a client that repeats a lost send with the same idempotency key, runs it from a terminal and a Flask login, and tests it with pytest."
 ---
 
+To send OTP in Python, post the user's +91 number to `/otp/send` with `requests`, keep the `requestId` that comes back, and post it with the typed code to `/otp/verify`. The [StartMessaging OTP API](/otp-api) generates, texts and checks the 6-digit code, so your program never creates or stores one.
 
-Sending OTP (one-time password) messages via SMS is a core requirement
-        for most Indian web and mobile applications. In this tutorial, you will
-        learn how to integrate OTP sending and verification into a Python
-        application using the 
-        [StartMessaging API](/features) and the popular 
-        `requests` library.
+This tutorial builds that as one importable module for any Python program: a script, a queue worker or a web app. You will run it from a terminal, put it behind a small Flask login and test it with pytest: four short files in all. Most of the page is about things only Python does: `requests` has no default timeout, a refused response is falsy, and urllib3 will not repeat a POST until you tell it to.
 
+## Set up Python, requests and an API key
 
-By the end of this guide you will have a reusable OTP client class, a
-        working Flask example, and tips for integrating with Django. All for Rs
-        0.25 per OTP with no DLT hassle on your end.
+You need Python 3.10 or newer, which is the minimum for `requests` 2.34, and one package. Flask and pytest are for steps 3 and 4.
 
-
-## Prerequisites
-
-
-- **Python 3.8+** installed on your system.
-- **A StartMessaging account** —  [sign up here](https://app.startmessaging.com/register)  and add funds to your wallet.
-- **An API key** starting with `sm_live_`, created from the  [API Keys page](https://app.startmessaging.com/api-keys) .
-
-
-
-## Install and Configure
-
-Install the `requests` library and 
-        `python-dotenv` for loading environment variables:
-
-      
 ```bash
-pip install requests python-dotenv
+python3 -m venv .venv && source .venv/bin/activate
+pip install requests flask pytest
+export STARTMESSAGING_API_KEY=sm_live_your_api_key_here
 ```
 
+The key comes from the **API Keys** page of a [StartMessaging account](https://app.startmessaging.com/register). Finish mobile verification and the one-time KYC first, because a send answers `403 FORBIDDEN` until then. Each OTP costs ₹0.25, charged when the operator confirms delivery, and you need no [DLT registration of your own](/dlt-free-otp).
 
-Create a `.env` file in your project root:
+## Step 1: Write a client that retries only the send
 
-      
-```bash
-# .env
-STARTMESSAGING_API_KEY=sm_live_xxxxxxxxxxxxxxxxxxxx
-```
+The client is one class around a `requests.Session`, with a retry policy attached to the send address and to nothing else. Save this as `otp.py`:
 
-
-Load the configuration:
-
-      
-```typescript
-import os
-from dotenv import load_dotenv
-
-load_dotenv()
-
-API_KEY = os.environ["STARTMESSAGING_API_KEY"]
-BASE_URL = "https://api.startmessaging.com"
-```
-
-
-## Send an OTP
-
-The `/otp/send` endpoint accepts a JSON body with the
-        phone number in E.164 format and a `variables` object
-        containing `otp`, the 4–6 digit code your backend generates.
-        It returns an `otpRequestId` you will use later for
-        verification.
-
-      
 ```python
-import secrets
-import requests
+"""StartMessaging OTP client: plain HTTPS and JSON through requests."""
 
-def generate_otp() -> str:
-    """Cryptographically secure 6-digit code."""
-    return f"{secrets.randbelow(1_000_000):06d}"
-
-def send_otp(phone_number: str) -> dict:
-    """Send an OTP to the given phone number."""
-    response = requests.post(
-        f"{BASE_URL}/otp/send",
-        json={
-            "phoneNumber": phone_number,
-            "variables": {"otp": generate_otp()},
-        },
-        headers={
-            "Content-Type": "application/json",
-            "X-API-Key": API_KEY,
-        },
-        timeout=10,
-    )
-    response.raise_for_status()
-    return response.json()["data"]
-
-# Usage
-result = send_otp("+919876543210")
-print(f"OTP sent. OTP request ID: {result['otpRequestId']}")
-print(f"Message ID: {result['messageId']}")
-```
-
-
-The response `data` object contains:
-
-
-
-- `otpRequestId` — unique identifier to use during verification.
-- `messageId` — ID of the SMS; pass it to `GET /messages/:id` to check delivery status.
-- `status` — initial message status, usually `queued`.
-
-The top-level `requestId` in the response envelope is a request trace ID, not the OTP ID.
-
-
-
-## Verify the OTP
-
-After the user enters the code they received, send it to 
-        `/otp/verify` as `otpCode`, with the `otpRequestId` passed as `requestId`:
-
-      
-```
-def verify_otp(request_id: str, otp_code: str) -> bool:
-    """Verify an OTP code. Returns True if valid."""
-    response = requests.post(
-        f"{BASE_URL}/otp/verify",
-        json={"requestId": request_id, "otpCode": otp_code},
-        headers={
-            "Content-Type": "application/json",
-            "X-API-Key": API_KEY,
-        },
-        timeout=10,
-    )
-    response.raise_for_status()
-    return response.json()["data"]["verified"]
-
-# Usage
-is_valid = verify_otp(result["otpRequestId"], "384920")
-if is_valid:
-    print("Phone number verified!")
-```
-
-
-## Reusable OTP Client Class
-
-For cleaner code, wrap the API calls in a client class that handles
-        headers, timeouts, and error formatting in one place:
-
-      
-```python
-import secrets
+import re
 import uuid
+
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util import Retry
 
-class StartMessagingOTP:
-    """Thin client for the StartMessaging OTP API."""
+BASE_URL = "https://api.startmessaging.com"
+TIMEOUT = (3.05, 10)  # seconds to connect, seconds to wait for an answer
 
-    def __init__(self, api_key: str, base_url: str = "https://api.startmessaging.com"):
+# Mounted on /otp/send only. The key is a request header, so every retry repeats it.
+SEND_RETRY = Retry(
+    total=3,
+    read=1,  # after a read timeout, ask once more
+    allowed_methods={"POST"},  # urllib3 never retries a POST unless told to
+    status_forcelist={409, 500, 502, 503, 504},  # 409: the first request is still running
+    backoff_factor=0.5,  # waits 0, 1 and 2 seconds
+    respect_retry_after_header=False,  # a 429 goes back to the caller at once
+    raise_on_status=False,  # hand over the last response, not a MaxRetryError
+)
+
+# [0-9], not \d: in Python \d also matches Devanagari and other Unicode digits.
+INDIAN_MOBILE = re.compile(r"(?:\+91|91|0)?([6-9][0-9]{9})")
+
+
+class OtpError(Exception):
+    """A refused or failed call. Branch on .code, never on the message."""
+
+    def __init__(self, code, status=None, attempts_left=None, retry_after=None, trace_id=None):
+        super().__init__(f"{code} (HTTP {status}, request {trace_id})")
+        self.code = code
+        self.status = status  # None when no answer arrived
+        self.attempts_left = attempts_left  # sent with OTP_INVALID
+        self.retry_after = retry_after  # sent with a 429
+        self.trace_id = trace_id  # the HTTP call's id, for support
+
+
+def to_indian_mobile(raw):
+    """'098765 43210' -> '+919876543210', or None if it is not an Indian mobile."""
+    match = INDIAN_MOBILE.fullmatch(re.sub(r"[\s-]", "", str(raw)))
+    return f"+91{match[1]}" if match else None
+
+
+class OtpClient:
+    def __init__(self, api_key, base_url=BASE_URL):
         self.base_url = base_url
-        self.session = requests.Session()
-        self.session.headers.update({
-            "Content-Type": "application/json",
-            "X-API-Key": api_key,
-        })
-        self.session.timeout = 10  # seconds
+        self.http = requests.Session()  # keeps the TLS connection open between calls
+        self.http.headers["X-API-Key"] = api_key
+        self.http.mount(f"{base_url}/otp/send", HTTPAdapter(max_retries=SEND_RETRY))
 
-    def send(self, phone_number: str, idempotency_key: str | None = None) -> dict:
-        """Send an OTP. Returns dict with otpRequestId, messageId, status."""
-        payload = {
-            "phoneNumber": phone_number,
-            # Your backend generates the code; StartMessaging delivers it
-            "variables": {"otp": f"{secrets.randbelow(1_000_000):06d}"},
-        }
-        if idempotency_key:
-            payload["idempotencyKey"] = idempotency_key
-        else:
-            payload["idempotencyKey"] = str(uuid.uuid4())
+    def send(self, phone_number, key=None):
+        """Text a platform-generated code. Returns data: requestId, messageId, expiresAt."""
+        key = key or str(uuid.uuid4())  # one key per OTP: the same key never texts twice
+        return self._post("/otp/send", {"phoneNumber": phone_number}, {"X-Idempotency-Key": key})
 
-        resp = self.session.post(f"{self.base_url}/otp/send", json=payload)
-        resp.raise_for_status()
-        return resp.json()["data"]
+    def verify(self, request_id, code):
+        """Return the proven phone number, or raise OtpError."""
+        return self._post("/otp/verify", {"requestId": request_id, "otpCode": code})["phoneNumber"]
 
-    def verify(self, request_id: str, otp_code: str) -> bool:
-        """Verify an OTP code. Returns True if verified."""
-        resp = self.session.post(
-            f"{self.base_url}/otp/verify",
-            json={"requestId": request_id, "otpCode": otp_code},
+    def _post(self, path, payload, headers=None):
+        try:
+            response = self.http.post(
+                self.base_url + path,
+                json=payload,
+                headers=headers,
+                timeout=TIMEOUT,
+                allow_redirects=False,  # requests would carry X-API-Key to the new host
+            )
+        except requests.RequestException as exc:
+            raise OtpError("NO_ANSWER") from exc
+        try:
+            body = response.json()
+        except requests.JSONDecodeError:
+            body = {}
+        if response.status_code in (200, 201) and "data" in body:
+            return body["data"]
+        error = body.get("error") or {}
+        raise OtpError(
+            error.get("code", "UNEXPECTED_RESPONSE"),
+            response.status_code,
+            (error.get("details") or {}).get("attemptsLeft"),
+            response.headers.get("Retry-After"),
+            body.get("requestId"),
         )
-        resp.raise_for_status()
-        return resp.json()["data"]["verified"]
-
-
-# Usage
-otp_client = StartMessagingOTP(api_key=API_KEY)
-
-data = otp_client.send("+919876543210")
-print(f"OTP request ID: {data['otpRequestId']}")
-
-verified = otp_client.verify(data["otpRequestId"], "482910")
-print(f"Verified: {verified}")
 ```
 
+`send()` posts `phoneNumber` and nothing else, which is what makes the platform generate the code. The returned dictionary has the `requestId` to verify with, a `messageId` for delivery checks and `expiresAt`, 5 minutes ahead. The code itself is never returned. Every field is in the [SMS OTP API reference](/docs/sms/send-sms).
 
-This class automatically generates an 
-        [idempotency key](/blog/idempotency-keys-otp) for
-        every send request, protecting you from accidental duplicate SMS
-        charges caused by network retries.
+### Why the retry is mounted on one address
 
+A send that times out leaves you not knowing whether the SMS went. Repeating it is safe when the repeat carries the same `X-Idempotency-Key`, because the API then returns the first response instead of texting again. urllib3, the library under `requests`, does the repeating, and since the key is a header on the request, every repeat carries it.
 
-## Flask Integration
+A verify is different. Each verify uses one of the code's 3 tries, and a right code works once, so a silent repeat could turn a success into `OTP_ALREADY_VERIFIED`. `Session.mount` takes an address prefix, so the policy covers `/otp/send` only and verify keeps the default of no retries.
 
-Below is a minimal Flask application with two routes for OTP send and
-        verify. You can drop this into an existing Flask project.
+By default urllib3 retries only methods it considers idempotent, and POST is not one of them ([urllib3 reference](https://urllib3.readthedocs.io/en/stable/reference/urllib3.util.html), read on 25 December 2026). That is why `allowed_methods={"POST"}` is there. We timed the policy against a server that kept answering 409: the repeats came after 0, 1 and 2 seconds. With no answer at all it stops after two tries of 10 seconds.
 
-      
+### Five Python details in that file
+
+| Detail | What goes wrong without it |
+|---|---|
+| `timeout=TIMEOUT` on the call | `requests` waits forever by default. Setting `session.timeout = 10` does nothing: in our test a 2-second reply still took 2 seconds with it set to 0.5 |
+| Comparing `status_code`, never `if response:` | A 4xx response is falsy, so `e.response.status_code if e.response else 500` reports 500 for every refusal |
+| Reading `error.code`, not `raise_for_status()` | `raise_for_status()` gives you "400 Client Error" and hides whether the code was wrong or the wallet empty |
+| `[0-9]` with `fullmatch` | `\d` accepts `९`, and `$` accepts a trailing newline |
+| `allow_redirects=False` | `requests` drops `Authorization` when a redirect changes host, but it sent our `X-API-Key` header on to the second host |
+
+## Step 2: Send yourself a code from the terminal
+
+A short script proves the key, the wallet and the phone before any web code exists. Save it as `try_otp.py`:
+
 ```python
-from flask import Flask, request, jsonify
+"""Usage: python try_otp.py 9876543210"""
+
+import os
+import sys
+
+from otp import BASE_URL, OtpClient, OtpError, to_indian_mobile
+
+FINISHED = {"OTP_ATTEMPTS_EXCEEDED", "OTP_EXPIRED", "OTP_ALREADY_VERIFIED", "NOT_FOUND"}
+
+client = OtpClient(
+    os.environ["STARTMESSAGING_API_KEY"],
+    os.environ.get("STARTMESSAGING_BASE_URL", BASE_URL),
+)
+phone = to_indian_mobile(sys.argv[1]) or sys.exit("Not an Indian mobile number")
+
+sent = client.send(phone)
+print("Sent. requestId", sent["requestId"], "messageId", sent["messageId"])
+
+while True:
+    try:
+        print("Verified", client.verify(sent["requestId"], input("Code: ").strip()))
+        break
+    except OtpError as exc:
+        print(exc.code, "tries left:", exc.attempts_left)
+        if exc.attempts_left == 0 or exc.code in FINISHED:
+            sys.exit("Ask for a new code")
+```
+
+Run it with your own number. This is the output from our run against a local stand-in, with one wrong code first:
+
+```text
+$ python try_otp.py 9876543210
+Sent. requestId 788bf029-96bc-42e3-abe8-b5daf622ca80 messageId 3dca11a6-a750-43ef-85f6-8989ebcc03de
+Code: 000000
+OTP_INVALID tries left: 2
+Code: 482913
+Verified +919876543210
+```
+
+The SMS is one fixed message, `Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.`, with your code in place of the asterisks. You cannot change the text or the sender name.
+
+## Step 3: Put it behind a login with Flask
+
+A web app adds one question the script did not have: where the `requestId` waits while the user reads the SMS. In Flask the answer is `session`, a cookie signed with your secret key. Save this as `app.py`:
+
+```python
+import os
+import re
+
+from flask import Flask, jsonify, request, session
+
+from otp import BASE_URL, OtpClient, OtpError, to_indian_mobile
 
 app = Flask(__name__)
-otp_client = StartMessagingOTP(api_key=API_KEY)
+app.config.update(
+    SECRET_KEY=os.environ["FLASK_SECRET_KEY"],  # signs the session cookie
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=not app.debug,  # plain http only under --debug
+)
+client = OtpClient(
+    os.environ["STARTMESSAGING_API_KEY"],
+    os.environ.get("STARTMESSAGING_BASE_URL", BASE_URL),
+)
 
-@app.post("/auth/send-otp")
-def handle_send_otp():
-    body = request.get_json()
-    phone = body.get("phoneNumber")
-    if not phone:
-        return jsonify({"error": "phoneNumber is required"}), 400
+# These end the attempt: the user needs a new code.
+FINISHED = {
+    "OTP_ATTEMPTS_EXCEEDED": 400,
+    "OTP_EXPIRED": 410,
+    "OTP_ALREADY_VERIFIED": 409,
+    "NOT_FOUND": 410,
+}
 
-    try:
-        data = otp_client.send(phone)
-        # The client sends this back to /auth/verify-otp as requestId
-        return jsonify({"requestId": data["otpRequestId"]})
-    except requests.HTTPError as e:
-        status = e.response.status_code if e.response else 500
-        message = e.response.json()["error"]["message"] if e.response is not None else str(e)
-        return jsonify({"error": message}), status
 
-@app.post("/auth/verify-otp")
-def handle_verify_otp():
-    body = request.get_json()
-    request_id = body.get("requestId")
-    otp_code = body.get("otpCode")
+@app.post("/login/send")
+def send():
+    body = request.get_json(silent=True) or {}
+    phone = to_indian_mobile(body.get("phone", ""))
+    if phone is None:
+        return jsonify(error="INVALID_PHONE"), 400
+    # The page sends attempt = crypto.randomUUID() and keeps it until a send has
+    # succeeded or 5 minutes have passed, so two taps carry one key and text one code.
+    attempt = str(body.get("attempt", ""))
+    if not re.fullmatch(r"[0-9a-f-]{36}", attempt):
+        return jsonify(error="INVALID_ATTEMPT"), 400
+    sent = client.send(phone, f"{attempt}:{phone}")
+    session["otp_request_id"] = sent["requestId"]
+    return jsonify(expiresAt=sent["expiresAt"])
 
-    if not request_id or not otp_code:
-        return jsonify({"error": "requestId and otpCode are required"}), 400
 
-    try:
-        verified = otp_client.verify(request_id, otp_code)
-        return jsonify({"verified": verified})
-    except requests.HTTPError as e:
-        status = e.response.status_code if e.response else 500
-        message = e.response.json()["error"]["message"] if e.response is not None else str(e)
-        return jsonify({"error": message}), status
+@app.post("/login/verify")
+def verify():
+    code = str((request.get_json(silent=True) or {}).get("code", "")).strip()
+    if not re.fullmatch(r"[0-9]{6}", code):
+        return jsonify(error="INVALID_CODE_FORMAT"), 400
+    if "otp_request_id" not in session:
+        if "phone" in session:  # a late second tap: signed in already
+            return jsonify(phone=session["phone"])
+        return jsonify(error="NO_CODE_REQUESTED"), 400
+    phone = client.verify(session["otp_request_id"], code)  # raises unless it is right
+    session.clear()
+    session["phone"] = phone  # the number the API proved, not one the browser sent
+    return jsonify(phone=phone)
 
-if __name__ == "__main__":
-    app.run(port=5000, debug=True)
+
+@app.errorhandler(OtpError)
+def otp_error(exc):
+    if exc.code == "OTP_INVALID":
+        return jsonify(error=exc.code, attemptsLeft=exc.attempts_left), 400
+    if exc.code in FINISHED:  # leave the session alone, see point 5
+        return jsonify(error=exc.code), FINISHED[exc.code]
+    if exc.code == "RATE_LIMIT_EXCEEDED" and exc.status == 400:
+        return jsonify(error="TOO_MANY_OTPS"), 429  # 3 to this number in 5 minutes
+    app.logger.error("OTP call failed: %s", exc)  # key, balance, KYC, network
+    return jsonify(error="TRY_AGAIN_LATER"), 503
 ```
 
+Start it with a random secret. `--debug` lets the cookie travel over plain `http` on your own machine:
 
-Test it with `curl`:
-
-      
 ```bash
-# Send OTP
-curl -X POST http://localhost:5000/auth/send-otp \\
-  -H "Content-Type: application/json" \\
-  -d '{"phoneNumber": "+919876543210"}'
-
-# Verify OTP (replace REQUEST_ID with actual value)
-curl -X POST http://localhost:5000/auth/verify-otp \\
-  -H "Content-Type: application/json" \\
-  -d '{"requestId": "REQUEST_ID", "otpCode": "384920"}'
+export FLASK_SECRET_KEY=$(python -c 'import secrets; print(secrets.token_hex())')
+flask --app app run --debug
 ```
 
+Five choices matter here:
 
-## Django Integration Tips
+1. **The browser never chooses the number at verify time.** The route takes a code only. The request id comes from the signed cookie and the phone comes from the API's answer, so nobody can prove one number and sign in as another.
+2. **The page names the attempt.** The second of two quick taps leaves before the first answer is back, so a key made on the server would be new each time: when we tried that, two taps texted two codes. The phone number is part of the key, because the API refuses one key for two numbers.
+3. **There is no code check of our own.** The API counts the 3 tries, the 5 minutes and the single use. A counter in your app would be a second one to keep in step.
+4. **One error handler covers both routes.** `RATE_LIMIT_EXCEEDED` arrives as `400` when one number has had 3 OTPs in 5 minutes and as `429` when you pass 200 requests in 10 seconds. The first is the user's problem, the second is yours, so the handler checks the status too.
+5. **A refusal never changes the session.** Of two quick taps on Verify, one is refused with `OTP_ALREADY_VERIFIED`, often after the other has signed the user in. When we cleared the request id at that point, the refusal's cookie replaced the login cookie and the user was signed out again. In your page, disable the button while it waits, and once one answer is a `200`, ignore the others.
 
-If you are using Django or Django REST Framework, here are the key
-        patterns to follow:
+A Flask session is signed, not encrypted: the user can read their own `requestId`, but cannot change it.
 
+### Where the request id goes in other Python stacks
 
+| Where you call it from | Where `requestId` waits | Tutorial |
+|---|---|---|
+| Django and DRF | `request.session` for a website. The tutorial's API keeps it in the cache, under the number and a random id from the app | [Django](/blog/send-otp-django) |
+| Flask with blueprints | `session` | [Flask](/blog/send-otp-flask) |
+| FastAPI | Redis | [FastAPI](/blog/send-otp-fastapi) |
+| `async def` code | Same as its framework | Call `await asyncio.to_thread(client.send, phone)`, because `requests` blocks the event loop |
+| Celery or another worker | The row that asked for the OTP | Send with a short expiry on the job; a login code that goes out late is useless |
 
-- **Store the API key in `settings.py`** by reading it from an environment variable:  `STARTMESSAGING_API_KEY = os.environ["STARTMESSAGING_API_KEY"]`
-- **Create a service module** (e.g.  `myapp/services/otp.py`) that instantiates the  `StartMessagingOTP` client class using  `settings.STARTMESSAGING_API_KEY`.
-- **Call it from your view or serializer.** In DRF, you might use an `APIView` or `@api_view` decorator. The send endpoint returns the request ID to the client, and the verify endpoint checks the code.
-- **Use Django's cache framework** to optionally store the `requestId` in Redis or Memcached for quick lookup, though this is not required since the StartMessaging API handles all state.
+## Step 4: Test it with pytest and a real socket
 
+Do not patch `requests.post` here: the retry happens below it, in urllib3, so a patched test would pass with the policy missing. Python can run a throwaway HTTP server in a thread, with nothing extra to install. Save this as `test_otp.py`:
 
-
-A quick DRF example:
-
-      
 ```python
-# views.py
-from rest_framework.decorators import api_view
-from rest_framework.response import Response
-from django.conf import settings
-from myapp.services.otp import StartMessagingOTP
+import json
+import threading
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-otp_client = StartMessagingOTP(api_key=settings.STARTMESSAGING_API_KEY)
+import pytest
 
-@api_view(["POST"])
-def send_otp_view(request):
-    phone = request.data.get("phoneNumber")
-    if not phone:
-        return Response({"error": "phoneNumber is required"}, status=400)
-    data = otp_client.send(phone)
-    return Response({"requestId": data["otpRequestId"]})
+from otp import OtpClient, OtpError, to_indian_mobile
 
-@api_view(["POST"])
-def verify_otp_view(request):
-    request_id = request.data.get("requestId")
-    otp_code = request.data.get("otpCode")
-    if not request_id or not otp_code:
-        return Response({"error": "requestId and otpCode required"}, status=400)
-    verified = otp_client.verify(request_id, otp_code)
-    return Response({"verified": verified})
+PHONE = "+919876543210"
+
+
+class FakeApi(BaseHTTPRequestHandler):
+    """Answers in the documented shapes. 482913 is the code in every 'SMS'."""
+
+    def log_message(self, *args):
+        pass
+
+    def answer(self, status, body):
+        raw = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def refuse(self, status, code, **details):
+        self.answer(status, {"success": False, "error": {"code": code, "details": details}})
+
+    def do_POST(self):
+        state = self.server.state
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        state["keys"].append(self.headers.get("X-Idempotency-Key"))
+        if state["drop"] > 0:  # hang up without answering
+            state["drop"] -= 1
+            return
+        if self.path == "/otp/send":
+            if len(state["otps"]) == 3:
+                return self.refuse(400, "RATE_LIMIT_EXCEEDED")
+            request_id = str(uuid.uuid4())
+            state["otps"][request_id] = {"left": 3, "used": False}
+            return self.answer(201, {"data": {"requestId": request_id, "expiresAt": "2026-12-22T11:01:59.894Z"}})
+        otp = state["otps"][body["requestId"]]
+        if state["expired"]:
+            return self.refuse(410, "OTP_EXPIRED")
+        if otp["used"]:
+            return self.refuse(409, "OTP_ALREADY_VERIFIED")
+        otp["left"] -= 1
+        if body["otpCode"] != "482913":
+            return self.refuse(400, "OTP_INVALID", attemptsLeft=otp["left"])
+        otp["used"] = True
+        self.answer(200, {"data": {"verified": True, "phoneNumber": PHONE}})
+
+
+@pytest.fixture
+def api():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeApi)  # port 0: any free port
+    server.state = {"otps": {}, "keys": [], "drop": 0, "expired": False}
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture
+def client(api):
+    return OtpClient("sm_live_test", f"http://127.0.0.1:{api.server_port}")
+
+
+def code_of(call, *args):
+    with pytest.raises(OtpError) as caught:
+        call(*args)
+    return caught.value.code
+
+
+def test_right_code_returns_the_proven_number_once(client):
+    request_id = client.send(PHONE)["requestId"]
+    assert client.verify(request_id, "482913") == PHONE
+    assert code_of(client.verify, request_id, "482913") == "OTP_ALREADY_VERIFIED"
+
+
+def test_wrong_code_reports_the_tries_left(client):
+    request_id = client.send(PHONE)["requestId"]
+    with pytest.raises(OtpError) as caught:
+        client.verify(request_id, "000000")
+    assert (caught.value.code, caught.value.attempts_left) == ("OTP_INVALID", 2)
+
+
+def test_expired_code(client, api):
+    request_id = client.send(PHONE)["requestId"]
+    api.state["expired"] = True
+    assert code_of(client.verify, request_id, "482913") == "OTP_EXPIRED"
+
+
+def test_fourth_send_to_one_number_is_refused(client):
+    for _ in range(3):
+        client.send(PHONE)
+    assert code_of(client.send, PHONE) == "RATE_LIMIT_EXCEEDED"
+
+
+def test_a_dropped_send_is_repeated_with_the_same_key(client, api):
+    api.state["drop"] = 1
+    client.send(PHONE)
+    first, second = api.state["keys"]
+    assert first == second is not None
+
+
+def test_a_dropped_verify_is_not_repeated(client, api):
+    request_id = client.send(PHONE)["requestId"]
+    api.state["drop"] = 1
+    assert code_of(client.verify, request_id, "482913") == "NO_ANSWER"
+    assert len(api.state["keys"]) == 2  # one send, one verify
+
+
+def test_two_taps_on_each_button(api, monkeypatch):
+    monkeypatch.setenv("STARTMESSAGING_API_KEY", "sm_live_test")
+    monkeypatch.setenv("STARTMESSAGING_BASE_URL", f"http://127.0.0.1:{api.server_port}")
+    monkeypatch.setenv("FLASK_SECRET_KEY", "test")
+    from app import app  # it reads those three on import
+
+    form = {"phone": "98765 43210", "attempt": str(uuid.uuid4())}
+    first, second = app.test_client(), app.test_client()  # no tap sees the other's cookie
+    for tap in (first, second):
+        assert tap.post("/login/send", json=form).status_code == 200
+    assert len(set(api.state["keys"])) == 1
+
+    second.set_cookie("session", first.get_cookie("session").value)
+    assert first.post("/login/verify", json={"code": "482913"}).json == {"phone": PHONE}
+    late = second.post("/login/verify", json={"code": "482913"})
+    assert late.status_code == 409
+    assert "Set-Cookie" not in late.headers  # or it would replace the login cookie
+
+
+@pytest.mark.parametrize("raw", ["9876543210", "098765 43210", "+91-98765-43210"])
+def test_accepted_numbers(raw):
+    assert to_indian_mobile(raw) == PHONE
+
+
+@pytest.mark.parametrize("raw", ["+65 8123 4567", "5876543210", "987654321०", "9876543210\nx", "", None])
+def test_refused_numbers(raw):
+    assert to_indian_mobile(raw) is None
 ```
 
+Run `pytest -q`. Ours printed:
 
-## Error Handling and Retries
-
-The StartMessaging API returns standard HTTP status codes. Here is how
-        to handle common errors in Python:
-
-      
-```python
-from requests.exceptions import HTTPError, ConnectionError, Timeout
-import time
-
-def send_otp_with_retry(phone_number: str, max_retries: int = 3) -> dict:
-    """Send OTP with exponential backoff for transient errors."""
-    for attempt in range(1, max_retries + 1):
-        try:
-            data = otp_client.send(phone_number)
-            return data
-        except HTTPError as e:
-            status = e.response.status_code if e.response else 0
-            # Do not retry client errors (4xx)
-            if 400 <= status < 500:
-                raise
-            if attempt == max_retries:
-                raise
-        except (ConnectionError, Timeout):
-            if attempt == max_retries:
-                raise
-
-        delay = 2 ** (attempt - 1)
-        print(f"Attempt {attempt} failed, retrying in {delay}s...")
-        time.sleep(delay)
-
-    raise RuntimeError("Failed to send OTP after retries")
+```text
+................                                                         [100%]
+16 passed in 3.75s
 ```
 
+`test_a_dropped_send_is_repeated_with_the_same_key` is the one to keep if you keep only one. Delete `allowed_methods={"POST"}` and it fails.
 
-Key error codes to watch for:
+**What was run.** On 25 December 2026 the tests passed on Python 3.15.2 and 3.14.7 with requests 2.34.2, urllib3 2.8.1, Flask 3.1.3 and pytest 9.2.0. The Flask app was then driven with `curl` against a fuller local stand-in for the API: a right code, a wrong code, an expired code, a second use of the same cookie, all 3 tries spent, a fourth send to one number, two sends 0.15 seconds apart, two quick clicks on Verify in Chrome, a bad key, a `429`, a `500` and a dropped connection. Nothing was sent to the live API, so no real SMS went out.
 
+## Problems you will hit, and what production needs
 
+Most failures reach your log as one line from the error handler, with the API's own code in it.
 
-- **400** — bad request (invalid phone format). Fix the input, do not retry.
-- **401** — invalid API key. Check your configuration.
-- **400 `INSUFFICIENT_BALANCE`** — wallet too low. Top up your  [wallet](https://app.startmessaging.com/wallet).
-- **429** — rate limited. Wait and retry.
-- **5xx** — server error. Retry with backoff.
+| Symptom | Cause | Fix |
+|---|---|---|
+| `UNAUTHORIZED (HTTP 401)` | Wrong or missing key, or your server's IP is outside the key's allow list | Check the variable in the process that runs the app, then the allow list |
+| `FORBIDDEN (HTTP 403)` | KYC or mobile verification is not finished | Finish both in the dashboard |
+| `INSUFFICIENT_BALANCE (HTTP 400)` | The wallet holds less than one OTP costs | Top up, and alert on `GET /wallet/balance` |
+| `NO_ANSWER` on a verify | Timeout or dropped connection | Ask the user to press Verify again. If the first call did arrive, they see `OTP_ALREADY_VERIFIED` and need a new code |
+| `NO_CODE_REQUESTED` right after a send | The browser refused the cookie, usually `http` without `--debug` | Use HTTPS, or `--debug` locally |
 
+Before real traffic, add a limit per IP address on `/login/send`. The API stops the fourth OTP to one number in 5 minutes, however many addresses ask, but a script that walks through different numbers still spends ₹0.25 for each delivered SMS; the [OTP rate limiting guide](/blog/otp-rate-limiting-guide) has the numbers to start from. Show a resend timer of 30 to 60 seconds, and log `messageId` with each send: the SMS API has no delivery webhooks, so `GET /messages/:id` is how support answers "I never got it".
 
+## Frequently Asked Questions
 
-## Best Practices
+**Q: How do I generate an OTP in Python?**
 
+A: You do not have to: leave `variables` out of the request and the platform makes a 6-digit code. If you want your own, use `f"{secrets.randbelow(1_000_000):06d}"` and send it as `variables.otp`. Never use the `random` module, whose own documentation warns against using it for security.
 
-- **Always use idempotency keys.** Network retries can cause duplicate SMS delivery. The  `StartMessagingOTP` class above handles this automatically by generating a UUID for each send call.
-- **Validate phone numbers on the server.** Use the  `phonenumbers` library to verify E.164 format before calling the API.
-- **Set timeouts.** Always pass a `timeout`  parameter to `requests` calls. 10 seconds is a good default.
-- **Keep your API key out of source control.** Use  `.env` files, environment variables, or a secrets manager.
-- **Never log OTP codes.** Keep them out of application logs, traces and error reports.
-- **Monitor wallet balance programmatically.** Use the  `/wallet` API endpoint to check your balance and set up alerts before it runs too low.
+**Q: Can I send an OTP in Python without installing requests?**
 
+A: Yes, with `urllib.request` from the standard library, since the API is plain HTTPS and JSON. You would write the retry yourself, and `urlopen` raises `HTTPError` on a 4xx, so read `error.code` from the exception's body.
 
+**Q: Can Python send OTP SMS for free?**
 
-For more on designing a complete OTP flow including retry logic and
-        expiry handling, see our guide on 
-        [building a complete OTP verification flow](/blog/otp-verification-flow)
-        .
+A: Plan for a price per message: delivering an SMS to a real phone in India costs money. Here an OTP costs ₹0.25 when delivered, a failed one costs nothing and verifying is free. For development, the local server in step 4 sends nothing and costs nothing.
 
+**Q: Does this work for numbers outside India?**
 
-## FAQ
+A: No. The SMS API accepts Indian mobile numbers in +91 format only, and `to_indian_mobile()` refuses anything else before a request is made.
 
+---
 
-Get started with StartMessaging at 
-        [Rs 0.25 per OTP](/pricing) — no monthly fees,
-        no DLT registration required. Read the full 
-        [OTP API documentation](/otp-api) for complete
-        endpoint details.
-
+Next, move the client into your own project and run the four outcomes in `test_otp.py` in CI. The [Node.js tutorial](/blog/send-otp-nodejs) lists the same flow for 40 other stacks.

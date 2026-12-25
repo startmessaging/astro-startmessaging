@@ -1,8 +1,8 @@
 ---
-title: "What is Voice OTP? When to Use It Instead of SMS"
-description: "Voice OTP explained — how the OTP is read aloud over a robocall, when it beats SMS, accessibility benefits, India regulatory context, and integration patterns."
+title: "What is Voice OTP? How It Works and When to Use It in India"
+description: "Voice OTP explained for a first-time reader: an automated call reads a one-time code aloud. How it works, what the user hears, where it fails, what it costs."
 publishedAt: "2026-04-24"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
@@ -19,115 +19,143 @@ relatedSlugs:
   - "what-is-otp"
   - "cnap-caller-name-display-voice-otp-india"
 featured: false
+summary: "A voice OTP is a one-time password delivered by an automated phone call: the system dials the number and a voice reads the digits, which the user types in. It is the same code an SMS would carry. The difference is that a call must be answered when it rings, so it is used as a requested second channel."
 ---
 
+What is voice OTP? It is a one-time password delivered by an automated phone call: a system dials the user's number, a recorded or synthesised voice reads the code aloud, and the user types it in. It is the same code an SMS would carry. The catch is that a call must be answered when it rings.
 
-Voice OTP is SMS OTP's less famous sibling: instead of arriving as
-        a text message, the code is read aloud over an automated phone call.
-        It is rarely the first choice for an OTP flow but is the right answer
-        in specific situations — accessibility, SMS-blocked corridors, and
-        elderly users — and almost always sits alongside SMS OTP as a
-        fallback.
+This page is the definition, written for someone who has never used one. It covers how the call works, what the user hears, the forms it takes and where it fails. StartMessaging does not offer voice OTP: our [OTP API](/otp-api) sends the code by SMS. The choice between the two channels is in [voice OTP vs SMS OTP](/blog/voice-otp-vs-sms-otp-india), and the rules, prices and code are in the [voice OTP build guide](/blog/voice-otp-india-developer-guide-when-to-use-build-2026).
 
+## How Voice OTP Works, Step by Step
 
-This guide covers **what voice OTP is**, how the
-        underlying robocall works, when to pick it, the India regulatory
-        context, and a typical integration pattern.
+A voice OTP is a [one-time password](/blog/what-is-otp) that travels as sound: your server creates the code, a voice vendor places a call, and software speaks the digits when the call is answered. Five things happen in order.
 
+| Step | Who does it | What happens | What can go wrong |
+|---|---|---|---|
+| 1 | The user | Asks for a code, or asks for a call because the text did not arrive | Nothing yet |
+| 2 | Your backend | Creates a 4 to 6 digit code and stores it with an expiry | A code stored without an expiry stays valid too long |
+| 3 | Your backend | Sends the phone number and the code to a voice vendor's API | The vendor refuses the request or is down |
+| 4 | The vendor and the operator | Place the call; a voice reads the code when the user answers | Nobody answers, the line is busy, the call is forwarded |
+| 5 | The user and your backend | The user types what they heard; your backend compares it with the stored code | The user misheard a digit, or the code has expired |
 
-## Voice OTP — Definition
+Steps 1, 2 and 5 are the same as for an SMS OTP. Only steps 3 and 4 differ: the code leaves as a call request and arrives as speech.
 
-**Voice OTP** delivers a one-time password to the user as
-        a recorded or text-to-speech (TTS) phone call. The properties are
-        otherwise identical to SMS OTP: single use, time-bound, generated
-        server-side.
+### What the user hears
 
+The user hears a short script with the code read one digit at a time, normally twice. A made-up example of such a script:
 
-## How Voice OTP Works
-
-
-- Backend calls the voice OTP API with the user's phone number.
-- The API generates a numeric code, hashes it for storage, and queues an outbound call.
-- A telephony aggregator places the call. When the user answers, an IVR plays the script: "Your verification code is four eight two nine one zero. Repeating: four eight two nine one zero. Press one to repeat."
-- The user types the code into the app, your backend calls  `/otp/verify`, the call hangs up.
-
-
-
-## When Voice OTP Beats SMS
-
-
-- **SMS-blocked routes.** When DLT scrubbing or a carrier issue suppresses the SMS, voice often gets through.
-- **Elderly or non-tech-savvy users.** Hearing the code read aloud is more reliable than reading SMS for some demographics.
-- **Accessibility.** Visually impaired users may rely on screen readers; an explicit voice channel ensures the OTP reaches them clearly.
-- **International numbers.** Some destinations have unreliable SMS but reliable voice.
-- **Fallback after SMS fails.** If a user has not entered a code within ~30 seconds, automatically trigger a voice OTP.
-
-
-
-## Voice OTP in India
-
-Outbound voice in India is governed by TRAI's commercial
-        communication regulations and the Telecom Commercial Communications
-        Customer Preference Regulations (TCCCPR). Specific points to know:
-
-
-
-- Outbound IVR campaigns require operator-level registration similar to SMS DLT, though with a different platform.
-- Voice OTP for transactional / OTP categories is generally exempt from DND rules, but documentation is required.
-- Calls must originate from registered DID numbers tied to your business.
-
-
-
-See our deep comparison of 
-        [voice OTP vs SMS OTP in India](/blog/voice-otp-vs-sms-otp-india) 
-        for a fuller breakdown of when each shines.
-
-
-## Cost and Latency
-
-
-- **Cost.** Voice OTP in India is roughly 2–3× the cost of SMS — Rs 0.40–0.80 per call vs Rs 0.15–0.25 per SMS.
-- **Latency.** Slightly higher than SMS — the call has to be placed and answered. Plan for ~10–20 seconds of dial time before the user hears the code.
-- **Conversion.** Some users will not answer unknown numbers; voice fallback may have lower completion than SMS retry. A/B test it.
-
-
-
-## Pitfalls
-
-
-- **Repeated digits sound similar.** "5" and "9" can be confused. Pad the script with phonetics or pause between each digit.
-- **Voicemail.** The OTP will be left on the user's voicemail unless you detect answering machine and bail. Most providers expose AMD (answering machine detection).
-- **Call-blocking apps.** Truecaller and similar mark unknown numbers as spam. Use a registered DID with a clear business name displayed.
-
-
-
-## Integration Pattern
-      
-```typescript
-// Pseudo-code: SMS first, voice fallback after 30s
-const otp = crypto.randomInt(100000, 1000000).toString(); // your backend generates the code
-// POST /otp/send { phoneNumber, variables: { otp } } → data.otpRequestId
-const { otpRequestId } = await sendSmsOtp(phone, otp);
-
-// On the client, watch for OTP autofill or user input
-// If neither happens within 30s:
-// (sendVoiceOtpFallback calls a separate voice provider with the same code)
-await sendVoiceOtpFallback(phone, otp);
+```text
+Hello. Your verification code is 4, 8, 2, 9, 1, 3.
+Once again, your code is 4, 8, 2, 9, 1, 3.
+Do not share this code with anyone.
 ```
 
+The digits are spoken singly, with a pause between them, because "forty-eight" and "four, eight" are easy to confuse. Edesy's price page (`https://www.edesy.in/voice-otp/pricing`, read on 25 December 2026) says a standard OTP call "reads the code twice and usually ends within its first minute".
 
-StartMessaging's OTP API is SMS-only: it does not offer voice OTP
-        or automatic voice fallback. If you add voice, use a separate voice
-        provider and send it the same code your backend generated, so the user
-        enters one code whichever channel delivered it. See 
-        [our API docs](/otp-api) for the SMS side.
+### Words you will meet
 
+Vendors use a handful of terms for the same few parts.
 
-## FAQ
+| Term | Meaning |
+|---|---|
+| IVR | Interactive voice response: the software that plays audio on a call and reacts to key presses |
+| TTS | Text-to-speech: the voice is generated from text, so the code needs no recording |
+| DTMF | The tones a phone sends when a key is pressed, used for "press 1 to hear the code again" |
+| CLI | Calling line identification: the number, and now in some cases the name, shown for the caller |
+| A2P call | Application-to-person call: TRAI's term for a call placed by software, not dialled by a person |
 
-Most products start with SMS OTP and add voice only after they see
-        delivery failures in the wild. 
-        [StartMessaging](/dlt-free-otp) handles the SMS
-        channel with no DLT registration; pair it with a separate voice
-        provider if you need a voice fallback.
+## The Forms a Voice OTP Takes
 
+Voice OTP shows up in three forms, and the first is by far the most sensible.
+
+- **A requested second channel.** The app sends an SMS first and shows a "Call me instead" button. The user taps it when the text has not come. The call reads the same code the SMS carried.
+- **The first channel for some users.** A user who cannot read a text, or a landline number that cannot receive one, gets the call from the start.
+- **A call with a key press.** Some vendors let the listener press a key to repeat the code or to confirm the request. Edesy's page, for example, lists an "optional press-1 confirmation" and retries when a call is not answered.
+
+Two other methods also use a phone call and are often confused with voice OTP. Neither reads a code aloud.
+
+| Method | What happens | Does a voice read a code? |
+|---|---|---|
+| Voice OTP | The system calls the user and speaks the code | Yes |
+| Missed call verification | The user calls a number shown on screen; the system recognises the caller and drops the call | No |
+| Flash call | The system calls and hangs up; an app reads the calling number, whose last digits are the code | No |
+
+Flash call has its own definition page, [what flash call authentication is](/blog/what-is-flash-call-auth), and a comparison with SMS in [flash call vs SMS OTP](/blog/flash-call-verification-india-vs-sms-otp-developer-review).
+
+## Where Voice OTP Breaks
+
+A voice OTP fails whenever the call is not answered, and it fails in a few quieter ways as well. An SMS waits in the inbox; a call does not wait.
+
+- **Nobody picks up.** A user who does not answer unknown numbers never hears the code. What the caller name display rules change about an unknown number is in [CNAP and voice OTP](/blog/cnap-caller-name-display-voice-otp-india).
+- **The code is misheard.** Traffic, a weak line or a fast voice turns "five" into "nine". Reading the code twice and offering a repeat reduces this.
+- **Nothing fills the code in.** A phone can suggest a code from a text message. It cannot listen to a call, so the user always types.
+- **The call goes somewhere else.** If calls to that number are forwarded, the code is read to whoever holds the other phone.
+- **It can be used to harass.** An endpoint that makes a stranger's phone ring is easy to misuse, so calls need tighter limits than texts.
+- **The language is wrong.** A prompt the user does not follow is a failed login. The voice has to match the language of the app.
+
+None of these makes voice OTP a bad method. They make it a poor first attempt, which is why it sits behind SMS in most apps.
+
+## What a Voice OTP Costs and What the Rules Say
+
+A voice OTP costs from ₹0.22 a call to several rupees a call, depending on the vendor and on how a call is billed. These are printed prices from the vendors' own pages, read on 25 December 2026.
+
+| Vendor | Printed price | Page |
+|---|---|---|
+| 2Factor | ₹0.35, ₹0.28 or ₹0.22 per connected call by plan, before 18% GST | `https://2factor.in/v4/pricing.html` |
+| Plivo | ₹0.38 a minute, billed in 30-second pulses | `https://www.plivo.com/voice/pricing/in/` |
+| Edesy | ₹1.50 per answered minute, one-minute minimum, before 18% GST | `https://www.edesy.in/voice-otp/pricing` |
+| Twilio | $0.0496 a minute to Indian mobiles | `https://www.twilio.com/en-us/voice/pricing/in` |
+
+At ₹92.8311 per US dollar, the FBIL reference rate shown on rbi.org.in for 24 December 2026, Twilio's rate is about ₹4.60 a minute. For comparison, an SMS OTP on our API is ₹0.25, charged when the operator confirms delivery. Three billing details change the real figure: whether an unanswered call is charged, the smallest unit billed (a call, a 30-second pulse or a full minute), and whether GST is added. The per-code comparison is worked out in the comparison post linked above.
+
+On the rules, four points from TRAI's [Third Amendment](https://www.trai.gov.in/sites/default/files/2026-09/Regulation_18092026.pdf) of 18 September 2026 as read on 24 December 2026:
+
+- A call that carries a login code is a "Service Call": regulation 2(bh)(i) lists "OTPs for authentication, such as app login, password reset, two-factor authentication" and says such calls "do not require Explicit Consent".
+- A call placed by software is an A2P call, and regulation 4 has the sender declare such calls to its operator in advance.
+- A charge of up to ₹0.05 per minute between operators on such calls is written into regulation 35A, but TRAI's Fourth Amendment of 4 November 2026 left it without a start date.
+- A subscriber's `BLOCK PROMO` preference blocks promotional communication only, as the [TRAI rules hub](/blog/trai-sms-rules-india) explains.
+
+This is informational content, not legal advice. We found no separate registration platform for voice calls in TRAI's text. The build guide reads the clauses in full.
+
+## Should You Use Voice OTP?
+
+Use voice OTP as a second channel that the user asks for, and skip it if a text reaches all of your users. Find your situation.
+
+| Your situation | What to do |
+|---|---|
+| A consumer app whose users have mobile numbers and read texts | SMS OTP only |
+| Some users report that the SMS never arrives | Add "Call me instead" behind the SMS |
+| Users who cannot read a text, or who sign up with landlines | Offer the call on the first screen |
+| A smartphone app whose users are on WhatsApp | Consider a WhatsApp authentication template as the second channel |
+| A web form with frequent, low-value checks | SMS OTP only |
+| You want a call that needs no listening or typing | That is flash call, a different method with Android-only capture |
+
+If you do add it, three choices matter more than the vendor. Keep one code for both channels, so the user never has to work out which code is current. Let the user ask for the call, so the phone never rings by surprise. And count calls per number, so nobody can use your form to ring a stranger.
+
+StartMessaging's part in this is the SMS. The OTP API sends one fixed approved message to an Indian mobile number at ₹0.25 per delivered OTP, generates the code if you do not supply one, and checks it with `POST /otp/verify`. A voice call has to come from a separate vendor.
+
+## Frequently Asked Questions
+
+**Q: What is a voice OTP call?**
+
+A: It is an automated phone call that delivers a one-time password. A system dials the user's number and a recorded or text-to-speech voice reads the code, usually twice, one digit at a time. The user types the digits into the app, and the backend checks them exactly as it would check a code sent by SMS.
+
+**Q: Is voice OTP safer than SMS OTP?**
+
+A: Not in itself. Both prove that someone can receive communication on that phone number, and both codes can be passed on by a user who is tricked. A call can also be forwarded to another phone. Voice OTP is a way to reach users a text cannot, not a stronger factor.
+
+**Q: Does voice OTP work on landlines and feature phones?**
+
+A: Yes. Any phone that can take a call can receive a voice OTP, with no data connection and no app. That is its main advantage over SMS, which our API sends to mobile numbers only, and over app-based methods, which need a smartphone.
+
+**Q: How long does a voice OTP call last?**
+
+A: Under a minute in the normal case. Edesy's price page, read on 25 December 2026, says a standard call reads the code twice and usually ends within its first minute. How that is billed differs: per call, per 30-second pulse or per minute, depending on the vendor.
+
+**Q: Does StartMessaging provide voice OTP?**
+
+A: No. StartMessaging sends SMS OTP in India through its OTP API and WhatsApp authentication templates through its WhatsApp API. It has no voice OTP and no voice fallback. If you add a voice call, it comes from a separate voice vendor that your own backend calls.
+
+---
+
+If a text reaches your users, start with SMS OTP and add a call only when you see logins it would rescue. The SMS side needs [no DLT registration](/dlt-free-otp) on our API: [create an account](https://app.startmessaging.com/register) to send your first code.

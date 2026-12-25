@@ -1,7 +1,8 @@
 ---
 title: "Direct vs Grey Route SMS in India: OTP Delivery Guide"
-description: "Confused by cheap Indian SMS rates? Learn what grey routes are, how they bypass DLT rules, and how to verify if your provider uses Tier-1 direct connections."
+description: "Grey route SMS in India, defined from TRAI's own text: unregistered paths rejected since 11 December 2024, the international route, and how to read a sender."
 publishedAt: "2026-07-06"
+updatedAt: "2026-12-25"
 category: "guides"
 country: "in"
 author: "StartMessaging Team"
@@ -15,172 +16,191 @@ keywords:
   - "grey route sms detection india"
   - "why otp delayed india grey route"
   - "direct carrier connection sms india"
-  - "sms provider route quality india 2026"
+  - "international sms route india price"
 relatedSlugs:
   - "sms-otp-slow-delivery-fix-india"
   - "best-bulk-sms-api-india-2026"
   - "otp-delivery-rates-india"
   - "how-non-dlt-otp-sms-works-india"
 featured: false
-image: "/blog/images/direct-route-vs-grey-route-sms-india-otp-delivery.webp"
+summary: "Grey route is trade slang, not a TRAI term. TRAI's documents describe three things behind it: an undeclared telemarketer chain, commercial SMS from ordinary 10-digit numbers, and international traffic presented as domestic. Operators have rejected SMS on unregistered paths since 11 December 2024. An international route is a separate category, priced near ₹7 a message, with a numeric sender."
 ---
 
-Priya stared at her terminal as the on-call alerts began to flood the dashboard at 2:00 AM. The verification page for her retail startup's flash sale was showing a sudden drop in OTP delivery rates, plummeting from the standard 98% down to 71%. In the engineering channel, support agents reported that customers were stuck on the confirmation screen, requesting resends that never arrived. When Priya checked the logging console, the third-party SMS API returned a consistent list of success codes, reporting that every message had been dispatched successfully. The system logs showed no service errors or rate limit triggers. It was a silent failure: the API reported success, the company was billed for each request, but the end users received nothing. Priya was facing a classic symptom of grey route SMS transmission, a commercial workaround where providers cut costs by routing traffic through unauthorized carrier links.
+Grey route SMS in India is trade slang for commercial traffic that reaches an operator by a path not registered on DLT: an undeclared telemarketer chain, an ordinary 10-digit SIM, or international traffic presented as domestic. TRAI says operators have rejected SMS sent through unregistered paths since 11 December 2024.
 
-Choosing an SMS API for user verification in India is often treated as a simple procurement decision based on the lowest cost per message. When startups compare pricing, they see options ranging from ₹0.12 to ₹0.25 per transaction. However, these low-cost options often hide the architectural compromises of grey routing. In the DLT-regulated Indian telecom network, saving fractions of a paisa on routing fees introduces structural delivery risks. Developers must understand how messages move through carriers to trace why verification codes fail silently and how to detect whether their provider uses Tier-1 direct carrier connection SMS India lines or cheap grey routes.
-
----
+One condition changes the answer: an international route is not a grey route. An SMS that enters India through an operator's international gateway is a separate category in TRAI's text, sold openly at about ₹7 a message with a numeric sender. This guide defines each term from TRAI's documents, shows how to tell a domestic DLT route from an international one by reading the sender line, and says what StartMessaging's docs do and do not state about the route behind its [OTP API](/otp-api). It describes vendors only by what their own pages state and calls no vendor's route grey. This is informational content, not legal advice.
 
 ## What a Route Actually Is in Indian SMS
 
-To understand how messages fail, we must trace the path an SMS travels between your backend application and the user's handset. The process begins when your server makes an HTTP API request to your SMS provider. The provider's gateway receives the request, parses the destination phone number, matches the content template against registered DLT records, and converts the payload into SMPP (Short Message Peer-to-Peer) protocol packets.
+A route is the chain of parties that carries a commercial SMS from your server to the recipient's operator, and in India that chain has to be declared on DLT. TRAI's regulations name the parties. The business that sends is the sender, which operator portals call a Principal Entity. The SMS provider is a telemarketer. The operator whose network the message enters is the originating access provider.
 
-From the gateway, the message must enter the core networks of India's four primary telecom operators: Reliance Jio, Bharti Airtel, Vodafone Idea (Vi), and Bharat Sanchar Nigam Limited (BSNL). The connection between the SMS provider's gateway and the operator's Short Message Service Center (SMSC) is the routing path. Not all connections are set up in the same way, and the differences determine delivery speed and reliability:
+Regulation 22(1)(e) of the Telecom Commercial Communications Customer Preference Regulations, 2018 (TCCCPR), in TRAI's [consolidated text](https://www.trai.gov.in/sites/default/files/2026-11/CR_10112026.pdf) (file dated 10 November 2026, read on 24 December 2026), has operators "maintain proper traceability of Messages from Senders to the Recipients and accountability of each entity in the chain". It also caps the chain: "there shall not be more than two Telemarketers i.e. one Telemarketer with Aggregator Function and one Telemarketer with Delivery Function".
 
-1. **Tier-1 Direct Routes:** The SMS provider maintains a direct SMPP connection to the telecom operator's SMSC. When the provider's gateway receives your API call, it transmits the message straight into the carrier's primary delivery queue. There are no intermediate servers or reseller networks. The transaction is clean, direct, and carries operator-level delivery confirmations.
-2. **Aggregator Routes:** The SMS provider does not have a direct connection to the target operator. Instead, they buy message capacity from a larger aggregator, who may route the message to another reseller before it reaches the operator's SMSC. Every hop between systems adds processing latency and introduces a new point of failure.
-3. **Grey Routes:** The provider routes the message through unauthorized channels that bypass standard commercial interfaces. The message travels through overseas gateways or local peer-to-peer workarounds to avoid paying interconnect fees.
+So a domestic OTP or [transactional SMS](/blog/how-to-send-transactional-sms-india) travels like the first line below, and an SMS sent from a platform abroad travels like the second.
 
 ```
-Direct Route (Tier-1):
-Your App -> SMS API -> Provider Gateway -> Direct SMPP -> Operator SMSC -> User Handset
+Domestic DLT route (declared chain):
+Your app -> telemarketer (aggregator) -> telemarketer (delivery) -> originating operator -> recipient's operator -> handset
 
-Grey Route (Workaround):
-Your App -> SMS API -> Gateway -> Reseller -> International Gateway -> Operator SMSC -> User Handset
+International route:
+Your app -> platform abroad -> international long distance operator -> recipient's operator -> handset
 ```
 
-The difference between these paths has immediate consequences for transaction success. A direct connection allows the provider to receive instant, network-level status notifications from the carrier, which are forwarded to your webhook handler. Multi-hop and grey routes strip away these carrier confirmations. The reseller's gateway marks the message as delivered as soon as it passes the packet to the next hop, even if the intermediate server drops the data or the carrier blocks it. For transactional OTPs, where every second of delay increases user friction, route quality is the single most important factor in authentication performance.
+On the domestic line the operator checks the registered sender, header and content template before delivery; [what DLT registration is](/blog/what-is-dlt-registration-india) covers those three. The aggregator step is optional, because the cap is "not more than two".
 
----
+Three sales terms do not appear in that text: direct route, Tier-1 and grey route. On a sales page, direct usually means the provider itself holds the connection to the operator and does not buy capacity from another aggregator. We know of no public register where a customer can check that claim. What you can check is whether the SMS arrives, what its sender line shows, and who the vendor says the registered sender is.
 
-## Grey Routes Explained: How They Operate Behind the Scenes
+## Grey Routes Explained: What TRAI's Text Actually Describes
 
-A grey route is any transmission path that exploits a commercial loophole to deliver messages while avoiding standard local interconnection fees. In the Indian telecom sector, operator agreements classify SMS traffic into two distinct commercial streams: domestic transactional/commercial traffic and peer-to-peer (P2P) personal messaging. Transactional routes are subject to strict regulatory fees, DLT scrubbing charges, and operator termination costs. Personal P2P routing is priced lower or bundled into consumer mobile plans.
+Grey route is trade slang for commercial SMS that reaches an operator by a path that is not registered. TRAI's documents never use the phrase. They describe three practices, and each has its own rule.
 
-Grey routing occurs when a provider disguises commercial traffic as peer-to-peer messaging or routed it through international networks to skip domestic termination fees. A common method is SIM box routing, which uses physical hardware holding hundreds of consumer SIM cards. The provider's gateway receives your transactional API request, forwards the payload over the internet to a local SIM box, and the SIM box transmits the OTP as a standard peer-to-peer SMS from a local mobile number.
+**1. An undeclared or mismatched chain.** TRAI's direction of 20 August 2024 (F.No. D-27/1/(2)/2024-QoS) told operators to ensure that "the messages from Principal Entities to the recipients are traceable and, with effect from 01st November 2024, all messages, where the chain of Telemarketers is not defined or does not match, are rejected". Its [press release No. 92/2024](https://www.trai.gov.in/sites/default/files/2024-12/PR_No.92of2024.pdf) of 19 December 2024 gives the outcome. The deadline moved to 30 November and then to 10 December 2024 while about 1.13 lakh active Principal Entities registered their chains, and in that period messages on undeclared paths "were temporarily allowed but flagged with error codes". Then: "Effective 11th December 2024, SMS traffic sent through unregistered paths is being rejected". Both documents were read on 24 December 2026.
 
-```
-SIM Box Routing Flow:
-API Request -> Local Internet -> SIM Box Hardware -> Consumer SIMs -> Operator -> Handset
-```
+**2. Commercial SMS from ordinary mobile numbers.** Regulation 3(1) lets commercial communication take place "only using registered headers or the number resources allotted to the Senders from special series". TRAI's press release No. 11/2025 of 12 February 2025 (read on 24 December 2026) says the Second Amendment "restricts senders from using normal 10-digit numbers for telemarketing". This is the rule a SIM box runs into: it is hardware that sends from many consumer SIM cards, so its messages arrive from mobile numbers. A sender like that is an unregistered telemarketer under regulation 2(bv), and regulation 25 sets what follows. Five or more complaints from different recipients in ten days, or three when an operator's AI system has also flagged the number, suspend the outgoing services used. A first violation bars outgoing services on all of the sender's telecom resources for fifteen days; a repeat disconnects them for one year and blacklists the sender.
 
-The primary driver for grey routes is cost optimization. Operating direct SMPP links with Jio or Airtel requires substantial financial commitments, infrastructure compliance, and licensing. The termination fee charged by Indian operators for domestic transactional SMS is fixed by commercial agreements. A provider using direct lines cannot drop prices below these wholesale carrier fees without losing money. In contrast, grey routes bypass these charges, allowing providers to offer rates that are 50% lower than wholesale direct routes. This cost difference is why the cheapest providers on the market almost always rely on compromised routing pipelines.
+**3. International traffic presented as domestic.** TRAI's [recommendations of 10 December 2024](https://www.trai.gov.in/sites/default/files/2024-12/Recommendation_10122024.pdf) on the definition of international traffic (read on 24 December 2026) describe it. An A2P message is created in a foreign country, carried to India over the internet or leased lines and handed to a telemarketer, so that an international SMS "may be camouflaged as a domestic SMS message, and thereby the levy of a legitimate international SMS termination charge may be avoided".
 
-The deployment of the Telecom Regulatory Authority of India's (TRAI) Distributed Ledger Technology (DLT) framework has made grey routes extremely high-risk for transactional delivery. Every business sending SMS messages in India must register their Principal Entity ID (PE-ID), their Sender ID, and their specific message templates on the operator's ledger. When a message is sent over a direct, compliant route, the carrier's SMSC queries the DLT database. If the template matches, the message is approved and sent.
+What the three have in common is that someone in the path is not who the ledger says. We are not saying any vendor named on this page uses an unregistered path.
 
-If a message travels through a grey route, it skips standard commercial entry points and DLT metadata checks. Because SIM boxes transmit messages as peer-to-peer SMS from consumer numbers, they do not include the required headers or DLT metadata. When the operator's automated network detects commercial content coming from a personal SIM or an unapproved international gateway, the system drops the message silently to prevent spam. The provider's API returns a successful "sent" response to your server because the message was successfully delivered to the SIM box, but the carrier blocks it before it ever reaches the user's handset.
+## The International Route Is a Separate Category, Not a Grey Route
 
----
+An SMS that enters India through an operator's international gateway and pays the international termination charge is international traffic, a category TRAI's text provides for, and vendors sell it openly. Four pieces of TRAI's material describe it.
 
-## The Measurable Toll: How Grey Routes Destroy OTP Delivery Rates
+- **The definition.** The recommendations of 10 December 2024 define international traffic as "the traffic originating in one country and terminating in another country, where one of the countries is India", and an international SMS message as "the international traffic delivered using SMS". They add that an incoming A2P SMS is international "if it cannot be generated, transmitted or received without the use or intervention of any electronic device, computer system or computer application located outside India".
+- **Its status.** These are recommendations for licence terms. TRAI's press release No. 17/2025 (read on 24 December 2026) says the Department of Telecommunications accepted them in principle on 13 February 2025 and asked for a clarification on international SMS. Khaitan & Co, a law firm, reported on 3 July 2025 that the Department adopted the definitions and notified them through an Office Memorandum dated 19 June 2025 (`khaitanco.com`, read on 25 December 2026). We could not open the Department's own text on 25 December 2026.
+- **The termination charge.** TRAI's response of 18 March 2025 to the Department (read on 25 December 2026) says incoming international SMS from foreign carriers "should be routed through ILD gateways". It quotes the SMS Termination Charges Regulations, 2013: the charge is "Re. 0.02 (paise two only)" for each domestic SMS, "Provided that termination charges for international incoming Short Message Service (SMS) shall be under forbearance". Under forbearance the operators set that price themselves; the list prices below show the result.
+- **The sender.** Regulation 37 of TCCCPR says operators and international long distance operators "shall ensure that no international incoming SMS containing alphanumeric header or originating country code +91 is delivered". An SMS from abroad cannot arrive under a brand header.
 
-The choice between direct carrier lines and grey routes directly impacts user retention. In the Indian startup ecosystem, compromised routing manifests in four measurable performance bottlenecks:
+The list prices below are what three vendors publish for this route. Each row was read on the vendor's own page on 24 December 2026 for our comparison of [OTP providers without DLT](/blog/otp-providers-without-dlt-india), which has the full quotations.
 
-*   **High Latency:** A Tier-1 direct route transmits the OTP packet from your API to the handset in 2 to 5 seconds. In contrast, a grey route involving multi-hop aggregators or international routing loops typically takes 8 to 30 seconds to deliver. SIM box routing can extend this latency to 45 or 90 seconds. Since checkouts use a 30-second countdown timer, any delay past 15 seconds causes system failure. Our data indicates that 60% of users who wait more than 20 seconds for an OTP will click the "Resend" button or close the application.
-*   **Low Baseline Delivery Rates:** Direct routes achieve a 97% to 99% delivery rate on active mobile numbers in India. Grey routes operate at a baseline of 88% to 93% because they are vulnerable to network congestion and carrier blocks. A 6% drop in delivery rates means that for every 10,000 users attempting to register, 600 users are blocked by verification failures, losing customers at the final checkout step.
-*   **Silent DLT Drops:** When telecom filters trigger, the operator drops the SMS packet silently without returning a delivery failure receipt. Your provider's API displays a successful delivery status because the packet reached their gateway, while your customer support desk is flooded with complaints. For a detailed look at troubleshooting late codes, see our guide on [resolving delayed SMS delivery](/blog/sms-otp-slow-delivery-fix-india).
-*   **Failure During Peak Festive Traffic:** During major events like Diwali, cricket matches, or flash sales, carrier networks experience high traffic loads. To protect bandwidth, Indian operators prioritize traffic coming from direct Tier-1 SMPP connections and throttle messages arriving from secondary aggregators or international routes. Under peak load, grey route delivery rates can collapse from their 90% baseline down to less than 50%.
+| Vendor | What its page says about the route | List price to India | In rupees |
+|---|---|---|---|
+| Twilio (`twilio.com/en-us/guidelines/in/sms`, `twilio.com/en-us/sms/pricing/in`) | International (ILDO) connections; "No DLT registration is required"; the sender is replaced by a random short number of five to nine digits | $0.0832 per segment | ₹7.72 |
+| Plivo (`plivo.com/sms/pricing/in`) | ILDO route; domestic outbound SMS is "Not Supported" | $0.0800 per SMS | ₹7.43 |
+| Fast2SMS Quick SMS (`fast2sms.com/quick-sms-without-dlt`) | "goes out through an international gateway"; "a numeric international sender" | ₹7 per SMS; its pricing page adds 18% GST to recharges | ₹7 |
 
----
+Dollar prices are converted at ₹92.8311 to the US dollar, the FBIL reference rate shown on rbi.org.in for 24 December 2026: $0.0832 × 92.8311 is ₹7.72 and $0.08 × 92.8311 is ₹7.43. Published domestic rates run from ₹0.11 to ₹0.30 per OTP on vendors' pages read the same day, so the international route costs 28 times a ₹0.25 OTP at ₹7 (₹7 ÷ ₹0.25) and about 31 times at ₹7.72.
 
-## The Developer Checklist: How to Detect Grey Routes in Your App
+One caution comes from a vendor. Vonage's support article on India (`api.support.vonage.com`, article 204017423, read on 24 December 2026) says "International Enterprises are not affected by these DLT regulations", and in the same passage that "domestic enterprises must submit A2P SMS through domestic connections". That is Vonage's reading, not a regulator's document. If your company is registered in India, ask an international-route vendor how it applies to you. The domestic alternative, a provider's registered header, is explained in [how OTP SMS without DLT works](/blog/how-non-dlt-otp-sms-works-india).
 
-If your current provider claims to use premium direct lines but your delivery metrics look suspicious, you can verify their routing quality using several diagnostics.
+## What an Unregistered Path Costs an OTP Sender
 
-### 1. The Programmatic Latency Test
+An unregistered path costs you delivery first, and it can cost the sender its numbers or its header.
 
-You can test latency by recording the duration between the API dispatch confirmation and the receipt of the operator's delivery callback. The following Node.js script calculates the p50, p90, and p95 delivery latencies by querying your transaction database logs:
+- **Rejected messages.** Since 11 December 2024 operators reject SMS that arrives by an unregistered path. An API can accept your request and call it sent before the operator has decided, so a send response is not proof of delivery. If your OTPs are late and not missing, start with the guide to [slow OTP delivery](/blog/otp-delivery-delay-fix).
+- **Suspended numbers.** Traffic from ordinary mobile numbers falls under the complaint thresholds in regulation 25 described above, and the bar covers all of the sender's telecom resources, not only the SIMs that sent.
+- **A suspended header.** If the header is yours and traffic is pushed on it by someone you did not authorise, that is misuse under regulation 22(1)(a): the originating operator suspends the header or template "not beyond six hours of noticing such misuse", and you then have fixed duties to get it back. The [third amendment guide](/blog/tcccpr-third-amendment-sms-developer-guide) has the runbook.
+- **Nobody answerable for the data.** The traceability rule exists for "accountability of each entity in the chain". A party outside the declared chain handles your users' phone numbers and codes with no such accountability.
+
+We found no sourced figures for delivery rates or latency by route, so this post gives none. Measure your own.
+
+## The Developer Checklist: How to Tell Which Route Carried Your OTP
+
+Send one OTP to your own phone and read the sender line: a domestic DLT route shows a registered header between a two-letter prefix and a one-letter suffix, and an international route shows a short number with neither.
+
+### 1. Read the sender line
+
+The format of the sender is set by TRAI's rules, so it is the most reliable check you have.
+
+| What the sender line shows | What it tells you | Source |
+|---|---|---|
+| Two letters, a hyphen, a header of up to six letters, a hyphen and one letter, as in `JD-ABCDEF-S` | A domestic DLT route. The prefix is the originating operator and its circle, the middle is the registered header, and the suffix is the category | TRAI's header prefix list and consolidated regulations |
+| The same shape with six digits in the middle and `-P`, as in `BZ-565690-P` | A domestic promotional header. It is numeric, but it still has the prefix and suffix | Shape: TRAI's header prefix list and the suffix proviso in Schedule I. Six-digit promotional header: Vi's DLT FAQ, `vilpower.in/faq` |
+| A short number with no letters, prefix or suffix; five to nine digits on Twilio's page | An international route. Regulation 37 bars an alphanumeric header on international incoming SMS | TCCCPR regulation 37; Twilio's India guidelines page |
+| A ten-digit mobile number | Not a registered header: commercial SMS from an ordinary number | TRAI press release No. 11/2025; regulation 3(1) |
+
+`ABCDEF` is TRAI's own placeholder. `565690` is a sample header from Vi's FAQ, which shows it bare; the prefix and suffix around it here are our illustration of TRAI's format. Neither is a real sender. All sources were read on 24 December 2026. On a login OTP expect -S, because authentication OTPs are service messages since the Third Amendment of 18 September 2026. A -T does not by itself point to an unregistered route: Vi's template manual (PDF dated 28 September 2026) still listed "OTPs for E-commerce/App logins" under Transactional, and Jio's TrueConnect guide (PDF dated 14 July 2026) described Transactional as "transaction-related messages such as OTPs", when read on 24 December 2026 for the DLT registration primer linked above. The [SMS sender ID guide](/blog/sms-sender-id-india-otp-guide) has TRAI's operator and circle code tables, and [long code vs short code](/blog/long-code-vs-short-code-sms-india-otp) covers ten-digit and five-digit numbers.
+
+### 2. Read the text and ask who the registered sender is
+
+The text is a second check. On a route where the provider is the registered sender, every OTP arrives in the provider's fixed wording, so your own free text arriving from a number did not go through a registered template. Then ask the vendor one question: who is the registered sender for my messages, and is the chain to the operator declared on DLT? A vendor on a registered route can answer in a sentence.
+
+### 3. Check delivery status, not the send response
+
+A send response tells you the provider accepted the request. Delivery is a later, separate status, and you need both to tell a delivered OTP from a rejected one. On the StartMessaging API, `sent` means the SMS was handed to the operator, and `GET /messages/:id` then moves to `delivered` or `failed` with a `failureReason`; the [API reference](/docs/sms/send-sms) lists the statuses. There are no delivery webhooks on our SMS API, so you poll. If a provider gives you only one status for every message, you cannot separate the two cases.
+
+### 4. Measure your own delivery time
+
+Measure the time from request to delivery on your own traffic, and compare it week to week. This script reads the `createdAt` and `deliveredAt` fields that `GET /messages/:id` returns and prints the median and the 95th percentile for the message ids you pass in:
 
 ```javascript
-// analyzeLatency.js
-async function getVerificationLogs() {
-  return [
-    { sent_at: 1719943200100, delivered_at: 1719943202600 },
-    { sent_at: 1719943205300, delivered_at: 1719943213300 },
-    { sent_at: 1719943210000, delivered_at: 1719943235200 },
-    { sent_at: 1719943215200, delivered_at: 1719943218100 },
-    { sent_at: 1719943220400, delivered_at: 1719943224200 }
-  ];
+// delivery-latency.mjs (Node 18 or later)
+// STARTMESSAGING_API_KEY=sm_live_... node delivery-latency.mjs <messageId> <messageId> ...
+const BASE = 'https://api.startmessaging.com';
+const ids = process.argv.slice(2);
+
+async function getMessage(id) {
+  const res = await fetch(`${BASE}/messages/${id}`, {
+    headers: { 'X-API-Key': process.env.STARTMESSAGING_API_KEY },
+  });
+  const body = await res.json();
+  if (!res.ok) throw new Error(`${id}: ${body.error.code}`);
+  return body.data;
 }
 
-function calculatePercentiles(logs) {
-  const durations = logs
-    .map(log => (log.delivered_at - log.sent_at) / 1000)
-    .filter(val => val > 0)
-    .sort((a, b) => a - b);
-
-  if (durations.length === 0) return { p50: 0, p95: 0 };
-  const getPercentile = (arr, p) => arr[Math.ceil((p / 100) * arr.length) - 1];
-
-  return {
-    p50: getPercentile(durations, 50),
-    p95: getPercentile(durations, 95),
-    average: durations.reduce((a, b) => a + b, 0) / durations.length
-  };
+function percentile(sorted, p) {
+  return sorted[Math.max(0, Math.ceil((p / 100) * sorted.length) - 1)];
 }
 
-(async () => {
-  const logs = await getVerificationLogs();
-  const metrics = calculatePercentiles(logs);
-  console.log(`Median (p50): ${metrics.p50}s, p95: ${metrics.p95}s`);
-  if (metrics.p50 > 8 || metrics.p95 > 25) {
-    console.log("WARNING: High latency detected (likely grey route).");
-  }
-})();
+const messages = [];
+for (const id of ids) messages.push(await getMessage(id));
+
+const delivered = messages.filter((m) => m.status === 'delivered');
+const failed = messages.filter((m) => m.status === 'failed');
+const seconds = delivered
+  .map((m) => (new Date(m.deliveredAt) - new Date(m.createdAt)) / 1000)
+  .sort((a, b) => a - b);
+
+console.log(`checked ${messages.length}, delivered ${delivered.length}, failed ${failed.length}`);
+if (seconds.length) {
+  console.log(`p50 ${percentile(seconds, 50)}s, p95 ${percentile(seconds, 95)}s`);
+}
 ```
 
-To run this test effectively, collect at least 100 transaction samples. If your p50 latency is above 8 seconds, or if p95 exceeds 25 seconds, your traffic is likely running on a grey route.
+Run it on at least 100 message ids from one day. We tested the script against a local stub of the response shape in the API reference, not against live traffic, and our API docs state no delivery-time figure to compare with. A slow median does not prove an unregistered path; it tells you to ask the questions in step 2. With another provider, use the same arithmetic on its own sent and delivered timestamps.
 
-### 2. Verify the Sender ID Format
+### 5. Treat the price as a question, not a verdict
 
-In India, compliant transactional messages must display a registered 6-character alphabetic Sender ID (such as `STRMSG` or `JIOOTP`). If your test messages arrive showing a standard 10-digit mobile number, an international prefix (like `+44` or `+1`), or a random numeric string, your provider is bypassing the local DLT network. This is a clear indicator of SIM box routing or an unauthorized international bypass.
+A quote far below published domestic rates is a reason to run the first three checks, and nothing more. Published rates on vendors' pages ran from ₹0.11 to ₹0.30 per OTP on 24 December 2026, with the lowest tied to large recharges. We have no source for a price floor below which a route must be unregistered, so we do not give one.
 
-### 3. Check for Operator-Level Delivery Receipts
+## Which Route StartMessaging Uses, and What Our Docs Do Not State
 
-A premium SMS API differentiates between gateway acknowledgment (`sent`) and handset delivery confirmation (`delivered`). If your provider's delivery logs only show a single "sent" status and do not supply operator-level delivery receipts (DLR) as distinct events, they may lack direct SMPP connections. Without operator receipts, you cannot distinguish between a successful delivery and a silent carrier block.
+StartMessaging's OTP SMS is, in the words of our terms of use, "sent through DLT-registered routes on StartMessaging's registered header and approved OTP template", and our API docs state no operator-connection details and no delivery-rate or speed figure.
 
-### 4. Evaluate the Price Point
+What the docs do state: every OTP goes out as one approved message, `Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.`, so the text and the sender name are fixed and the SMS does not name your app. The price is ₹0.25 per OTP, charged when the operator confirms delivery; a message that ends as `failed` is not charged, so you do not pay for an SMS that was rejected on the way. A one-time KYC review, usually 1 to 2 business days, comes before the first send.
 
-Analyze the economics of your SMS vendor's pricing. Indian operators charge fixed wholesale termination fees for domestic transactional SMS. If a provider offers you transactional OTP rates below ₹0.12 or ₹0.15 per message, they cannot cover carrier termination fees on direct lines. Any rate below this wholesale floor is a strong indicator of grey or mixed routing.
+What they do not state is which operator connections carry the traffic, a delivery rate or a delivery time, so this post claims none. You follow each message yourself with `GET /messages/:id`. For a wider view, see the [bulk SMS API comparison](/blog/best-bulk-sms-api-india-2026) and the guide to [evaluating OTP delivery rates](/blog/otp-delivery-rates-india).
 
----
-
-## Direct Route Infrastructure: StartMessaging's Tier-1 Carrier Connections
-
-StartMessaging is built specifically to address the reliability gap caused by cheap routing networks. The platform relies exclusively on Tier-1 direct carrier connection SMS India lines, maintaining direct SMPP links with India's primary operators: Jio, Airtel, Vi, and BSNL. This infrastructure allows messages to enter carrier queues without passing through resellers.
-
-By maintaining direct carrier connections, StartMessaging surfaces genuine network-level delivery receipts. When a verification code is sent, your backend receives real-time webhook callbacks as soon as the operator's SMSC confirms delivery to the handset. This transparency allows developers to build smart fallback queues.
-
-At a flat rate of ₹0.25 per message with no monthly fees, StartMessaging covers compliant operator termination fees. While slightly higher than grey route alternatives, the effective cost per successful verification is lower. A provider charging ₹0.12 with an 88% delivery rate forces you to pay for failed attempts and lose customers to checkout errors. StartMessaging's 98% direct delivery rate ensures that you only pay for successful, secure conversions. For a broader look, review our analysis of [bulk SMS API comparison options](/blog/best-bulk-sms-api-india-2026) and check our guide on [evaluating OTP delivery rates](/blog/otp-delivery-rates-india).
-
----
+| Your situation | What to do |
+|---|---|
+| Login OTPs to Indian users, and the sender need not be your brand | Use a provider's registered header, and read the sender line on a test OTP first |
+| The sender must be your brand | Register on DLT yourself and declare your chain with your provider |
+| Most users are abroad, with a few Indian numbers | An international route at about ₹7 a message, from a numeric sender |
+| OTPs arrive from a ten-digit number, or the vendor cannot say who the registered sender is | Move the traffic |
+| Delivery fell suddenly on your own header | Check the chain declaration and the header's status on your DLT portal |
 
 ## Frequently Asked Questions
 
-**Q: What is the difference between a Tier-1 and Tier-2 SMS route in India?**
+**Q: What is a grey route in SMS in India?**
 
-A: A Tier-1 route uses a direct SMPP connection between the SMS provider's gateway and the telecom operator's SMSC. A Tier-2 route involves intermediate aggregators, adding processing delay and stripping away handset-level delivery confirmations.
+A: It is trade slang for commercial SMS that reaches an operator by a path not registered on DLT. TRAI's documents do not use the term; they describe an undeclared telemarketer chain, commercial SMS from ordinary 10-digit numbers, and international traffic presented as domestic. TRAI's press release No. 92/2024 says SMS sent through unregistered paths has been rejected since 11 December 2024.
 
-**Q: How do I know if my SMS provider is using grey routes?**
+**Q: How do I know which route my SMS provider uses?**
 
-A: Monitor latency metrics: a median delivery time exceeding 8 seconds is highly suspect. Also check if sender IDs arrive as international phone numbers or numeric strings instead of registered 6-character alphabetic headers. Pricing below the wholesale carrier termination floor of ₹0.12–0.15 also signals grey routes.
-
-**Q: Does a grey route mean my OTPs will always fail, or just sometimes?**
-
-A: Grey routes fail inconsistently. A verification code may go through quickly, only to fail silently on the next request if the carrier updates spam filters or the aggregator path gets congested. This makes grey routes extremely damaging for transactional flows.
+A: Read the sender line on an OTP sent to your own phone. A two-letter prefix, a registered header and a one-letter suffix, as in `JD-ABCDEF-S`, is a domestic DLT route. A short number with no prefix or suffix is an international route. A ten-digit mobile number is not a registered header. Then ask the vendor who the registered sender is.
 
 **Q: Are grey routes illegal in India?**
 
-A: Yes. Bypassing local commercial routing agreements violates telecom regulations set by TRAI. Sending commercial content over unapproved paths or personal SIM cards can lead to carrier blocks and legal penalties for the sending business.
+A: TRAI's regulations allow commercial SMS only under registered headers on a declared chain, and operators reject traffic on unregistered paths. A sender of commercial SMS from ordinary numbers faces suspension, a fifteen-day bar and then one-year disconnection under regulation 25. This is informational content, not legal advice.
+
+**Q: Is an international SMS route a grey route?**
+
+A: No. TRAI's text treats international SMS as its own category, routed through international long distance gateways with its own termination charge, and vendors sell it openly at about ₹7 a message. What TRAI's recommendations describe as a problem is international traffic camouflaged as domestic to avoid that charge.
 
 **Q: What is a SIM box and why does it make OTP unreliable?**
 
-A: A SIM box is a physical hardware unit holding multiple personal SIM cards. It converts internet messages into peer-to-peer SMS traffic to bypass commercial fees. Operators block bulk traffic from personal numbers, causing silent drops and delivery delays.
-
-**Q: How much difference does route quality actually make to OTP delivery speed?**
-
-A: A direct Tier-1 route delivers codes in 2 to 5 seconds. A grey or multi-hop route can take 15 to 45 seconds, or fail to deliver entirely, directly impacting checkout conversions.
+A: A SIM box is hardware that sends SMS from many consumer SIM cards, so messages arrive from mobile numbers and not from a registered header. TRAI's 2025 amendment restricts 10-digit numbers for commercial messages, and complaints against such a sender lead to suspension and then disconnection of its numbers. Numbers that can be switched off at any time are a poor base for login codes.
 
 ---
 
-Priya migrated her retail startup's verification controller from their low-cost bulk SMS vendor to StartMessaging's direct API. Within hours, the checkout p50 latency dropped from 14 seconds to 2.4 seconds, and the overall delivery rate returned to a clean 98.6%. The silent DLT drops vanished, and the customer support queue cleared. If your team is struggling with unexplained verification delays or suspect carrier reporting, you can test your system's performance and verify direct carrier delivery. Learn more about the [StartMessaging API features](/features) or review our [developer pricing](/pricing) to start optimizing your conversion pipeline.
+Send one OTP to your own phone and read the sender line before you compare prices. To try a domestic route on a registered header, see the [API features](/features) and the flat rate on the [pricing page](/pricing), then [create an account](https://app.startmessaging.com/register) and finish the one-time KYC.

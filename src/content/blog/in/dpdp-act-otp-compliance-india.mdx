@@ -1,8 +1,8 @@
 ---
-title: "DPDP Act and OTP Compliance in India"
-description: "How the DPDP Act affects OTP and SMS workflows in India: consent, purpose limitation, data minimisation, log retention, and patterns that keep you compliant."
+title: "DPDP Act and OTP Compliance in India: What Applies in 2027"
+description: "How the DPDP Act affects OTP and SMS workflows in India: lawful basis, purpose limitation, data minimisation, one-year log retention and breach intimation."
 publishedAt: "2026-05-05"
-updatedAt: "2026-07-02"
+updatedAt: "2026-12-25"
 category: compliance
 country: "in"
 author: "StartMessaging Team"
@@ -12,96 +12,120 @@ keywords:
   - "consent otp dpdp"
   - "dpdp sms compliance"
   - "dpdp 2023 otp"
+  - "dpdp otp log retention"
+  - "dpdp breach notification otp"
 relatedSlugs:
   - "otp-data-privacy-india"
   - "trai-message-scrubbing-india"
   - "rbi-authentication-directions-2025-developer-guide"
   - "dpdp-consent-managers-apps-phone-numbers"
 featured: false
+summary: "The Digital Personal Data Protection Act, 2023 treats the mobile number behind every OTP as personal data. From 13 May 2027 an OTP pipeline needs a lawful basis for each purpose, only the data that purpose needs, a processing record kept for one year and then erased, and breach intimation to users and the Board, with a detailed report inside seventy-two hours."
 ---
 
-*Disclaimer: This is informational content, not legal advice. Consult a data-protection officer or legal counsel for your specific [DPDP](/blog/dpdp-act-sms-otp-india-developer-compliance-guide-2027) compliance obligations.*
+The DPDP Act applies to every OTP you send to an Indian user, because the mobile number is personal data and sending a code to it is processing. Its duties on apps start on 13 May 2027: a lawful basis, one purpose per number, minimal data, a one-year record that is then erased, and breach intimation.
 
-The Digital Personal Data Protection Act 2023 (DPDP) reshaped how Indian businesses handle personal data, and OTP workflows sit squarely in scope. For the November 2026 consent manager stage, read the [DPDP consent manager explainer](/blog/dpdp-consent-managers-apps-phone-numbers). Every OTP you send involves processing personal data: a phone number (personal identifier), a one-time code (authentication credential), an IP address (location data), and a timestamp (behavioural data). If you send OTPs to Indian users, DPDP applies to your OTP pipeline — and getting it wrong creates real regulatory exposure. This guide explains each DPDP obligation as it applies to OTP and SMS workflows, with specific implementation patterns.
+This overview takes those five in turn. The section-by-section version, with code, is the [DPDP](/blog/dpdp-act-sms-otp-india-developer-compliance-guide-2027) compliance guide for SMS OTP developers, and consent managers are covered in the [DPDP consent manager explainer](/blog/dpdp-consent-managers-apps-phone-numbers). Section and rule numbers below were read on 24 December 2026 in the Gazette text of the [Act](https://www.meity.gov.in/static/uploads/2024/06/2bf1f0e9f04e6fb4f8fef35e82c42aa5.pdf) and the [DPDP Rules, 2025](https://www.meity.gov.in/static/uploads/2025/11/53450e6e5dc0bfa85ebd78686cadad39.pdf). The examples assume your backend calls an [OTP API](/otp-api). This is informational content, not legal advice.
 
 ## Consent and Lawful Basis for OTP Processing
 
-DPDP requires a lawful basis for processing personal data. For OTP, the lawful basis depends on why you are sending the code:
+An OTP send needs one of two grounds under section 4 of the Act: consent, or one of the "certain legitimate uses" in section 7. The Act has no "performance of contract" ground, which is a GDPR idea that earlier versions of this post used by mistake.
 
-- **Transactional OTP (login, payment confirmation, account recovery):** The lawful basis is "performance of contract" — the user signed up for your service, and OTP authentication is a necessary part of delivering that service. You do not need a separate consent pop-up for every OTP send, but your privacy policy must disclose that phone numbers are used for authentication.
-- **Service-explicit OTP (order confirmation, delivery notification):** Also covered under performance of contract if the notification is directly related to a service the user purchased. The user placed an order; the delivery OTP is part of fulfilling that order.
-- **Marketing and promotional SMS:** Requires separate, informed, affirmative consent. DPDP's consent standard is higher than [TRAI](/blog/trai-sms-rules-india)'s existing DLT consent framework — the user must be told specifically what data will be used, for what purpose, and how to withdraw consent. A pre-checked "I agree to receive promotional messages" checkbox does not meet DPDP's standard.
+| Message | Ground to consider | What it takes |
+|---|---|---|
+| Login, payment confirmation or account recovery code | Consent (section 6), or section 7(a): data a person "has voluntarily provided" for a specified purpose | A notice that names the number and the purpose |
+| Order or delivery code | The same two | The same, with the order as the purpose |
+| Marketing SMS or WhatsApp | Consent only | Separate, specific consent and an easy way to withdraw it |
 
-The critical distinction: phone numbers collected for OTP authentication cannot be repurposed for marketing without obtaining fresh consent under a different purpose declaration. If your signup flow collects a phone number "to verify your identity via OTP," you cannot later add that number to a [promotional SMS](/blog/transactional-vs-promotional-sms-india) list without a separate consent event.
+Section 7(a) is illustrated in the Act by a customer who gives her number to a pharmacy and asks for a payment receipt by message. A user who types her number to receive a login code sits close to that, so section 7(a) is a candidate basis for the send. Which ground you rely on is a decision for your counsel. Our reading is that a notice is needed on either route, because section 2(za) defines "specified purpose" as "the purpose mentioned in the notice".
+
+Consent, where you rely on it, must be "free, specific, informed, unconditional and unambiguous with a clear affirmative action" (section 6(1)). A pre-ticked box for promotional messages is hard to square with that wording. A phone number collected "to verify your identity" cannot later join a [promotional SMS](/blog/transactional-vs-promotional-sms-india) list without a separate consent event. TRAI's consent rules are a different regime: they decide whether a commercial message may be sent at all, and the [TRAI](/blog/trai-sms-rules-india) rules post covers them.
 
 ## Purpose Limitation in OTP Workflows
 
-DPDP's purpose-limitation principle requires that personal data collected for one stated purpose is not used for a different purpose without new consent. For OTP workflows, this creates specific constraints:
+Personal data collected for one specified purpose may be used for that purpose only. The Press Information Bureau's backgrounder of 17 November 2025 lists purpose limitation among the Act's seven principles, and section 6(1) ties consent to "the specified purpose". For an OTP workflow that creates three constraints.
 
-- **OTP phone numbers are collected for authentication.** That is their stated purpose. Using those numbers for marketing, analytics segmentation, or third-party data sharing violates purpose limitation.
-- **OTP request metadata has a limited purpose.** The IP address, device fingerprint, and timestamp collected during OTP verification exist for fraud detection and audit compliance. Using this data for ad targeting, user profiling, or behavioural analytics is a separate purpose that requires separate disclosure and consent.
-- **Analytics on OTP data is permissible within bounds.** You can analyse OTP delivery rates, verification success rates, and failure patterns for service improvement — this falls under the original authentication purpose. You cannot correlate OTP request times with purchase behaviour to build marketing profiles without disclosure.
+- **The number is collected for authentication.** Using it for marketing, analytics segments or sharing with a third party is a different purpose and needs its own basis.
+- **Request metadata has a narrow purpose.** If you collect an IP address, device details and timestamps during verification for fraud detection, using them for advertising or profiling is a separate purpose.
+- **Service analysis stays inside the purpose.** Measuring delivery and verification rates to keep login working is part of running authentication. Joining OTP request times to purchase behaviour to build marketing profiles is not.
 
-Document your purpose for each data element in your Record of Processing Activities (ROPA). If an auditor asks "why do you store the IP address from OTP requests?", your answer should be "fraud detection and regulatory audit" — not "we might use it for geo-targeted ads later."
+Write the purpose of each data element down in a processing register. The Act does not name such a document, but it is what lets you answer "why do you store the IP address from OTP requests?" with "fraud detection" and show that nothing else reads it.
 
 ## Data Minimisation for OTP Systems
 
-DPDP's data-minimisation principle states: do not collect or retain more personal data than is necessary for the stated purpose. For OTP systems, this translates to specific technical decisions:
+Collect and keep only what the purpose needs: section 6(1) limits consent to "such personal data as is necessary for such specified purpose". In an OTP system that becomes four technical decisions.
 
-- **Do not store plaintext OTP codes.** After the OTP is generated and sent, store only a hash (SHA-256 or bcrypt) of the code. When the user submits their verification, hash the submitted code and compare hashes. There is no legitimate reason to retain the plaintext OTP after verification — and retaining it creates a data breach liability.
-- **Store the OTP requestId, not the full SMS body.** Your OTP provider returns a requestId that uniquely identifies the send event. Store that ID for your audit trail, not the full SMS text (which contains the user's phone number and OTP code together).
-- **Collect IP address and device fingerprint only if required for fraud detection.** If your risk model does not use these signals, do not collect them. If you do collect them, document fraud detection as the purpose and set a retention period aligned with that purpose.
-- **Do not store phone numbers longer than the account lifecycle.** When a user deletes their account, their phone number should be removed from your OTP logs (or anonymised) unless a regulatory retention mandate requires otherwise.
+- **Do not store plaintext codes.** Store a keyed hash of the code: HMAC-SHA-256 with a secret held outside the database. A plain SHA-256 or bcrypt hash of a 6-digit code can be reversed by trying all 1,000,000 values, as [should you hash OTPs in your database](/blog/should-you-hash-otp-in-database) shows.
+- **Store the request ID, not the message.** Your provider returns an ID for each send. Keep that for the audit trail, not the SMS text.
+- **Collect IP address and device details only if your risk model uses them.** If it does, write fraud detection down as the purpose.
+- **Ask for nothing extra at the OTP step.** A login needs a number. It does not need a date of birth or a city.
 
-A practical test: for each data element in your OTP database, ask "if this element were leaked in a breach, would it cause harm?" If yes, either stop collecting it, hash it, or set a short retention window.
+A practical test for each column in the OTP tables: if it leaked, would it harm the person? If yes, stop collecting it, protect it, or make sure it is erased on schedule.
 
 ## Retention Rules for OTP Data
 
-DPDP does not prescribe specific retention periods — it says data should be retained only as long as necessary for the stated purpose, or as required by law. For OTP data, the retention period depends on the use case:
+The DPDP Rules set a minimum retention period and the Act sets the point of erasure. An earlier version of this post said the law prescribes no period and called 90 days to 12 months typical. That is wrong for the minimum.
 
-- **Financial transaction OTPs (payment confirmation, fund transfer):** Retain for 7–10 years per RBI/SEBI requirements. The regulatory mandate overrides DPDP's minimisation principle — you must keep the audit record even if DPDP would suggest a shorter period. However, retain the minimum necessary fields (requestId, status, timestamp, purpose) rather than the full data set.
-- **Non-financial OTPs (signup verification, profile update, password reset):** No regulatory mandate requires long-term retention. Set a retention period aligned with your operational needs — 90 days to 12 months is typical. After the retention window, delete or anonymise the records.
-- **Marketing consent OTPs:** If you send an OTP to verify consent for marketing communications, retain the consent record (not the OTP itself) for as long as you process data under that consent, plus any statutory limitation period.
-- **Phone numbers of deleted accounts:** When a user exercises their right to erasure (DPDP Section 14), delete their phone number from OTP logs unless a regulatory retention mandate applies. For financial accounts, the regulatory mandate takes precedence; for non-financial accounts, honour the erasure request.
+- **The floor is one year.** Rule 8(3) requires "such personal data, associated traffic data and other logs of the processing" to be retained "for a minimum period of one year from the date of such processing, for the purposes as specified in the Seventh Schedule", whether you or a Data Processor did the processing. The rule's illustration says the record stays for the year "even if X deletes her account".
+- **Then erase.** After the year the data and logs must be erased "unless further retention is required for compliance with any other law for the time being in force or notified by the Government". Section 8(7) says the same from the other side: erase when consent is withdrawn or the purpose is no longer served, unless retention is necessary for compliance with a law.
+- **Another law can require longer.** The Act's own illustration is a bank "required by law applicable to banks to maintain the record of the identity of its clients for a period of ten years beyond closing of accounts". Keep what your sector rule names, for that rule's period, and write down which rule it is. The [RBI Authentication Directions developer guide](/blog/rbi-authentication-directions-2025-developer-guide) is the place to start for payments.
+- **Large platforms have a second clock.** Under rule 8(1) and the Third Schedule, e-commerce entities and social media intermediaries with two crore or more registered users in India, and online gaming intermediaries with fifty lakh or more, must erase personal data three years after the user last approached them.
 
-Build your retention policy as a configuration table — purpose, data elements, retention period, deletion method — and review it annually.
+| Data | Keep for |
+|---|---|
+| The OTP code | Minutes, as a keyed hash |
+| The request record: number, purpose, timestamps, status, request ID | One year from the send, protected, then erased |
+| The notice version and the consent or withdrawal | As long as you rely on it, then one year |
+| A record another law requires | That law's period |
+
+The right to erasure is in section 12(3), and it gives way to retention that is "necessary for the specified purpose or for compliance with any law". Build the policy as a table of purpose, data elements, period and deletion method, enforce it with a scheduled job, and review it every year.
 
 ## Breach Notification for OTP Data
 
-DPDP requires notification to the Data Protection Board of India and affected individuals in the event of a personal-data breach. OTP data breaches can qualify:
+A personal data breach must be intimated to each affected person and to the Data Protection Board of India. Rule 7 says "any personal data breach" and sets no size threshold. Its clocks start when you become aware.
 
-- **Plaintext OTP code leakage:** If you stored OTPs in plaintext (which you should not) and your database is breached, the attacker has authentication credentials that could be used for account takeover. This is a notifiable breach.
-- **Phone number database leakage:** Your OTP log contains phone numbers linked to user accounts. A breach exposes which phone numbers use your service, which can be used for phishing, SIM swap attacks, or social engineering. This is likely notifiable, especially at scale.
-- **Hashed OTP leakage:** If you stored OTPs as hashes and the hashing is strong (bcrypt with appropriate cost factor), the leaked data has minimal utility to an attacker. Whether this constitutes a notifiable breach depends on what other data was leaked alongside the hashes.
+- **Each affected person, "without delay"**, in plain language: what happened, the likely consequences, what you are doing, what she can do and whom to contact.
+- **The Board, "without delay"** with a description, and then "within seventy-two hours" with the detailed report, or later if the Board allows it on a written request.
 
-The mitigation path is preventive: hash OTPs, minimise what you store, encrypt at rest, and restrict access. If you do experience a breach, the notification timeline under DPDP is "without unreasonable delay" to the Data Protection Board, and "as soon as reasonably practicable" to affected individuals.
+Three OTP cases show how this applies.
+
+- **Plaintext codes leak.** The attacker holds live credentials. This is a breach, and the worst of the three.
+- **The phone number table leaks.** The leak shows which numbers use your service. It is a breach under section 2(u), whatever its size.
+- **Keyed hashes leak without the key.** The codes are of little use to the attacker, but if phone numbers leaked with them the duty to intimate is the same. Hashing lowers the harm. It does not remove the duty.
+
+The penalty ceilings in the Schedule to the Act are ₹250 crore for failing to take reasonable security safeguards and ₹200 crore for failing to give notice of a breach.
 
 ## OTP-Specific DPDP Implementation Patterns
 
-Putting it all together, here are the specific patterns every Indian OTP sender should implement for DPDP compliance:
+Six patterns cover most of the work.
 
-- **Hash OTPs server-side before storage.** Generate the OTP, send it via SMS, hash it immediately, and store only the hash. Verify by comparing hashes, not plaintext.
-- **Capture purpose in the OTP audit row.** Each OTP request should log its purpose — "login", "payment", "signup", "password-reset". This makes purpose-limitation audits straightforward.
-- **Implement right-to-erasure on the phone-number column.** When a user requests account deletion, your system should be able to delete or anonymise their phone number across all OTP log tables, subject to regulatory retention overrides.
-- **Maintain an access-request export pipeline.** DPDP gives users the right to access their data. You should be able to export all OTP-related records for a given phone number on request — requestIds, timestamps, purposes, statuses.
-- **Set up automated retention-window enforcement.** Do not rely on manual deletion. Use database TTLs, scheduled jobs, or retention-policy features in your data store to automatically purge OTP records past their retention window.
+1. **Hash codes before storage.** Generate the code, send it, store only the keyed hash, and compare hashes on verification.
+2. **Record the purpose in every request row.** "login", "payment", "signup", "password-reset". This makes a purpose audit a query.
+3. **Store the notice version with each consent.** Section 6(10) puts the burden of proving notice and consent on you.
+4. **Make erasure respect the year.** On an erasure request, remove the account data and let the request record run out its year under rule 8(3).
+5. **Keep an access export.** Section 11 gives a person the right to a summary of her data and to the identities of the processors it was shared with. Be able to export the records for one number on request.
+6. **Automate retention.** Use a database TTL or a scheduled job, and log each run.
+
+The [40-point DPDP checklist for OTP, SMS and WhatsApp senders](/blog/dpdp-deadline-checklist-otp-sms-whatsapp) turns these into dated tasks.
 
 ## Frequently Asked Questions
 
 **Q: Does DPDP require me to get consent before sending an OTP?**
 
-A: Not for transactional OTPs (login, payment, account recovery). These fall under "performance of contract" — you are sending the OTP because the user initiated an action that requires authentication. You do need consent for marketing SMS, and that consent must be informed, specific, and withdrawable.
+A: It requires a lawful basis, and consent is one of two. Section 7(a) covers data a person voluntarily provides for a specified purpose, which is a candidate basis for a login, payment or recovery code. Marketing messages need consent that is specific, informed and easy to withdraw.
 
 **Q: Can I use OTP phone numbers for marketing without separate consent?**
 
-A: No. DPDP's purpose-limitation principle prohibits repurposing phone numbers collected for authentication. If you collected the number "for OTP verification," you cannot add it to a marketing list without obtaining fresh consent under a separate purpose declaration.
+A: No. A number given for authentication was given for that purpose only. Adding it to a marketing list needs fresh consent under a separate purpose, recorded with the notice the person saw.
 
 **Q: What happens if my OTP database is breached?**
 
-A: If you stored OTPs in plaintext, the breach exposes authentication credentials and is almost certainly notifiable under DPDP. If you hashed OTPs (which you should), the exposure is limited to phone numbers and metadata. Notification depends on the scale and sensitivity. Either way, hash your OTPs, encrypt at rest, and minimise what you store — prevention is cheaper than notification.
+A: You must tell each affected person without delay and tell the Data Protection Board without delay, with a detailed report within seventy-two hours of becoming aware (rule 7). There is no size threshold. Hashing codes with a keyed hash and protecting the numbers reduces the harm, but the duty to intimate stays.
 
-**Q: How does DPDP interact with RBI's OTP audit-retention requirements?**
+**Q: How does DPDP retention interact with RBI or SEBI record-keeping rules?**
 
-A: RBI mandates 7–10 years of financial-transaction audit logs. DPDP says retain only as long as necessary. For financial OTPs, the RBI mandate overrides DPDP's minimisation principle — you must keep the records. For non-financial OTPs (signup, profile update), DPDP's minimisation principle applies and you should set shorter retention windows (90 days to 12 months).
+A: The other law wins. Section 8(7) and rule 8(3) both give way to retention required by another law, and the Act illustrates this with a bank that must keep client identity records for ten years after an account closes. Everything no other law covers follows the DPDP default: one year from processing, then erasure.
 
-[StartMessaging](/dlt-free-otp) hashes OTPs by default, provides delivery receipts in a DPDP-friendly format, and does not store plaintext codes — so your provider-side data is minimised from day one. [Sign up](https://app.startmessaging.com/register) to start at ₹0.25 per OTP.
+---
+
+Start with the retention table, because it decides your schema. On the provider side, StartMessaging's Auth API docs say a code it generates is stored "only as a keyed hash" and never returned, and its [privacy policy](/privacy-policy) gives no fixed retention period in days. [StartMessaging](/dlt-free-otp) sends OTPs at ₹0.25 each, charged when the operator confirms delivery, with no DLT registration on your side: [sign up](https://app.startmessaging.com/register) to start.

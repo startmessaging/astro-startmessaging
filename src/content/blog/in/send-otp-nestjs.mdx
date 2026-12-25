@@ -1,248 +1,579 @@
 ---
-title: "How to Send OTP with NestJS (2026 Tutorial)"
-description: "NestJS guide to send and verify SMS OTPs via StartMessaging: typed service, DTOs, ConfigModule, ThrottlerGuard rate limiting, exception filters and Jest tests."
+title: "How to Send OTP in NestJS 12: Sessions, Guards, Throttling"
+description: "Send OTP in NestJS 12 and sign users in with @nestjs/authentication. Covers Zod pipes, limits per number and IP, an exception filter, Redis sessions and tests."
 publishedAt: "2026-04-26"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "send otp nestjs"
-  - "nestjs otp api"
+  - "send otp in nestjs"
+  - "nestjs otp login"
+  - "nestjs phone authentication"
+  - "nestjs authentication module"
+  - "nestjs throttler per phone"
+  - "nestjs redis session store"
   - "nestjs sms otp"
-  - "nestjs authentication"
-  - "nestjs throttler otp"
-  - "startmessaging nestjs"
 relatedSlugs:
-  - "send-otp-nodejs"
   - "send-otp-express"
-  - "send-otp-nextjs-app-router"
   - "send-otp-fastapi"
+  - "send-otp-nodejs"
   - "otp-rate-limiting-guide"
 featured: false
+summary: "NestJS 12 has an official authentication module, so an OTP login only has to prove the phone number. One route texts the code and keeps the request id in Redis. The other checks it and hands the number from the API's answer to SignInService, which sets the session cookie. A throttler limits sends per address, and per number from each address."
 ---
 
+To send OTP in NestJS, put the API calls in an injectable service and call it from two public routes. The first posts the +91 number to `POST /otp/send` and keeps the returned `requestId` in Redis. The second posts that id with the typed code to `POST /otp/verify` and passes the phone number in the answer to `SignInService.signIn()`. The platform makes, texts and checks the code.
 
-NestJS gives you typed dependency injection, declarative controllers,
-        and a healthy testing story out of the box — all good things for an
-        auth flow. This tutorial wires up 
-        [StartMessaging](/otp-api) as a first-class service
-        with DTOs, throttling, exception mapping, and Jest unit tests.
+This tutorial uses NestJS 12, its own `@nestjs/authentication` module and the [StartMessaging OTP API](/otp-api). That module covers passwords, magic links and passkeys, but not a code by SMS, so the two fit together: the API proves the number, and Nest does the cookie, the global guard and the sign-out. Most of the work left is about order. In Nest, guards run before pipes, and that decides whether your limit per phone number counts anything useful.
 
+## Set up NestJS 12, the packages and Redis
 
-## Project Setup
-      
-```
-npx @nestjs/cli new otp-nestjs --package-manager pnpm
-cd otp-nestjs
-pnpm add @nestjs/config @nestjs/throttler class-validator class-transformer
-pnpm add -D @types/node
+```bash
+npx @nestjs/cli@latest new otp-api --package-manager npm
+cd otp-api
+npm install @nestjs/authentication @nestjs/throttler zod redis
+rm src/app.controller.ts src/app.controller.spec.ts src/app.service.ts test/app.e2e-spec.ts
+mkdir src/otp src/auth
 ```
 
+New Nest 12 projects are ES modules and test with Vitest, so imports end in `.js` and mocks are `vi.fn()`. The session store below needs Redis 7 or newer. Put the settings in `.env`, which the project's `.gitignore` already lists:
 
-## Configuration Module
-      
+```bash
+STARTMESSAGING_API_KEY=sm_live_your_api_key_here
+REDIS_URL=redis://127.0.0.1:6379
+```
+
+The key comes from a [StartMessaging account](https://app.startmessaging.com/register) with mobile verification and KYC finished; before that a send answers `403 FORBIDDEN`. An OTP costs ₹0.25 when it is delivered.
+
+## Step 1: Write the service and the exception filter
+
+```typescript
+// src/otp/start-messaging.ts
+import { setTimeout as sleep } from 'node:timers/promises';
+import { Injectable } from '@nestjs/common';
+
+export class OtpError extends Error {
+  constructor(
+    readonly code: string, // error.code from the API: branch on this
+    readonly status = 0, // 0 when no answer arrived
+    readonly attemptsLeft?: number,
+  ) {
+    super(`${code} (HTTP ${status})`);
+  }
+}
+
+@Injectable()
+export class StartMessaging {
+  private readonly baseUrl = process.env.STARTMESSAGING_BASE_URL ?? 'https://api.startmessaging.com';
+  private readonly apiKey = process.env.STARTMESSAGING_API_KEY ?? '';
+
+  constructor() {
+    if (!this.apiKey) throw new Error('STARTMESSAGING_API_KEY is not set');
+  }
+
+  /** Texts a platform-generated code. One key never texts twice, so a lost call is repeated. */
+  async send(phoneNumber: string, key: string): Promise<string> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return (await this.post('/otp/send', { phoneNumber }, { 'X-Idempotency-Key': key })).requestId;
+      } catch (err) {
+        const { code, status } = err as OtpError;
+        const repeat = status >= 500 || code === 'NO_ANSWER' || code === 'IDEMPOTENCY_IN_PROGRESS';
+        if (!repeat || attempt === 3) throw err;
+        await sleep(attempt * 1000);
+      }
+    }
+  }
+
+  /** Returns the proven number. Never repeated: each call uses up one of 3 tries. */
+  async verify(requestId: string, otpCode: string): Promise<string> {
+    return (await this.post('/otp/verify', { requestId, otpCode })).phoneNumber;
+  }
+
+  private async post(path: string, body: object, headers: Record<string, string> = {}) {
+    let res: Response;
+    try {
+      res = await fetch(this.baseUrl + path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Key': this.apiKey, ...headers },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(10_000),
+      });
+    } catch {
+      throw new OtpError('NO_ANSWER');
+    }
+    const json: any = await res.json().catch(() => null);
+    if (res.ok && json?.data) return json.data;
+    const error = json?.error;
+    throw new OtpError(error?.code ?? 'UNEXPECTED_RESPONSE', res.status, error?.details?.attemptsLeft);
+  }
+}
+```
+
+The check in the constructor stops the app at startup when the key is missing. The send may be repeated because of its `X-Idempotency-Key`; the verify may not. If the answer to a right code gets lost, that code is spent and the user has to ask for a new one. The [SMS OTP API reference](/docs/sms/send-sms) lists every error code.
+
+Controllers should not have to know those codes. An exception filter turns each `OtpError` into one answer:
+
+```typescript
+// src/otp/otp-error.filter.ts
+import { type ArgumentsHost, Catch, type ExceptionFilter, Logger } from '@nestjs/common';
+import type { Response } from 'express';
+import { OtpError } from './start-messaging.js';
+
+const FINISHED: Record<string, string> = {
+  OTP_ATTEMPTS_EXCEEDED: 'No tries left. Ask for a new code.',
+  OTP_EXPIRED: 'That code has expired. Ask for a new one.',
+  OTP_ALREADY_VERIFIED: 'That code was already used. Ask for a new one.',
+  NOT_FOUND: 'That code no longer works. Ask for a new one.',
+};
+
+/** Turns a refusal into what the visitor may read. A 410 means this code is finished. */
+@Catch(OtpError)
+export class OtpErrorFilter implements ExceptionFilter<OtpError> {
+  private readonly logger = new Logger('OTP');
+
+  catch(err: OtpError, host: ArgumentsHost) {
+    const [statusCode, message] = this.explain(err);
+    const { code, attemptsLeft } = err;
+    host.switchToHttp().getResponse<Response>().status(statusCode)
+      .json({ statusCode, message, ...(statusCode !== 503 && { code, attemptsLeft }) });
+  }
+
+  private explain({ code, status, attemptsLeft, message }: OtpError): [number, string] {
+    if (code === 'OTP_INVALID' && attemptsLeft) return [400, `That code is not right. Tries left: ${attemptsLeft}.`];
+    if (code === 'OTP_INVALID') return [410, FINISHED.OTP_ATTEMPTS_EXCEEDED];
+    if (code in FINISHED) return [410, FINISHED[code]];
+    if (code === 'RATE_LIMIT_EXCEEDED' && status === 400) return [429, 'Too many codes to this number. Wait 5 minutes.'];
+    this.logger.error(message); // key, KYC, balance, network: ours to fix
+    return [503, 'We could not do that just now. Try again in a minute.'];
+  }
+}
+```
+
+## Step 2: Validate the body and add the routes
+
+Nest 12 validates with any Standard Schema library through `@Body({ schema })`. Zod can also rewrite the value, so the handler receives a clean `+91` number:
+
+```typescript
+// src/auth/auth.schemas.ts
+import { z } from 'zod';
+
+/** '098765 43210' becomes '+919876543210'. Keeps a +, so a foreign number cannot pass as an Indian one. */
+export function indianMobile(typed: unknown): string | undefined {
+  if (typeof typed !== 'string') return undefined;
+  const digits = typed.replace(/[\s-]/g, '').match(/^(?:\+91|91|0)?([6-9]\d{9})$/)?.[1];
+  return digits && `+91${digits}`;
+}
+
+export const SendBody = z.object({
+  phone: z.unknown().transform((typed, ctx) => {
+    const phone = indianMobile(typed);
+    if (!phone) ctx.addIssue({ code: 'custom', message: 'Enter a 10-digit Indian mobile number.' });
+    return phone ?? z.NEVER;
+  }),
+  attempt: z.uuid(), // made by the page for each form; two taps send the same one
+});
+export type SendBody = z.output<typeof SendBody>;
+
+export const LoginBody = z.object({
+  loginId: z.uuid(),
+  code: z.string().trim().regex(/^\d{6}$/, 'Enter the 6 digits from the SMS.'),
+});
+export type LoginBody = z.output<typeof LoginBody>;
+```
+
+```typescript
+// src/auth/auth.controller.ts
+import { randomUUID } from 'node:crypto';
+import { Body, Controller, Get, HttpCode, Inject, Post } from '@nestjs/common';
+import { CurrentUser, Public, SignInService } from '@nestjs/authentication';
+import { hours, seconds, Throttle } from '@nestjs/throttler';
+import { OtpError, StartMessaging } from '../otp/start-messaging.js';
+import { REDIS, type Redis } from '../redis.module.js';
+import { LoginBody, SendBody } from './auth.schemas.js';
+import type { User } from './session-auth.provider.js';
+
+@Controller('auth')
+export class AuthController {
+  constructor(
+    private readonly otp: StartMessaging,
+    private readonly signInService: SignInService,
+    @Inject(REDIS) private readonly redis: Redis,
+  ) {}
+
+  @Public()
+  @Throttle({ default: { limit: 20, ttl: hours(1) }, phone: { limit: 2, ttl: seconds(30) } })
+  @Post('otp')
+  async send(@Body({ schema: SendBody }) { phone, attempt }: SendBody) {
+    const requestId = await this.otp.send(phone, `${attempt}:${phone}`);
+    const loginId = randomUUID();
+    await this.redis.set(`login:${loginId}`, requestId, { expiration: { type: 'EX', value: 600 } });
+    return { loginId, phone };
+  }
+
+  @Public()
+  @Post('login')
+  @HttpCode(200)
+  async login(@Body({ schema: LoginBody }) { loginId, code }: LoginBody) {
+    const requestId = await this.redis.get(`login:${loginId}`);
+    if (!requestId) throw new OtpError('NOT_FOUND');
+    const phone = await this.otp.verify(requestId, code); // the number the API proved
+    await this.redis.del(`login:${loginId}`);
+    await this.signInService.signIn(phone, { method: 'sms-otp' });
+    return { phone };
+  }
+
+  @Get('me')
+  me(@CurrentUser() user: User) {
+    return user;
+  }
+
+  @Post('logout')
+  @HttpCode(204)
+  async logout() {
+    await this.signInService.signOut();
+  }
+}
+```
+
+The browser holds a `loginId`, which is only a pointer to the request id in Redis. `login` has no phone field. We added one to the body along with a right code, and the session still belonged to the number that got the SMS.
+
+`signIn()` replaces any session the browser had, stores a new one and sets the cookie `__Host-sid` as `HttpOnly`, `Secure` and `SameSite=Lax`. Here the phone number is the user id. If you have a user table, find or create the row before that line and pass its id.
+
+## Step 3: Tell the module who the user is and where sessions live
+
+The provider turns a stored session into the user that `@CurrentUser()` returns:
+
+```typescript
+// src/auth/session-auth.provider.ts
+import { Injectable } from '@nestjs/common';
+import { AuthenticationRegistry, SessionCookieProvider, type SessionRecord } from '@nestjs/authentication';
+
+export interface User {
+  phone: string;
+}
+
+@Injectable()
+export class SessionAuth extends SessionCookieProvider<User> {
+  constructor(registry: AuthenticationRegistry) {
+    super();
+    registry.registerProvider(this);
+  }
+
+  /** Runs for every signed-in request. With a database: load the user, or return null to end the session. */
+  validate(session: SessionRecord): User {
+    return { phone: session.userId };
+  }
+}
+```
+
+By default the module keeps sessions in memory, and with `NODE_ENV=production` it refuses to start that way. The [NestJS authentication guide](https://docs.nestjs.com/security/authentication) shows stores for Drizzle and TypeORM (read on 25 December 2026). For a login that only needs sessions, Redis is shorter:
+
+```typescript
+// src/auth/redis-session.store.ts
+import { Inject, Injectable } from '@nestjs/common';
+import { AuthenticationStorage, type SessionRecord, type SessionStore } from '@nestjs/authentication';
+import { REDIS, type Redis } from '../redis.module.js';
+
+const key = (id: string) => `session:${id}`;
+const userKey = (userId: string) => `sessions-of:${userId}`;
+
+// One step, so a request that is still running cannot bring back a session that was just deleted.
+const TOUCH = `
+  local at = redis.call('HGET', KEYS[1], 'at')
+  if at and tonumber(at) < tonumber(ARGV[1]) then redis.call('HSET', KEYS[1], 'at', ARGV[1]) end`;
+
+@Injectable()
+export class RedisSessionStore implements SessionStore {
+  constructor(@Inject(REDIS) private readonly redis: Redis, storage: AuthenticationStorage) {
+    storage.registerSource({ sessions: this });
+  }
+
+  async createSession({ lastActiveAt, ...record }: SessionRecord) {
+    const lifetime = record.expiresAt.getTime() - lastActiveAt.getTime();
+    await this.redis.multi()
+      .hSet(key(record.id), { record: JSON.stringify(record), at: lastActiveAt.getTime() })
+      .pExpire(key(record.id), lifetime)
+      .sAdd(userKey(record.userId), record.id)
+      .pExpire(userKey(record.userId), lifetime, 'NX')
+      .pExpire(userKey(record.userId), lifetime, 'GT') // the list lives as long as its last session
+      .exec();
+  }
+
+  async getSession(id: string): Promise<SessionRecord | undefined> {
+    const { record, at } = await this.redis.hGetAll(key(id));
+    if (!record) return undefined;
+    const saved = JSON.parse(record);
+    return {
+      ...saved,
+      createdAt: new Date(saved.createdAt),
+      expiresAt: new Date(saved.expiresAt),
+      lastActiveAt: new Date(Number(at)),
+    };
+  }
+
+  async touchSession(id: string, lastActiveAt: Date) {
+    await this.redis.eval(TOUCH, { keys: [key(id)], arguments: [String(lastActiveAt.getTime())] });
+  }
+
+  async deleteSession(id: string) {
+    return (await this.redis.del(key(id))) === 1;
+  }
+
+  async listUserSessions(userId: string) {
+    const ids = await this.redis.sMembers(userKey(userId));
+    const found = await Promise.all(ids.map((id) => this.getSession(id)));
+    return found.filter((session) => session !== undefined);
+  }
+
+  async deleteUserSessions(userId: string) {
+    const ids = await this.redis.sMembers(userKey(userId));
+    if (ids.length) await this.redis.multi().del(ids.map(key)).sRem(userKey(userId), ids).exec();
+  }
+}
+```
+
+The package comes with tests for such a store, and they were worth running. Our first version expired the keys with `pExpireAt` and failed 5 of the 7 checks, because the module works with its own clock. A lifetime relative to that clock passed them all.
+
+Two small modules hold it together:
+
+```typescript
+// src/redis.module.ts
+import { Global, Inject, Module, type OnApplicationShutdown } from '@nestjs/common';
+import { createClient } from 'redis';
+
+export const REDIS = Symbol('REDIS');
+export type Redis = ReturnType<typeof createClient>;
+
+@Global()
+@Module({
+  providers: [{ provide: REDIS, useFactory: () => createClient({ url: process.env.REDIS_URL }).connect() }],
+  exports: [REDIS],
+})
+export class RedisModule implements OnApplicationShutdown {
+  constructor(@Inject(REDIS) private readonly redis: Redis) {}
+
+  async onApplicationShutdown() {
+    await this.redis.close();
+  }
+}
+```
+
+```typescript
+// src/auth/auth.module.ts
+import { Module } from '@nestjs/common';
+import { StartMessaging } from '../otp/start-messaging.js';
+import { AuthController } from './auth.controller.js';
+import { RedisSessionStore } from './redis-session.store.js';
+import { SessionAuth } from './session-auth.provider.js';
+
+@Module({
+  controllers: [AuthController],
+  providers: [StartMessaging, SessionAuth, RedisSessionStore],
+})
+export class AuthModule {}
+```
+
+## Step 4: Limit sends per number, in a guard that runs before pipes
+
 ```typescript
 // src/app.module.ts
-import { Module } from '@nestjs/common';
-import { ConfigModule } from '@nestjs/config';
-import { ThrottlerModule } from '@nestjs/throttler';
-import { AuthModule } from './auth/auth.module';
+import { Module, StandardSchemaValidationPipe } from '@nestjs/common';
+import { APP_FILTER, APP_GUARD, APP_PIPE } from '@nestjs/core';
+import { AuthenticationModule } from '@nestjs/authentication';
+import { minutes, normalizeIp, ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+import { AuthModule } from './auth/auth.module.js';
+import { indianMobile } from './auth/auth.schemas.js';
+import { OtpErrorFilter } from './otp/otp-error.filter.js';
+import { RedisModule } from './redis.module.js';
 
 @Module({
   imports: [
-    ConfigModule.forRoot({ isGlobal: true }),
-    ThrottlerModule.forRoot([{ ttl: 3600_000, limit: 5 }]),
+    ThrottlerModule.forRoot([
+      { name: 'default', ttl: minutes(1), limit: 100 }, // per IP address
+      {
+        name: 'phone', // per number and address, on routes whose body has a number
+        ttl: minutes(5),
+        limit: 3,
+        skipIf: (context) => !indianMobile(context.switchToHttp().getRequest().body?.phone),
+        // Guards run before pipes, so this is raw input. Without the address, a stranger could block a number.
+        getTracker: (req) => `${indianMobile(req.body.phone)}/${normalizeIp(req.ip)}`,
+      },
+    ]),
+    AuthenticationModule.forRoot({ session: { absoluteTtl: '30d', idleTtl: '7d' } }),
+    RedisModule,
     AuthModule,
+  ],
+  providers: [
+    { provide: APP_GUARD, useClass: ThrottlerGuard },
+    { provide: APP_PIPE, useClass: StandardSchemaValidationPipe },
+    { provide: APP_FILTER, useClass: OtpErrorFilter },
   ],
 })
 export class AppModule {}
 ```
 
+`ThrottlerGuard` counts every request twice: per IP address, and per phone number from that address. The send route tightens both, to 20 an hour and 2 in 30 seconds. Two and not one, so that a second tap with the same `attempt` gets through; the API answers it with the first OTP. Keep `attempt` in `sessionStorage` and a reloaded form is covered too.
 
-Add to `.env`:
+**A guard sees the raw body.** Zod has not run yet when `getTracker` is called. We first returned `req.body.phone` there and sent the same number in four spellings: with `+91`, with a leading 0, with a space and plain. Each spelling had a counter of its own, so three sends went through within a second and only the API's own limit stopped the fourth. With `indianMobile()` in the tracker, the third was refused.
 
-      
-```
-SM_API_KEY=sm_live_xxxxxxxxxxxxxxxx
-SM_BASE_URL=https://api.startmessaging.com
-```
+**The authentication guard is global too.** Every route needs a session unless it says `@Public()`. That is a good default, since a forgotten decorator closes a route and does not open it.
 
+Last, the start file:
 
-## StartMessaging Service
-      
 ```typescript
-// src/auth/sm.service.ts
-import { Injectable, HttpException } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
-import { randomUUID, randomInt } from 'node:crypto';
+// src/main.ts
+import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import { AppModule } from './app.module.js';
 
-interface SmEnvelope<T> { data: T; }
-// otpRequestId is what /otp/verify expects as requestId; messageId is for GET /messages/:id
-interface SendData { otpRequestId: string; messageId: string; status: string; }
-interface VerifyData { verified: true; }
-
-@Injectable()
-export class StartMessagingService {
-  constructor(private readonly cfg: ConfigService) {}
-
-  async sendOtp(phoneNumber: string): Promise<SendData> {
-    return this.post<SendData>('/otp/send', {
-      phoneNumber,
-      // Your backend generates the code; StartMessaging delivers it
-      variables: { otp: String(randomInt(100000, 1000000)) },
-      idempotencyKey: randomUUID(),
-    });
-  }
-
-  async verifyOtp(requestId: string, otpCode: string): Promise<VerifyData> {
-    return this.post<VerifyData>('/otp/verify', { requestId, otpCode });
-  }
-
-  private async post<T>(path: string, body: object): Promise<T> {
-    const url = this.cfg.getOrThrow<string>('SM_BASE_URL') + path;
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': this.cfg.getOrThrow<string>('SM_API_KEY'),
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(10_000),
-    });
-    const json: SmEnvelope<T> & { error?: { code: string; message: string } } = await res
-      .json()
-      .catch(() => ({} as any));
-    if (!res.ok) {
-      throw new HttpException(json.error ?? 'OTP API error', res.status);
-    }
-    return json.data;
-  }
-}
+const app = await NestFactory.create<NestExpressApplication>(AppModule);
+app.set('trust proxy', 'loopback'); // the address of your proxy, never `true`
+app.enableCsrfProtection(); // 403 for a write that comes from another site
+app.enableShutdownHooks();
+await app.listen(process.env.PORT ?? 3000);
 ```
 
+`enableCsrfProtection()` matters for the public routes. Without it, a page on another site could post to `/auth/otp` from your visitors' browsers and spend your balance. Start the app with `npm run start:dev -- --env-file .env`.
 
-## Auth Controller and DTOs
-      
+## Step 5: Test the whole app with a fake API
+
+The test starts the real `AppModule` and replaces only `fetch`. It needs a running Redis: the one in `REDIS_URL`, or `localhost:6379` when that variable is not set in your shell.
+
 ```typescript
-// src/auth/dto/send-otp.dto.ts
-import { Matches } from 'class-validator';
-
-export class SendOtpDto {
-  @Matches(/^\\+91\\d{10}$/, { message: 'phoneNumber must be E.164 (+91XXXXXXXXXX)' })
-  phoneNumber!: string;
-}
-
-// src/auth/dto/verify-otp.dto.ts
-import { IsString, Length, Matches } from 'class-validator';
-
-export class VerifyOtpDto {
-  @IsString()
-  requestId!: string;
-
-  @Matches(/^\\d{4,8}$/, { message: 'otpCode must be 4–8 digits' })
-  otpCode!: string;
-}
-
-// src/auth/auth.controller.ts
-import { Body, Controller, Post } from '@nestjs/common';
-import { StartMessagingService } from './sm.service';
-import { SendOtpDto } from './dto/send-otp.dto';
-import { VerifyOtpDto } from './dto/verify-otp.dto';
-
-@Controller('auth')
-export class AuthController {
-  constructor(private readonly sm: StartMessagingService) {}
-
-  @Post('send-otp')
-  async send(@Body() body: SendOtpDto) {
-    const data = await this.sm.sendOtp(body.phoneNumber);
-    return { requestId: data.otpRequestId };
-  }
-
-  @Post('verify-otp')
-  verify(@Body() body: VerifyOtpDto) {
-    return this.sm.verifyOtp(body.requestId, body.otpCode);
-  }
-}
-```
-
-
-## Throttling per Phone
-
-Use Nest's ThrottlerGuard to cap per-IP, then layer a per-phone
-        check inside the controller using a small Redis-backed map. See our 
-        [rate-limiting guide](/blog/otp-rate-limiting-guide).
-
-
-## Exception Filter
-      
-```typescript
-// src/common/sm-exception.filter.ts
-import { ArgumentsHost, Catch, ExceptionFilter, HttpException } from '@nestjs/common';
-import type { Response } from 'express';
-
-@Catch(HttpException)
-export class SmExceptionFilter implements ExceptionFilter {
-  catch(exception: HttpException, host: ArgumentsHost) {
-    const status = exception.getStatus();
-    const { code } = exception.getResponse() as { code?: string };
-    const userMessage =
-      code === 'INSUFFICIENT_BALANCE' ? 'Service temporarily unavailable.' :
-      status === 410 ? 'OTP expired. Request a new one.' :
-      exception.message;
-
-    host.switchToHttp().getResponse<Response>()
-      .status(code === 'INSUFFICIENT_BALANCE' ? 503 : status)
-      .json({ error: userMessage });
-  }
-}
-```
-
-
-## Tests with Jest
-      
-```typescript
-// src/auth/sm.service.spec.ts
+// test/login.e2e-spec.ts
+import type { INestApplication } from '@nestjs/common';
+import { AuthenticationStorage } from '@nestjs/authentication';
+import { authenticationStoreContract } from '@nestjs/authentication/testing';
 import { Test } from '@nestjs/testing';
-import { ConfigModule } from '@nestjs/config';
-import { StartMessagingService } from './sm.service';
+import request from 'supertest';
+import { AppModule } from '../src/app.module.js';
+import { RedisSessionStore } from '../src/auth/redis-session.store.js';
+import { REDIS } from '../src/redis.module.js';
 
+const LOST = null;
+type Answer = [status: number, body: object] | typeof LOST;
+const answers: Answer[] = [];
+
+// Stands in for the API: returns the next queued answer and records the call.
+const fakeFetch = vi.fn(async (_url: string, _init: { headers: Record<string, string> }) => {
+  const answer = answers.shift();
+  if (!answer) throw new TypeError('fetch failed');
+  return Response.json(answer[1], { status: answer[0] });
+});
+const sent: Answer = [201, { data: { requestId: '98ed10e6-4314-4802-b64a-c63d06db6bef' } }];
+const verified = (phoneNumber: string): Answer => [200, { data: { verified: true, phoneNumber } }];
+const refused = (status: number, code: string, details = {}): Answer => [status, { error: { code, details } }];
+
+let app: INestApplication;
+let phone: string;
+
+beforeAll(async () => {
+  vi.stubEnv('STARTMESSAGING_API_KEY', 'sm_live_test');
+  vi.stubGlobal('fetch', fakeFetch);
+  const testingModule = await Test.createTestingModule({ imports: [AppModule] }).compile();
+  app = testingModule.createNestApplication();
+  app.enableCsrfProtection();
+  await app.listen(0, '127.0.0.1');
+});
+afterAll(() => app.close());
 beforeEach(() => {
-  global.fetch = jest.fn().mockResolvedValue({
-    ok: true,
-    json: async () => ({
-      success: true,
-      statusCode: 201,
-      requestId: 'req_trace_1',
-      data: { otpRequestId: 'otp_abc', messageId: 'msg_abc', status: 'queued' },
-    }),
-    status: 201,
-  } as any);
+  answers.length = 0;
+  fakeFetch.mockClear();
+  phone = `+919${String(Math.random()).slice(2, 11).padEnd(9, '0')}`; // the limit per number is real
 });
 
-it('sends an OTP', async () => {
-  const moduleRef = await Test.createTestingModule({
-    imports: [ConfigModule.forRoot({ ignoreEnvFile: true, load: [() => ({
-      SM_API_KEY: 'k', SM_BASE_URL: 'https://api.startmessaging.com',
-    })] })],
-    providers: [StartMessagingService],
-  }).compile();
+const post = (path: string, body: object, headers = {}) =>
+  request(app.getHttpServer()).post(path).set(headers).send(body);
+const send = (typed = phone, attempt: string = crypto.randomUUID()) => post('/auth/otp', { phone: typed, attempt });
+const me = (cookie: string) => request(app.getHttpServer()).get('/auth/me').set('Cookie', cookie);
 
-  const svc = moduleRef.get(StartMessagingService);
-  const data = await svc.sendOtp('+919876543210');
-  expect(data.otpRequestId).toBe('otp_abc');
+it('signs in the number the API proved, and signs out for good', async () => {
+  answers.push(sent, verified(phone));
+  const { loginId } = (await send().expect(201)).body;
+  const res = await post('/auth/login', { loginId, code: '482913', phone: '+919999999999' }).expect(200);
+  const cookie = res.headers['set-cookie'][0].split(';')[0];
+  await me(cookie).expect(200, { phone });
+
+  await post('/auth/logout', {}, { Cookie: cookie }).expect(204);
+  await me(cookie).expect(401);
+});
+
+it('keeps the login open after a wrong code', async () => {
+  answers.push(sent, refused(400, 'OTP_INVALID', { attemptsLeft: 2 }), verified(phone));
+  const { loginId } = (await send()).body;
+  const wrong = await post('/auth/login', { loginId, code: '000000' }).expect(400);
+  expect(wrong.body.message).toContain('Tries left: 2');
+  await post('/auth/login', { loginId, code: '482913' }).expect(200);
+});
+
+it('repeats a lost send with one key', async () => {
+  answers.push(LOST, sent);
+  const attempt = crypto.randomUUID();
+  await send(phone, attempt).expect(201);
+  const keys = fakeFetch.mock.calls.map(([, init]) => init.headers['X-Idempotency-Key']);
+  expect(keys).toEqual([`${attempt}:${phone}`, `${attempt}:${phone}`]);
+});
+
+it('counts one number as one, however it is typed', async () => {
+  answers.push(sent, sent, sent);
+  await send(phone).expect(201);
+  await send(phone.slice(3)).expect(201);
+  await send(`0${phone.slice(3, 8)} ${phone.slice(8)}`).expect(429);
+});
+
+it('refuses another website and a foreign number before any call', async () => {
+  await post('/auth/otp', { phone, attempt: crypto.randomUUID() }, { 'Sec-Fetch-Site': 'cross-site' }).expect(403);
+  await send('+65 8123 4567').expect(400);
+  expect(fakeFetch).not.toHaveBeenCalled();
+});
+
+describe('RedisSessionStore', () => {
+  const store = () => ({ sessions: new RedisSessionStore(app.get(REDIS), new AuthenticationStorage()) });
+  for (const c of authenticationStoreContract(store, { contracts: ['sessions'], concurrent: true })) it(c.name, c.run);
 });
 ```
 
+Run `npm run test:e2e`:
 
-## FAQ
+```text
+ Test Files  1 passed (1)
+      Tests  12 passed (12)
+```
 
-For more flavours of the same recipe see 
-        [Node.js](/blog/send-otp-nodejs), 
-        [Express](/blog/send-otp-express), 
-        [Next.js App Router](/blog/send-otp-nextjs-app-router),
-        and the full [tutorial library](/blog). Our 
-        [API reference](/otp-api) has the canonical request /
-        response shapes.
+**What was run.** On 25 December 2026, on Node.js 26.4.0 with NestJS 12.7.6 and `@nestjs/authentication` 1.1.0: these tests, then the built app with `NODE_ENV=production`. It used Valkey 9.1, a Redis-compatible server, and a local stand-in for the API that answers in the documented shapes. We tried right, wrong, reused and expired codes, all 3 tries, another phone number at login, planted and made-up cookies, a cookie copied before logout, posts from another site, 23 numbers from one address, an empty wallet, a `429`, a `500` and dropped connections. A page on another port logged in from Chromium once its origin was trusted, and a page written as the last FAQ answer says sent one SMS when it was reloaded during a send. The live API was not called.
 
+## Problems you will hit, and what production needs
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `no store is registered for sessions` when the app starts | `NODE_ENV` is `production` and the store is not in `providers` | Add `RedisSessionStore` to `AuthModule` |
+| "Failed to fetch" from your own frontend on another port or domain | The CSRF check answers 403 before CORS headers are added | Pass its origin in `trustedOrigins`, both to `enableCsrfProtection()` and in the `session` options, and call `enableCors()` with `credentials: true` |
+| All visitors share one limit | The app sees the proxy's address | Set `trust proxy` to your proxy's address; `true` would let a visitor invent one |
+| Your page cannot find `Retry-After` on a 429 | A named throttler adds its name to the header | Read `retry-after-phone` |
+| 401 on a route that should be open | The global guard | Add `@Public()` |
+
+The throttler counts in the memory of one process. With several instances, each one allows the full limit. The community Redis storage for it, `@nest-lab/throttler-storage-redis` 1.2.0, does not list Nest 12 among its peer dependencies yet, so test it before you rely on it, or limit `/auth/otp` at your proxy as well. The [OTP rate limiting guide](/blog/otp-rate-limiting-guide) has starting values. Many addresses that text one number meet the API's own limit: 3 OTPs to it in 5 minutes.
+
+## Frequently Asked Questions
+
+**Q: Can I use a JWT for a mobile app?**
+
+A: Yes. Configure `accessToken` in the module and call `TokenService.issue()` in place of `signIn()`, with the same proven number. The module then handles refresh tokens too. We did not run that path here.
+
+**Q: Do I still need Passport?**
+
+A: Not for this. `@nestjs/authentication` covers the session, the guard and the current user, and the API covers the code.
+
+**Q: Can I keep class-validator?**
+
+A: Yes, `ValidationPipe` still works in Nest 12. The number has to be cleaned up in both the DTO and the throttler's tracker, so keep one function for it.
+
+**Q: Does the login page need anything special?**
+
+A: Make `attempt` with `crypto.randomUUID()` when the form opens and keep it in `sessionStorage`, so a reloaded page sends the same one. Make a new one after each send that worked, or after 5 minutes. Disable the button while a call runs. If two taps on Verify get through anyway, one gets the session cookie and the other a 410 that sets no cookie, so ignore a refusal that comes after a success.
+
+---
+
+Next, connect `validate()` to your user table and put your origin in `trustedOrigins` if the frontend lives elsewhere. If you would rather stay close to Express, the [Express tutorial](/blog/send-otp-express) builds the same login by hand, and the [FastAPI version](/blog/send-otp-fastapi) issues bearer tokens. The [Node.js guide](/blog/send-otp-nodejs) covers the API in more depth. You need no [DLT registration of your own](/dlt-free-otp) for any of them.

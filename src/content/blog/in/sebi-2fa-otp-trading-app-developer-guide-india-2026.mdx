@@ -78,7 +78,7 @@ Three facts about the SMS leg decide how you use it:
 2. **You send the email leg.** The API sends SMS to Indian mobile numbers only. The email with the same code goes through your own mail server.
 3. **There is no voice call fallback, and our API docs state no delivery time.** There are no delivery webhooks either: you poll `GET /messages/:id` to see `delivered` or `failed`.
 
-Cost pushes the same way. Say a broker has 1,000 clients who log in by OTP on each of 250 trading days, an assumed round figure for a year. That is 1,000 × 250 = 2,50,000 OTPs, and at [₹0.25 per delivered OTP](/pricing) it comes to at most 2,50,000 × 0.25 = ₹62,500 a year, with no GST added and nothing charged for a message the operator does not deliver. An authenticator code costs nothing per login. [TOTP](/blog/what-is-totp) or the phone's biometric is the sensible everyday factor, and the OTP covers enrolment, a new device and recovery.
+Cost pushes the same way. Say a broker has 1,000 clients who log in by OTP on each of 250 trading days, an assumed round figure for a year. That is 1,000 × 250 = 2,50,000 OTPs, and at [₹0.25 per delivered OTP](/pricing) it comes to at most 2,50,000 × 0.25 = ₹62,500 a year, with nothing charged for a message the operator does not deliver. The only thing added is Razorpay's gateway fee when you top up: 2% plus GST on that fee. An authenticator code costs nothing per login. [TOTP](/blog/what-is-totp) or the phone's biometric is the sensible everyday factor, and the OTP covers enrolment, a new device and recovery.
 
 Throughput is the second reason. Our send endpoint accepts 200 requests in 10 seconds, which is 1,200 a minute, and answers `429` with `Retry-After` above that. Say 30,000 clients ask for an OTP in the same 15 minutes before the market opens: 30,000 / 15 = 2,000 a minute, and the excess would be throttled. A broker of that size should not put an SMS in front of every morning login.
 
@@ -126,7 +126,8 @@ for (const name of ['STARTMESSAGING_API_KEY', 'OTP_PEPPER']) {
 const BASE_URL = process.env.STARTMESSAGING_BASE_URL || 'https://api.startmessaging.com';
 // With no SMTP_URL set, the JSON transport builds the mail and sends nothing, which suits a local run.
 const mailer = nodemailer.createTransport(process.env.SMTP_URL || { jsonTransport: true });
-const otps = new Map(); // userId -> { hash, expiresAt, triesLeft }. Use Redis or your database beyond one process.
+const otps = new Map(); // userId -> { hash, expiresAt, triesLeft }. Beyond one process use Redis or your database,
+// and make counting the try and checking the code one atomic step.
 
 const hash = (code) => crypto.createHmac('sha256', process.env.OTP_PEPPER).update(String(code)).digest();
 const same = (a, b) => a.length === b.length && crypto.timingSafeEqual(a, b);

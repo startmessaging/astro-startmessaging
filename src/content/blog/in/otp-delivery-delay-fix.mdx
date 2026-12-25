@@ -1,84 +1,225 @@
 ---
-title: "Why is OTP Delivery Slow? How to Fix Latency"
-description: "Why OTP delivery is slow in India and how to fix it: P50 and P95 benchmarks, route troubleshooting, provider failover and fixes that cut minutes to seconds."
+title: "Why Is OTP Delivery Slow? Find Where the Time Goes and Fix It"
+description: "Why is OTP delivery slow? Split the wait into four stages, measure createdAt to deliveredAt from your own logs, and see what you can change and what you cannot."
 publishedAt: "2026-05-14"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
+  - "why is otp delivery slow"
   - "otp slow delivery"
-  - "fix otp latency"
   - "otp delay india"
-  - "sms slow india"
+  - "otp coming late"
+  - "fix otp latency"
   - "reduce otp latency"
+  - "sms slow india"
+  - "otp delivery time"
 relatedSlugs:
+  - "sms-otp-slow-delivery-fix-india"
   - "otp-not-received-india"
-  - "otp-monitoring-slos-error-budgets"
+  - "otp-failing-jio-airtel-vi"
   - "otp-delivery-rates-india"
-  - "otp-sms-deliverability-checklist"
 featured: false
+summary: "A slow OTP is late in one of four places: your app before it calls the API, the SMS on its way to the phone, the phone that hides or withholds it, or the user. Log your own timestamps beside createdAt and deliveredAt to see which. You can fix the first and the last two; an operator's queue you can only report."
 ---
 
+Why is OTP delivery slow? The wait has four stages: your app before it calls the SMS API, the SMS on its way to the phone, the phone showing it, and the user typing it. Subtract `createdAt` from `deliveredAt` on the message record. A long gap is the operator or the phone. A short gap means the time went somewhere else, often into your own app.
 
-OTP latency directly affects login conversion. This guide walks
-        through what healthy latency looks like, how to diagnose slow
-        delivery, and the levers that consistently bring P95 down.
+This guide is for developers whose users say the code comes late. It shows where the time goes, how to measure each stage from your own logs, what you can change and what no setting of yours can change. The examples use the StartMessaging [OTP API](/otp-api); the method works with any provider that reports a delivery time. If you are the person waiting for a code, start with the phone checks in [OTP not received](/blog/otp-not-received-india). If codes never arrive at all, use the [debugging guide for undelivered OTPs](/blog/otp-sms-delivery-failure-india-debugging-guide-2026).
 
+## Quick diagnosis: which stage is slow?
 
-## What Healthy OTP Latency Looks Like
+Compare the time from tap to API answer with the time from `createdAt` to `deliveredAt`, then find the row that matches.
 
+| What you see | Slow stage | Go to |
+|---|---|---|
+| A long time from the tap to the API's answer, then a normal delivery gap | Your app | Cause 1 |
+| The delivery gap grew for most users at one clock time | The route or the operators | Cause 2 |
+| The gap is long on one operator and normal on the others | The route into that operator | The [Jio, Airtel and Vi runbook](/blog/otp-failing-jio-airtel-vi) |
+| A few users have very long gaps, everyone else is normal, and there is no pattern | Those phones were off the network | Cause 3 |
+| The gap is short, and users still say the code came late | The phone, or the app reading the SMS | Cause 4 |
+| Only long or non-English messages are slow | Messages split into several parts | Cause 5 |
+| `status` is still `sent` and there is no `deliveredAt` | Not slow yet: no final report from the operator | Check 2 of the debugging guide above |
 
-- P50: 2–6 seconds.
-- P95: 8–15 seconds.
-- P99: under 30 seconds.
-- Anything beyond is a degraded route.
+## Where does the time go between the tap and the code?
 
+An OTP passes through four stages, and each has a different owner. Only the second one is SMS delivery.
 
+| Stage | Starts and ends | Who controls it | Where you see it |
+|---|---|---|---|
+| 1. Your app | The user taps Send, your server gets the API's answer | You | Your own timestamps |
+| 2. The SMS | `createdAt`, `deliveredAt` | The provider, the operators and the phone's signal | `GET /messages/:id` |
+| 3. The phone | The SMS arrives, the user or the app sees it | The phone's settings and your autofill code | A test handset |
+| 4. The user | The code is seen, the code is submitted | Your screen | Your own timestamps |
 
-## Common Causes of Delay
+Stage 2 is the one people mean by slow delivery, and it is a waiting line by design. The SMS specification calls the operator's service centre "a store and forward centre for short messages" ([3GPP TS 23.040](https://www.etsi.org/deliver/etsi_ts/123000_123099/123040/18.00.00_60/ts_123040v180000p.pdf), version 18.0.0, read on 25 December 2026). The centre stores the message, tries the phone, and keeps the message for a later try if the phone cannot be reached.
 
+No Indian rule we found promises a delivery time. TRAI's [quality of service regulations of 2 August 2024](https://trai.gov.in/sites/default/files/2024-10/Regulation_02082024.pdf) (read on 25 December 2026) measure how many SMS an operator delivers inside its own network, not how fast. Their explanatory memorandum records that operators objected to accounting for delivery "within 20 seconds", and says only that "the first attempt should be made within 20 seconds of handing over of the message to SMS Gateway for transmission". A first attempt is not a delivery.
 
-- Single-route congestion at a specific operator.
-- Backed-up bulk-SMS queue mixed with OTP traffic.
-- DLT scrubbing reprocessing (retries silently).
-- Wrong category — promotional route is slower than transactional.
-- Carrier outage on Jio / Airtel / Vi.
+## How do you measure createdAt to deliveredAt?
 
+Read both fields from `GET /messages/:id` once the status is `delivered`, subtract, and store the result beside three timestamps of your own. The [SMS OTP API reference](/docs/sms/send-sms) shows both fields. There are no delivery webhooks on the SMS API, so you poll; `deliveredAt` comes in the response, so a late poll does not change the measurement.
 
+Record these for every attempt:
 
-## Diagnosis Steps
+- `tapAt`: your server receives the user's request for a code.
+- `answeredAt`: `POST /otp/send` has answered. If you retried, this is the answer that succeeded.
+- `createdAt` and `deliveredAt`: copied from the message record.
+- `submittedAt`: the user submits the code.
 
+This script reads one JSON object per line with those five fields and prints each stage. It has no dependencies.
 
-- Pull DLR timestamps for slow OTPs from your provider.
-- Bucket by carrier — is it one carrier or all?
-- Check provider status page.
-- Check Twitter for similar complaints from peer apps.
+```javascript
+// otp-stages.mjs
+// Usage: node otp-stages.mjs attempts.jsonl
+// Each line is one attempt: tapAt, answeredAt and submittedAt from your own
+// server's clock, createdAt and deliveredAt copied from GET /messages/:id.
+import { readFileSync } from 'node:fs';
 
+const rows = readFileSync(process.argv[2], 'utf8')
+  .split('\n')
+  .filter(Boolean)
+  .map((line) => JSON.parse(line));
 
+// Every stage starts and ends on the same clock.
+const STAGES = [
+  ['your app (tap to API answer)', 'tapAt', 'answeredAt'],
+  ['the SMS (createdAt to deliveredAt)', 'createdAt', 'deliveredAt'],
+  ['whole wait (tap to code submitted)', 'tapAt', 'submittedAt'],
+];
 
-## Fixes
+const percentile = (sorted, p) => sorted[Math.max(0, Math.ceil((p / 100) * sorted.length) - 1)];
 
+for (const [name, from, to] of STAGES) {
+  const seconds = rows
+    .filter((row) => row[from] && row[to])
+    .map((row) => (Date.parse(row[to]) - Date.parse(row[from])) / 1000)
+    .sort((a, b) => a - b);
+  const missing = rows.length - seconds.length;
+  if (!seconds.length) {
+    console.log(`${name}: no finished rows, ${missing} missing`);
+    continue;
+  }
+  console.log(
+    `${name}: p50 ${percentile(seconds, 50).toFixed(1)}s, ` +
+      `p95 ${percentile(seconds, 95).toFixed(1)}s, ${missing} of ${rows.length} never finished`,
+  );
+}
+```
 
-- Multi-provider failover.
-- Voice OTP fallback after 30s.
-- Dedicated transactional route, not bulk.
-- Pre-load templates so first-OTP-of-day doesn't pay registration latency.
+The file passed `node --check` on Node.js 26.4.0 and was run on 25 December 2026 on the five made-up attempts below, not on real traffic. They are invented to show the reading and are not a benchmark for any provider.
 
+| Attempt | Tap to API answer | `createdAt` to `deliveredAt` | Tap to submit | What it says |
+|---|---|---|---|---|
+| A | 0.6 s | 4 s | 16 s | Nothing to fix |
+| B | 11.2 s | 4 s | 27 s | Your app: the first call timed out and the retry worked |
+| C | 0.5 s | 48 s | 63 s | The SMS stage: operator or phone |
+| D | 0.5 s | 5 s | 80 s | The SMS was there; the user did not see it |
+| E | 0.6 s | none | none | Not delivered, so not a speed problem |
 
+```text
+your app (tap to API answer): p50 0.6s, p95 11.2s, 0 of 5 never finished
+the SMS (createdAt to deliveredAt): p50 4.0s, p95 48.0s, 1 of 5 never finished
+whole wait (tap to code submitted): p50 27.0s, p95 80.0s, 1 of 5 never finished
+```
 
-## Monitoring
+Four rules keep the reading honest:
 
-See [our SLO guide](/blog/otp-monitoring-slos-error-budgets) 
-        for setting up Datadog or Grafana dashboards.
+1. **Use the median (p50) and p95, not the average.** One phone that was off for an hour adds 3,600 seconds to an average and nothing to a median.
+2. **Report the unfinished rows.** Leaving out messages that never arrived makes a bad hour look fast.
+3. **Do not subtract across clocks.** `createdAt` comes from the API and `tapAt` from your server, and a few seconds of clock drift would look like delay.
+4. **Read `deliveredAt` to the second.** The reference does not say whether it is the handset's time or the moment the operator's report was recorded, so check it once against a phone in your hand.
 
+To measure an operator or a second provider on purpose, with your own SIMs, use the [OTP delivery speed test](/blog/sms-otp-slow-delivery-fix-india).
 
-## FAQ
+## Five causes of a slow OTP, and what to do about each
 
-[StartMessaging](/dlt-free-otp) ships sub-6s P50
-        latency on Indian routes via multi-provider failover.
+No operator or regulator publishes how often each cause occurs, so the order below follows the message from your server to the phone.
 
-## Related reading
+### 1. Your app calls the API late
 
-- [OTP Not Received? Common Causes and Fixes (India 2026)](/blog/otp-not-received-india)
-- [OTP Delivery Rates in India: What to Expect](/blog/otp-delivery-rates-india)
+**Confirm:** the time from tap to API answer is a large share of the whole wait.
+
+**Fix:** this stage is all yours.
+
+- Send first. Move analytics, emails and slow lookups out of the path between the tap and `POST /otp/send`; keep only the checks that decide whether to send.
+- Set an explicit timeout on the call. If your HTTP client waits 60 seconds by default, one hung request costs that user 60 seconds before the retry even starts. Repeat with the same `X-Idempotency-Key`, so the retry cannot send a second SMS.
+- Give OTPs their own job queue. An OTP job behind 5,000 newsletter jobs waits for all of them.
+- Smooth your own bursts. The send endpoint allows 200 requests in 10 seconds, then answers `429` with `Retry-After`, and that wait is added to the user's.
+
+### 2. The route or an operator is queueing
+
+**Confirm:** the median gap, plotted by hour, jumps at a clock time and stays up across many unrelated numbers. Congestion moves the whole curve; a dead phone moves one point.
+
+**Fix:** you cannot move a message that has already been handed over. Send your provider five message ids with their times and ask whether the route is degraded. Meanwhile, do not resend automatically: a new SMS joins the same line, and the user ends up with two codes. Offer a second channel after a wait. Our SMS OTP API does not switch route or channel for you and has no voice OTP, so that fallback is your own code; the [SMS and email fallback design](/blog/sms-otp-email-fallback-architecture) shows one.
+
+### 3. The phone could not be reached
+
+**Confirm:** a few gaps of many minutes, on unrelated numbers, while the median has not moved.
+
+**Fix:** none from a server. The specification says delivery of an ordinary message "shall not be attempted if the MS has been identified as temporarily absent"; the network can alert the service centre when the phone comes back, and the centre may then try again. So the SMS arrives when the phone finds a signal, sometimes after the 5-minute code has expired. Indoors with weak signal, [Wi-Fi calling can affect SMS](/blog/wifi-calling-vowifi-otp-delivery-india); abroad, [roaming decides it](/blog/international-otp-not-delivering). Tell the user on the screen that the code needs mobile signal, not just internet.
+
+### 4. The phone has the SMS and your app or user does not
+
+**Confirm:** a short delivery gap and a long wait to submit. Test on a real handset with the messaging app closed.
+
+**Fix:** check three things.
+
+- **Inbox reading on Android 17.** Most apps that target API level 37 and read codes from the inbox get them three hours late, by design. The [Android 17 migration guide](/blog/android-17-otp-sms-withheld-sms-retriever-migration) has the dates and the replacement.
+- **Autofill.** Without it the user has to notice the SMS, open it, remember six digits and come back. [OTP autofill on Android and iOS](/blog/otp-autofill-android-ios-sms-retriever) removes those steps.
+- **The spam folder.** The status says `delivered` and the user sees nothing. A line under the input field that says where to look costs you nothing.
+
+### 5. The message is longer than one SMS
+
+**Confirm:** count the characters of the text as sent. One SMS carries 140 bytes: 160 characters in the basic GSM alphabet, or 70 once a single character needs Unicode. Anything longer travels as several messages that the phone joins, and each part can be late.
+
+**Fix:** shorten the template, and remove curly quotes and emoji. This applies only if you send your own text on your own DLT registration. Every StartMessaging OTP is one fixed message of 83 characters with a 6-digit code, all in the GSM alphabet, so it always fits in one SMS.
+
+## What can you change, and what can you not?
+
+You control what happens before the API call and after the SMS lands. The middle belongs to the provider, the operators and the phone.
+
+| Lever | Yours? | What it does |
+|---|---|---|
+| Work done between the tap and the API call | Yes | Shortens stage 1 |
+| Request timeout, safe retry, a separate OTP queue | Yes | Stops one hung call from costing a full timeout |
+| Autofill and the code field | Yes | Shortens stages 3 and 4 |
+| Resend timer and a second channel | Yes | Does not speed up the SMS; gives the user a way out |
+| Message length and alphabet | Only on your own DLT template | Avoids multi-part messages |
+| The route into an operator | No, your provider's | Report it with message ids |
+| The operator's queue and its retry schedule | No, and not published | Nothing you send changes it |
+| Whether the phone has signal | No | Say so on the screen |
+
+Three popular fixes are missing on purpose. Polling the status more often only tells you sooner. Asking users to switch off DND does nothing, because a DND setting does not block OTPs. And we publish no speed figure to compare yourself with: your own median from last week is the better baseline.
+
+## How do you tell it is fixed?
+
+It is fixed when the stage you worked on is shorter at the median and at p95, for the same weekday and hour, and the others have not moved.
+
+- Compare the same hours, week on week.
+- Check that the number of unfinished rows did not grow. A route can look faster because its slow messages stopped arriving; the guide to [calculating an OTP delivery rate](/blog/otp-delivery-rates-india) covers that side.
+- Count `410 OTP_EXPIRED` answers on verify. Codes that used to arrive after 5 minutes should become rare.
+- Alert on your own p95 rising above its recent average, not on a fixed number copied from a blog.
+
+## Frequently Asked Questions
+
+**Q: Why is my OTP coming late?**
+
+A: One of three things: the phone had no mobile signal when the SMS was sent, a queue on the operator's side held it, or the app was late in sending it. An SMS needs the mobile network, so Wi-Fi alone is not enough unless Wi-Fi calling is on. Wait a minute, request one new code and use only the newest one.
+
+**Q: What is a normal OTP delivery time in India?**
+
+A: No regulator or operator publishes one. TRAI's 2024 quality of service regulations set a benchmark for how many SMS an operator delivers inside its own network, 95%, and no time limit for a delivery. Measure your own median and p95 from `createdAt` to `deliveredAt` and compare week with week.
+
+**Q: Does DLT scrubbing slow down OTPs?**
+
+A: We found no published figure from TRAI or any operator for the time scrubbing takes, so treat any number of seconds you read as unverified. What the rules do say is that a message must match a registered header and template. A mismatch leads to a rejection, which shows as a failed message and not as a late one.
+
+**Q: Will requesting the OTP again make it arrive faster?**
+
+A: No. The new SMS takes the same path to the same phone, and it may make the first code useless. On StartMessaging one number can be sent 3 OTPs in 5 minutes, after which the API answers `400 RATE_LIMIT_EXCEEDED`. A [server-side resend timer](/blog/otp-resend-cooldown-implementation) of 30 to 60 seconds keeps users under that.
+
+---
+
+Start by logging `tapAt` and `answeredAt` today: stage 1 is the only part of the wait you can shorten without asking anyone. To read `createdAt` and `deliveredAt` on your own traffic, [create a StartMessaging account](https://app.startmessaging.com/register).

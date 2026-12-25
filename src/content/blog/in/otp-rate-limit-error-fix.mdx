@@ -1,81 +1,325 @@
 ---
-title: "Fix OTP Rate Limit (429) Errors"
-description: "How to diagnose and fix HTTP 429 rate-limit errors on OTP APIs. Per-phone vs per-IP limits, exponential backoff, idempotency, and capacity planning for spikes."
+title: "OTP Rate Exceeded? How to Fix OTP Rate Limit (429) Errors"
+description: "OTP rate exceeded or too many attempts? What to do if you are locked out, then a developer runbook: exact error strings from 7 platforms, causes and fixes."
 publishedAt: "2026-05-15"
-updatedAt: "2026-11-29"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
+  - "otp rate exceeded"
+  - "otp rate limit exceeded"
+  - "otp rate limit error"
   - "otp 429 error"
-  - "otp rate limit fix"
-  - "otp api 429"
+  - "too many otp attempts"
   - "too many requests otp"
-  - "sms rate limit"
+  - "auth/too-many-requests"
+  - "otp api rate limit"
 relatedSlugs:
-  - "otp-rate-limiting-guide"
-  - "otp-bot-attacks-traffic-pumping"
-  - "idempotency-keys-otp"
-  - "otp-delivery-delay-fix"
+  - "otp-sms-delivery-failure-india-debugging-guide-2026"
+  - "duplicate-otp-issue-fix"
+  - "otp-not-received-india"
+  - "otp-outage-postmortem-template"
 featured: false
-summary: "A 429 from an OTP API means a rate limit was exceeded: per account, per phone, per IP, or by the carrier upstream. Fix it by finding which limit fired, retrying with exponential backoff and jitter, and warning the provider before sale-day spikes. Alert when 429s pass 1% of OTP traffic and show users a wait message."
+summary: "An OTP rate limit error means a counter filled up, usually too many codes to one number in a few minutes. Locked out? Stop resending and wait for the window. Building the app? Read the status and the error code to find which limit fired, wait for Retry-After, and retry with one idempotency key."
 ---
 
+"OTP rate exceeded", "OTP rate limit exceeded" and "too many attempts" mean one thing: a counter at the app or its OTP provider filled up, usually because one phone number asked for too many codes in a few minutes. Stop requesting, wait for the window to clear (30 seconds to 4 hours in the documented per-number limits), then send once.
 
-Before you add retries, find out whether your code is looping or traffic really spiked.
+If you are the person locked out of an app, the next section is for you and takes a minute. If you are the developer whose [OTP API](/otp-api) returned the error, the rest is a runbook: the exact error strings from seven platforms with the limit behind each, our own limits and what each one returns, the causes with the most likely first, and retry code that does not use up the limit.
 
-An HTTP 429 from an [OTP API](/otp-api) means a rate limit was exceeded: per account (TPS), per destination phone, per IP, or at the carrier upstream. Fix it by finding which limit fired, retrying with exponential backoff and jitter, and warning your provider before sale-day spikes. Alert when 429s pass 1% of OTP traffic.
+## Locked out by "OTP rate exceeded"? What to do now
 
+Stop asking for codes and wait: the block is a timer on the app's servers, and it clears by itself. Nothing is wrong with your phone or your SIM, and your mobile operator cannot remove it.
 
-## What Does a 429 Error Mean on an OTP API?
+1. **Stop tapping Resend.** Every tap is another request, and none of them will send a code while the block is on.
+2. **Check your messages.** A code may have arrived late. Use the newest one, once.
+3. **Wait for the time on the screen.** If the screen gives no time, try once after 10 minutes and once more after an hour. Most of the documented windows in the table further down fall inside those two marks; the longest per-number one is 4 hours.
+4. **Read the wording.** "Too many requests" means too many codes were asked for. "Too many wrong attempts" or "too many failed codes" means wrong codes were typed: the code you hold is dead, so after the wait ask for a new one and type it carefully.
+5. **Try mobile data if you are on shared Wi-Fi.** Some services count requests per network address, so an office, hostel or cafe network can share one limit among everyone on it. This does nothing when the limit is on your phone number.
+6. **Use another way in, or write to the app's support.** If the app offers email, a password or an authenticator app, use that. If you are still blocked after 24 hours, only the app's own support team can lift it; reinstalling the app does not reset a count kept against your number.
 
-Server is rejecting because your client exceeded a rate limit. The
-        limit could be on your account, on the destination phone, or on the
-        upstream operator route.
+## Quick diagnosis: which limit fired?
 
+Read two things from the failed response, the HTTP status and the error code, and check whether one number or every number is failing. Together they name the counter that filled up.
 
-## Which Rate Limit Triggered the 429?
+| Error string or symptom | Who raised it | Cause | Fix |
+|---|---|---|---|
+| One number fails while others work: `400 RATE_LIMIT_EXCEEDED` (StartMessaging), `60203` (Twilio Verify), `over_sms_send_rate_limit` (Supabase) | The OTP provider's per-number counter | Too many codes to that number inside the window | Stop sending to it, wait out the window, add a resend timer |
+| Two sends to the same number within a second of each other | Your own code | A retry, a double tap or an effect that ran twice | One idempotency key per OTP; disable the button while the request is in flight |
+| Every number fails from a fixed moment and recovers on the hour or the next day: `auth/quota-exceeded`, Okta `E0000146` | The platform's project or organisation quota | The hourly or daily SMS allowance is used up | Check for abuse first, then raise the quota or the plan |
+| `429` on many numbers in the same few seconds, often with `Retry-After` | The provider's request-rate counter | A burst: a batch job, a retry storm or a real spike | Wait for `Retry-After`, queue the sends, cap concurrency |
+| Failures cluster on one office, campus or server address: `over_request_rate_limit`, `auth/too-many-requests` | A per-IP or per-device counter | Many users, or one script, behind one address | Find the address in your logs, cut polling, resize a configurable limit |
+| The verify call fails, not the send: `OTP_ATTEMPTS_EXCEEDED`, `60202`, "Too many failed codes" | The provider's per-code attempt counter | Wrong code entered too many times | Send a new OTP; show the tries left |
+| The app says "too many attempts" but the provider's logs show no refused request | Your own rate limiter, API gateway or WAF | Your own rule fired | Check that rule's key and window |
 
+## Exact rate-limit errors on seven platforms
 
-- Per-account TPS — you exceeded the account-wide limit.
-- Per-phone — the same phone got too many OTPs in the window.
-- Per-IP — pumping defence.
-- Carrier upstream — operator capping your [sender ID](/blog/what-is-sms-sender-id).
+These are the codes and messages as each vendor documents them, next to the limits the same documentation gives, all read on 24 December 2026.
 
+| Platform | Code and message | HTTP | Limit the vendor documents |
+|---|---|---|---|
+| Firebase Authentication | `auth/too-many-requests`: "We have blocked all requests from this device due to unusual activity. Try again later." | SDK error | 5 verification SMS per 4 hours to one number; 150 verification requests per IP address per hour |
+| Firebase Authentication | `auth/quota-exceeded`: "The project's quota for this operation has been exceeded." On Android, `FirebaseTooManyRequestsException` | SDK error | 3,000 sent SMS a day per project; no daily limit with Identity Platform |
+| Twilio Verify | `60203` "Max send attempts reached" | 429 | More than 5 sends for one verification. Clears when the code is checked or the verification expires (10 minutes) |
+| Twilio Verify | `60202` "Max check attempts reached" | 429 | More than 5 checks of one verification. Wait for it to expire (10 minutes) |
+| Twilio Verify | `60212` "Too many concurrent requests for phone number" | 429 | Many verifications started in a short time for one number; no figure given |
+| Supabase Auth | `over_sms_send_rate_limit` | 429 | 60 seconds between SMS OTPs to one user; 30 SMS an hour per project by default |
+| Supabase Auth | `over_request_rate_limit` | 429 | 30 requests per 5 minutes per IP on the OTP endpoints by default |
+| Auth0 (MFA) | "Too many failed codes. Wait for some minutes before retrying", tenant log `gd_otp_rate_limit_exceed` | Login page message | 10 OTP failures per user, refilled at 10 per hour, so about 6 minutes buys one more try |
+| Auth0 (passwordless) | Tenant log type `api_limit` | 429 | 5 requests a minute per IP address on the passwordless SMS challenge prompt |
+| Okta | `E0000109` "An SMS message was recently sent. Please wait 30 seconds before trying again." | 429 | 30 seconds between SMS |
+| Okta | `E0000047` "API call exceeded rate limit due to too many requests." | 429 | On Direct Authentication with OTP, 5 requests per 5 minutes |
+| Okta | `E0000146` "Your organization has reached the limit of sms requests that can be sent within a 24 hour period." | 429 | An organisation-wide 24-hour cap; no figure given |
+| Okta | `E0000150` "You have reached the limit of sms requests, please try again later." | 403 (`E0000204` is the same text as a 429) | No figure given |
+| Amazon Cognito | `LimitExceededException`, `TooManyRequestsException` | 400 | 5 `ResendConfirmationCode` and 15 `ConfirmSignUp` requests per user per hour |
+| Stytch | `too_many_requests` | 429 | SMS OTP sends counted per phone number and per number prefix; windows reset at the top of the hour |
 
+Sources: the [Firebase Authentication limits page](https://firebase.google.com/docs/auth/limits), Firebase's Android phone sign-in guide and the error list in the Firebase JavaScript SDK source; Twilio's error reference for codes 60202, 60203 and 60212; the [Supabase Auth error codes](https://supabase.com/docs/guides/auth/debugging/error-codes) and rate limits pages; Auth0's rate limit configuration pages and tenant log reference, with its support articles on MFA OTP limits and on passwordless 429 errors; the [Okta error codes reference](https://developer.okta.com/docs/reference/error-codes/) and Okta's support note on Direct Authentication; the Amazon Cognito quotas page and API reference; and Stytch's rate limits page.
 
-## Exponential Backoff
-      
-```typescript
-async function withBackoff<T>(fn: () => Promise<T>, max = 3): Promise<T> {
-  for (let i = 0; i < max; i++) {
-    try { return await fn(); }
-    catch (e: any) {
-      if (e.status !== 429 || i === max - 1) throw e;
-      await new Promise(r => setTimeout(r, (2 ** i) * 1000 + Math.random() * 1000));
-    }
+Three things in this table change how you write the handler:
+
+- **A rate limit is not always a `429`.** Cognito answers `400`, Okta has a `403` variant, and our own per-number limit is a `400`. Retry code that only watches for `429` misses these, and code that treats every `400` as a bug never shows the user a wait message.
+- **The windows run from 30 seconds to 24 hours.** One hard-coded "try again in 30 seconds" is wrong for most of them. RFC 6585, which defines `429`, says it "does not define how the origin server identifies the user, nor how it counts requests", so every vendor counts in its own way.
+- **Vendors do not always say which limit produced which code.** Firebase lists its limits and its error codes on different pages, and Stytch states that its `429` carries no detail about the limit that was hit. Treat the pairing in the last column as a lead, then confirm it in the vendor's logs.
+
+## What StartMessaging returns at each limit
+
+Our SMS OTP API has five rate limits and two per-code limits, and the one a Resend button reaches first answers `400`, not `429`.
+
+| Limit | Value | What the API returns | What to do |
+|---|---|---|---|
+| OTPs to one mobile number | 3 in 5 minutes | `400` with `error.code` `RATE_LIMIT_EXCEEDED` | Do not retry. Show a wait message; the number can receive again when the window has passed |
+| `POST /otp/send` | 200 requests in 10 seconds | `429` with `error.code` `RATE_LIMIT_EXCEEDED` and a `Retry-After` header | Wait for `Retry-After`, then repeat with the same idempotency key |
+| `POST /otp/verify` | 200 requests in 10 seconds | `429` | Wait, then verify again |
+| All endpoints together | 1,200 requests a minute per IP | `429` | Cut status polling; spread batch work |
+| Tries per code | 3 | `400 OTP_ATTEMPTS_EXCEEDED` on verify | Send a new OTP |
+| Code validity | 5 minutes | `410 OTP_EXPIRED` on verify | Send a new OTP |
+| `GET /wallet/balance` | 60 a minute per API key | The reference gives the limit, not a response code | Cache the balance; do not read it on every request |
+
+The trap is in the first two rows: the same `error.code` arrives with two statuses that need opposite handling. `400` means this number must wait, and a retry is pointless. `429` means your servers are calling too fast, and a retry after `Retry-After` is correct. Branch on the status as well as the code.
+
+To see which one you have, print the status line and the headers with `curl -i`.
+
+```bash
+curl -i -X POST https://api.startmessaging.com/otp/send \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -H "X-Idempotency-Key: $(uuidgen)" \
+  -d '{"phoneNumber": "+919876543210"}'
+```
+
+A per-number refusal has this shape, trimmed to the fields you branch on. The reference says the wording of `message` can change, so never match on it.
+
+```json
+{
+  "success": false,
+  "statusCode": 400,
+  "error": {
+    "code": "RATE_LIMIT_EXCEEDED",
+    "message": "..."
   }
-  throw new Error('unreachable');
 }
 ```
 
+A request-rate refusal carries the same code with status `429` and a `Retry-After` header. Every code and limit above is taken from the [SMS OTP API reference](/docs/sms/send-sms).
 
-## Capacity Planning
+## Causes, most likely first
 
-See [our rate-limiting guide](/blog/otp-rate-limiting-guide). For sale-day spikes pre-warn your provider.
+First rule out your own stack: if the provider's logs show no refused request at the time of the error, it came from your own rate limiter, API gateway or WAF. After that, work down this list. Each cause has a check that takes one log query.
 
+### 1. One number asked for too many codes
 
-## Monitoring
+Per-number limits are the tightest figures in both tables (3 in 5 minutes, 5 sends per 10-minute verification, 5 in 4 hours), so ordinary use reaches them first. Two groups hit them: users who tap Resend because the SMS is slow, and developers testing with their own phone.
 
+**Confirm:** the error follows one number. Send to a different number in the same minute; if that works, it is a per-number limit. On our API the status is `400`.
 
-- Track 429 count per minute.
-- Alert when 429s exceed 1% of OTP traffic.
-- Surface to user as "please wait 30 seconds", not a generic error.
+**Fix:** nothing on the server needs changing. Wait out the window and do not retry in a loop, because no retry can succeed until the window has passed. For testing, rotate between a few numbers: Firebase's limits page suggests fictional test numbers or several devices, and Twilio's page for 60203 says to complete the verification by checking the code, or wait 10 minutes for it to expire. If real users resend because codes arrive late, the rate limit is a symptom, and the work is in the [OTP delivery failure debugging guide](/blog/otp-sms-delivery-failure-india-debugging-guide-2026).
 
+### 2. Your code sends more than once per tap
 
+A request that times out and is retried, a double tap on Send, a queue that redelivers a job, or a React effect that runs twice each turn one intended OTP into two or three sends. [Supabase](/blog/send-otp-supabase-edge-functions)'s error table says of `over_request_rate_limit` that it "Sometimes can indicate a bug in your application that mistakenly sends out too many requests (such as a badly written useEffect React hook)".
 
-## FAQ
+**Confirm:** count send calls per user action. Two sends to one number less than a second apart, or more sends than OTP screens opened, point at your code and not at your users.
 
-[StartMessaging](/dlt-free-otp) exposes per-phone
-        and per-account limits clearly in the dashboard.
+**Fix:** create one idempotency key per OTP and reuse it on every retry of that OTP (code below), disable the button while the request is in flight, and send from your server, not from a component that can render again. The same bug is what puts [duplicate OTPs](/blog/duplicate-otp-issue-fix) on a user's phone.
 
+### 3. A project or account quota ran out
+
+Platforms that bundle SMS into an auth product cap the whole project. Firebase Authentication documents 3,000 sent SMS a day, Supabase defaults to 30 SMS an hour across the project, Okta has a 24-hour organisation limit, and Stytch's test environments stop at 60 an hour per project.
+
+**Confirm:** every number fails at once from a specific minute, and sends recover at a clock boundary without any change from you.
+
+**Fix:** find out what used the quota before you raise it (see cause 7). Then raise it where the vendor allows: Supabase's figure is a setting (`rate_limit_sms_sent`), and Firebase points to Identity Platform for higher SMS limits. Our SMS OTP API reference lists no daily cap. The nearest equivalent is an empty prepaid wallet, which answers `400 INSUFFICIENT_BALANCE`, so read `GET /wallet/balance` when every send fails at once.
+
+### 4. A burst went over the request-rate limit
+
+A request-rate limit counts calls, whatever number they are for. Ours allows 200 requests in 10 seconds on `POST /otp/send`, which is 20 a second sustained, and 1,200 a minute per IP across all endpoints.
+
+**Confirm:** the status is `429`, many different numbers fail within the same few seconds, and something came just before it: a sale going live, a cron job, a deploy that replayed a queue. Check status polling too, because it shares the per-IP budget. 100 OTPs in flight, each polled once a second on `GET /messages/:id`, is 6,000 requests a minute against a limit of 1,200.
+
+**Fix:** wait for the `Retry-After` header and repeat with the same idempotency key. Put sends on a queue with a concurrency cap below the limit, and poll delivery status on a widening interval (2, 5, then 10 seconds), stopping at `delivered` or `failed`. If a planned event needs more than the published rate, ask the provider before the day, not during it.
+
+### 5. Many people share one IP address
+
+Auth platforms that are called straight from the browser or the app count per IP address: Firebase allows 150 verification requests per IP per hour, and Supabase defaults to 30 requests per 5 minutes per IP on its OTP endpoints. Offices, campuses and mobile operators put many people behind one public address, so real users can exhaust a limit meant for one client.
+
+**Confirm:** group the failures by source IP. A handful of addresses carrying most of the errors, each with many different phone numbers, is this cause or cause 7. The verify rate tells them apart: real users go on to enter the code.
+
+**Fix:** where the limit is a setting, size it for your largest shared network (Supabase's is `rate_limit_otp`), and put a CAPTCHA in front of the send so that a looser limit does not invite abuse.
+
+### 6. The limit is on wrong codes, not on sends
+
+"Too many attempts" often refers to verification. Our API allows 3 tries per code: `OTP_INVALID` returns `error.details.attemptsLeft`, and once all 3 tries are used the answer is `OTP_ATTEMPTS_EXCEEDED`. Twilio Verify allows 5 checks (`60202`), and Auth0 locks MFA after 10 wrong codes.
+
+**Confirm:** the failing call is the verify or check call, and the send before it succeeded.
+
+**Fix:** send a new OTP, because the old one cannot be revived, and verify against the new request id. Show the tries left. Check that your form submits once: an auto-submit that fires on paste and again on the last keystroke spends two tries on one entry.
+
+### 7. Someone is abusing the endpoint
+
+Sometimes the limit is doing its job. A script that requests codes for numbers it does not own will trip per-number, per-IP and quota limits together.
+
+**Confirm:** many different numbers from a few addresses, numbers in sequence or in one range, and sends with no verify attempt after them.
+
+**Fix:** do not raise the limit. Add a per-IP limit and a CAPTCHA in front of the send, and read our guide to [SMS pumping](/blog/otp-bot-attacks-traffic-pumping) before the bill arrives.
+
+## How to tell it is fixed
+
+The fix has worked when one user action produces exactly one send, and a limit reaches the user as a wait message, not as a failure. Check four things.
+
+1. **The blocked number sends again** once its window has passed, and a number that has not been used recently sends at once.
+2. **One send per tap.** In your logs, each OTP screen maps to one `messageId`. Retries appear as replays carrying the header `Idempotent-Replayed: true`, not as new messages.
+3. **A forced test behaves.** From a test build, send 4 OTPs to your own number inside 5 minutes, each with a new idempotency key. Expect three `201` responses and then `400` with `RATE_LIMIT_EXCEEDED`, and expect your screen to show the wait time. The test costs at most 3 × ₹0.25 = ₹0.75, since only delivered messages are charged.
+4. **The two signals are tracked apart.** Chart per-number refusals (`400`) and request-rate refusals (`429`) as separate lines against total sends. The first tells you about user experience or abuse and the second about capacity; one combined "rate limit errors" count hides which of them moved.
+
+If the limit locked real users out of login, record the timeline and the trigger in an [OTP outage postmortem](/blog/otp-outage-postmortem-template) while the logs still exist.
+
+## How to stop it recurring
+
+Three measures in your own code keep a limit from turning into a login failure: a resend timer that mirrors the provider's rule, your own limits in front of the provider's, and one idempotency key per OTP. The queue from cause 4 covers bursts.
+
+### A resend timer that mirrors the limit
+
+Our API reference recommends a resend timer of 30 to 60 seconds. A timer alone is not enough: with 30 seconds between sends a user can request at 0:00, 0:30, 1:00 and 1:30, and the fourth request breaks the rule of 3 in 5 minutes. So count sends per number on your side as well. After the third send inside 5 minutes, replace the Resend button with a countdown to the moment the window clears, and offer another channel if you have one. The user reads "You can request a new code at 14:32" where they would otherwise meet a refused request.
+
+### Your own per-number and per-IP limits
+
+Put your own limits in front of the provider's so that you choose the message and the timing. A per-number limit protects the person who owns the number. A per-IP limit stops one client walking through thousands of numbers, which a per-number counter never sees. The vendor defaults above are useful reference points (30 requests per 5 minutes per IP at Supabase, 150 an hour at Firebase), but size yours from your own traffic, because shared networks differ. Return a `429` with `Retry-After` from your own endpoint so the app can show the time. The design choices are in our guide to [rate limiting OTP requests](/blog/otp-rate-limiting-guide).
+
+### One idempotency key per OTP
+
+Without a key, every request sends. A timeout followed by a retry is then two SMS: two of the three sends that number is allowed in 5 minutes, and up to 2 × ₹0.25 = ₹0.50 if both are delivered. With a key, a repeat of the same request within 24 hours returns the first response with the header `Idempotent-Replayed: true`: no SMS, no charge, and nothing counted toward the per-number limit. A tap on Resend is a new OTP and gets a new key. The mechanics are in our explainer on [idempotency keys](/blog/idempotency-keys-otp).
+
+This Node.js function sends one OTP and repeats only the failures a retry can fix.
+
+```javascript
+import { randomUUID } from 'node:crypto';
+
+const API = 'https://api.startmessaging.com';
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Retry-After is either a number of seconds or an HTTP date.
+function retryAfterMs(response, fallbackMs) {
+  const value = response.headers.get('retry-after');
+  if (!value) return fallbackMs;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds)) return seconds * 1000;
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? fallbackMs : Math.max(0, date - Date.now());
+}
+
+export async function sendOtp(phoneNumber) {
+  const key = randomUUID(); // one key per OTP, reused on every retry below
+  let waitMs = 0;
+  let lastProblem = 'NO_RESPONSE';
+
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    if (waitMs > 0) await sleep(waitMs);
+    const backoffMs = 1000 * 2 ** (attempt - 1); // 1 s, 2 s, 4 s
+
+    let response;
+    try {
+      response = await fetch(`${API}/otp/send`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-API-Key': process.env.STARTMESSAGING_API_KEY,
+          'X-Idempotency-Key': key,
+        },
+        body: JSON.stringify({ phoneNumber }),
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch {
+      // Timed out or dropped: the SMS may or may not have gone.
+      // The same key makes the repeat safe.
+      lastProblem = 'TIMEOUT';
+      waitMs = backoffMs;
+      continue;
+    }
+
+    const result = await response.json().catch(() => null);
+    if (response.ok && result?.data?.requestId) return result.data;
+
+    const code = result?.error?.code;
+
+    if (response.ok || response.status >= 500) {
+      // A server error, or a 2xx whose body could not be read: the outcome
+      // is unknown, exactly like a timeout. Repeat with the same key.
+      lastProblem = response.ok ? 'UNREADABLE_RESPONSE' : code ?? `HTTP ${response.status}`;
+      waitMs = backoffMs;
+      continue;
+    }
+    if (response.status === 429) {
+      // Request-rate limit: wait as long as the server says, then repeat.
+      lastProblem = 'HTTP 429';
+      waitMs = retryAfterMs(response, backoffMs);
+      continue;
+    }
+    if (code === 'IDEMPOTENCY_IN_PROGRESS') {
+      lastProblem = code;
+      waitMs = 3000; // the first attempt is still running
+      continue;
+    }
+
+    // Everything else is final, including 400 RATE_LIMIT_EXCEEDED
+    // (3 OTPs to this number in 5 minutes): a retry cannot help.
+    const error = new Error(code ?? `HTTP ${response.status}`);
+    error.status = response.status;
+    error.code = code;
+    throw error;
+  }
+
+  throw new Error(`OTP_SEND_RETRIES_EXHAUSTED after ${lastProblem}`);
+}
+```
+
+The function repeats when the outcome is unknown or temporary: a timeout, a server error (`5xx`), a `2xx` whose body cannot be read, a `429` and `IDEMPOTENCY_IN_PROGRESS`. Every repeat carries the same key, there are at most four attempts, and the waits are 1, 2 and 4 seconds unless `Retry-After` names one. It throws at once on `400 RATE_LIMIT_EXCEEDED` so that your route can read `error.code` and show the wait message.
+
+The snippet passes `node --check` and was run on 24 December 2026 against a local stub server. A `429` with `Retry-After`, then a `409`, then a `201` took three calls with one key. A `500` and an unreadable `200` were each repeated with the same key, and four `500` responses in a row ended in `OTP_SEND_RETRIES_EXHAUSTED`. Running it against the live API needs your own key and number.
+
+## Frequently Asked Questions
+
+**Q: What does OTP rate exceeded mean?**
+
+A: It means a limit on OTP requests was reached, so the service is refusing new codes for a while. The usual trigger is several codes requested for one phone number within a few minutes. Wait for the window to pass, then request one code.
+
+**Q: How long does an OTP rate limit last?**
+
+A: It depends on the service. In the vendor documentation read on 24 December 2026, per-number windows run from 30 seconds (Okta) through 5 minutes (StartMessaging) and 10 minutes (Twilio Verify) to 4 hours (Firebase Authentication), and project-wide quotas reset hourly or daily.
+
+**Q: Is an OTP rate limit always an HTTP 429 error?**
+
+A: No. Amazon Cognito answers its limit exceptions with `400`, Okta has a `403` variant, and StartMessaging returns `400 RATE_LIMIT_EXCEEDED` for the per-number limit while using `429` for the request-rate limit. Branch on the error code and the status together.
+
+**Q: Should my code retry automatically after an OTP rate limit error?**
+
+A: Only for a request-rate `429`: wait for `Retry-After`, then repeat with the same idempotency key. Do not auto-retry a per-number limit, because no retry can succeed until the window passes. Show the user when they can ask again.
+
+**Q: Does retrying with the same idempotency key count toward the OTP limit?**
+
+A: On StartMessaging, no. A repeat of the same request with the same key within 24 hours returns the first response, sends no SMS, costs nothing and does not count toward the limit of 3 OTPs per number in 5 minutes. Other providers differ, so check their reference.
+
+---
+
+Stop debugging and write to the provider when the error outlives its documented window with no new sends, when the response does not say which limit fired, or when your real traffic needs more than the published rate; quote the request id from the failed response. To see these limits and codes on your own key, [create a StartMessaging account](https://app.startmessaging.com/register).

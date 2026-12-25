@@ -1,94 +1,241 @@
 ---
-title: "OTP Outage Postmortem Template (2026)"
-description: "A ready-to-use postmortem template for OTP outages: timeline, root cause categories, customer impact metrics, action items, and a worked example from India."
+title: "OTP Outage Postmortem Template with a Filled-In Example"
+description: "An OTP outage postmortem template to copy, the evidence to save first, a tested SQL query for lost logins, and a worked example where failover sent two codes."
 publishedAt: "2026-05-21"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "otp postmortem"
+  - "otp outage postmortem"
+  - "postmortem template"
   - "sms outage postmortem"
   - "otp incident report"
   - "incident review template"
   - "otp downtime analysis"
+  - "blameless postmortem example"
 relatedSlugs:
   - "otp-monitoring-slos-error-budgets"
   - "circuit-breaker-pattern-otp-services"
+  - "sms-api-abstraction-layer-multiple-providers"
   - "otp-delivery-delay-fix"
 featured: false
+summary: "An OTP postmortem needs the usual parts plus three that only OTP has: which stage broke (your server, the SMS or the check), how many logins were lost against a normal week, and how many people got two codes. Copy the template, save message ids and logs on the first day, and give each action an owner, a date and a test."
 ---
 
+An OTP outage postmortem needs the usual parts, such as a summary, a timeline and actions, and three that only OTP has: which stage broke, how many logins were lost against a normal week, and how many people got two codes or none. The template below has all of them. Copy it, fill it in within two days, and keep it to two pages.
 
-After every meaningful OTP outage, a written postmortem is the
-        cheapest way to harden the system. This template captures the
-        common shape.
+This guide is for the engineer who has just fixed a login outage on an [OTP API](/otp-api) and now has to write it up. It has the template, a list of evidence that disappears if you wait, a query that counts lost logins, and a filled-in example. The example is made up, but the mistake in it is common: the app switched to a second SMS provider after a timeout, and many users got two codes.
 
+## When is an OTP problem worth a postmortem?
 
-## The Template
+When users could not log in for longer than you said you would accept, or when somebody had to step in by hand. Google's [SRE book](https://sre.google/sre-book/postmortem-culture/) (read on 25 December 2026) lists triggers that fit OTP well, among them "User-visible downtime or degradation beyond a certain threshold" and "A monitoring failure (which usually implies manual incident discovery)".
 
+For a login flow, these four are a good start:
 
-- Title — date and severity.
-- TL;DR — 2 sentences.
-- Timeline — every event with timestamp.
-- Root cause — narrative with technical detail.
-- Customer impact — numbers, not adjectives.
-- What went well, what didn't, where we got lucky.
-- Action items with owner + due date.
+1. More than a fifth of the month's [error budget](/blog/otp-monitoring-slos-error-budgets) went in one incident.
+2. You heard about it from users and not from an alert.
+3. Anyone was signed in as the wrong person, or a code was accepted that should not have been. This one needs a postmortem even if it happened once.
+4. The wallet ran empty, or codes went to numbers that nobody on your side asked for.
 
+Write it without blame. The same book says a postmortem should find the causes "without indicting any individual or team for bad or inappropriate behavior". "The on-call engineer did not check the wallet" stops the thinking. "Nothing told us the wallet was at ₹40" leads to a fix.
 
+## The template
 
-## Timeline
-      
+Copy this into your own document tool. The parts in brackets tell you what to write.
+
+```markdown
+# [What users saw, in one line] - [date]
+
+Status: draft / reviewed / actions done
+Written by: [name]    Reviewed by: [name]    Severity: [yours]
+
+## Summary
+[Three sentences. What users saw, for how long, and why. No jargon.]
+
+## Impact
+- Logins started in the window: [n]
+- Logins finished: [n], against [n] expected from the four weeks before
+- Logins lost: [n]
+- Users who got two or more codes: [n]    Users who got none: [n]
+- Extra SMS cost: [n] x [price] = [amount]
+- Support tickets: [n]
+- Wrong sign-ins or codes accepted wrongly: [n, or "none, checked by ..."]
+
+## Which stage broke
+[ ] Before the send: our server, our limits, our key, our wallet
+[ ] The send: the API refused, timed out or was slow
+[ ] The delivery: accepted, then failed or late. Operators affected: [...]
+[ ] The check: codes arrived but were refused
+[ ] The screen: autofill, timer, wrong message
+
+## Timeline (IST)
+- [hh:mm] First bad event, found afterwards in the logs
+- [hh:mm] First alert, or first user report
+- [hh:mm] Somebody started looking
+- [hh:mm] Cause understood
+- [hh:mm] Change made: [what]
+- [hh:mm] Back to normal, judged by [which figure]
+
+## Cause
+Trigger: [what changed or failed]
+Root cause: [why that was able to stop logins]
+What made it worse: [...]
+
+## What went well / what went badly / where we were lucky
+
+## Actions
+| Action | Type: prevent, notice or limit | Owner | Date | How we will test it |
+
+## Evidence
+[Message ids, request ids, graphs, the provider's ticket number]
 ```
-13:42 - First failed OTP send observed.
-13:44 - Pager fires.
-13:45 - On-call ack.
-13:48 - Identified: provider primary route degraded.
-13:50 - Manual failover to secondary.
-13:52 - Recovery confirmed.
+
+Two fields are easy to skip and should not be. "First bad event" is usually earlier than the first alert, and the gap between them is your best action item. "How we will test it" turns a promise into something that somebody can close.
+
+## What should you save on the first day?
+
+Save anything that expires, gets rotated or lives only in memory. On the first day you still have all of it.
+
+| Evidence | Where it is | Why it goes away |
+|---|---|---|
+| `messageId` for each failed login, with the time and the operator | Your send log | Log retention |
+| Status, `failureReason`, `createdAt` and `deliveredAt` | `GET /messages/:id`, one call per message | Our docs give no storage period, and you need the ids to ask |
+| The top-level `requestId` of failed API calls | Your error log | Log retention. Support asks for this one |
+| HTTP status and `error.code` of each refusal, counted | Your error log | Log retention |
+| The settings that were live: timeout, retries, limits, provider order | Your deploy history | Overwritten by the fix |
+| What the login page said | A screenshot | Changed by the fix |
+| Wallet balance before and after | `GET /wallet/balance` | It shows only the balance now |
+
+Do not put a user's phone number or a code into the document. The message id is enough to find a message, and the document will be read by many people.
+
+## How do you count lost logins?
+
+Compare the incident with the same hours in the four weeks before. Some people never finish a login even on a good day, so the raw number of unfinished logins makes the outage look bigger than it was.
+
+This query does it for a table of logins with the time each was asked for and the time it was finished:
+
+```sql
+-- impact.sql: logins lost in the incident window, against the same hours in the four weeks before.
+WITH win AS (
+  SELECT timestamptz '2026-12-19 19:02+05:30' AS starts, timestamptz '2026-12-19 19:41+05:30' AS ends
+), counted AS (
+  SELECT week,
+         count(l.asked_at)                                                       AS asked,
+         count(*) FILTER (WHERE l.finished_at - l.asked_at <= interval '10 minutes') AS finished
+  FROM win
+  CROSS JOIN generate_series(0, 4) AS week
+  LEFT JOIN logins l ON l.asked_at >= win.starts - week * interval '7 days'
+                    AND l.asked_at <  win.ends   - week * interval '7 days'
+  GROUP BY week
+), normal AS (
+  SELECT sum(finished)::numeric / nullif(sum(asked), 0) AS rate FROM counted WHERE week > 0
+)
+SELECT c.asked,
+       c.finished,
+       round(100 * n.rate, 1)                 AS normal_pct,
+       round(c.asked * n.rate) - c.finished   AS lost_logins
+FROM counted c CROSS JOIN normal n
+WHERE c.week = 0;
 ```
 
+We ran it on PostgreSQL 16.14 on 25 December 2026, on rows we generated to match the example below. It returned:
 
-## Root-Cause Categories
+```text
+ asked | finished | normal_pct | lost_logins
+-------+----------+------------+-------------
+  1180 |      770 |       88.0 |         268
+```
 
+410 people did not finish, but 12% of 1,180, which is 142, would not have finished anyway. The outage cost 410 − 142 = 268 logins. Put the 268 in the report and show how you got it.
 
-- Provider outage.
-- DLT scrubbing change.
-- Sender ID expiry.
-- Internal code bug.
-- Config rollout error.
-- Capacity / cost cap hit.
+## Which causes should you look for?
 
+Go through the stages in order, because the stage tells you who can fix it. Our [delay runbook](/blog/otp-delivery-delay-fix) shows how to measure each one.
 
+| Stage | Typical causes | How to confirm |
+|---|---|---|
+| Before the send | A deploy, a changed setting, your own rate limit, a full database | Errors with no API call beside them |
+| Your account | An empty wallet, a removed key, a new server address outside the key's allow list | `INSUFFICIENT_BALANCE`, or `401 UNAUTHORIZED` on every call |
+| The API's limits | More than 200 sends in 10 seconds, or 1,200 requests a minute from one address | `429 RATE_LIMIT_EXCEEDED` |
+| The send | The API is slow, or answers `OTP_SEND_FAILED` | Timeouts in your log, many in a row |
+| The delivery | A route or an operator in trouble | `failed`, or stuck at `sent`, mostly on one operator |
+| The check | A code checked against the wrong request, or a clock or setting changed | Codes delivered, then `OTP_INVALID` far above normal |
 
-## Customer Impact Metrics
+If you send on your own DLT header and template, add a changed or rejected template and an inactive header to the third stage. On the StartMessaging OTP API the message and sender are ours, so that cause is not yours to check.
 
+## A filled-in example
 
-- OTP success rate before / during / after.
-- Affected user count.
-- Lost sign-up funnel events.
-- Support tickets opened.
+This incident is invented, and so are its numbers. The behaviour in it is real: we reproduced it.
 
+> **Many users got two codes and the first one was refused - Saturday 19 December**
+>
+> **Summary.** From 19:02 to 19:41 many users could not log in. The SMS provider answered slowly, and our server treated a slow answer as a failed one. It sent a second code through another provider, and then refused the first code.
+>
+> **Impact.** 1,180 logins started and 770 finished, against 1,038 expected. 268 logins lost. 700 sends timed out, and in all 700 cases both providers delivered an SMS, so 700 people got two codes. 61 support tickets. No wrong sign-ins, checked against the session log.
+>
+> **Stage.** The send, and then the check.
 
+The timeline, in IST:
 
-## Action Items
+| Time | Event |
+|---|---|
+| 19:02 | First send takes longer than our 5-second timeout (found later) |
+| 19:03 | The app starts switching to the second provider after each timeout |
+| 19:14 | First user report: "two codes, neither works" |
+| 19:22 | Tenth support ticket. Support calls the on-call engineer; no alert has fired |
+| 19:31 | Cause understood: the server keeps only the second request id |
+| 19:36 | Switching on a timeout turned off |
+| 19:41 | Finished logins back to the normal rate |
 
+> **Trigger.** Slow answers from the first provider.
+>
+> **Root cause.** Our code had two outcomes for a send, "sent" and "not sent". A timeout is neither. The first provider had accepted every one of those requests.
+>
+> **What made it worse.** The login page did not say that only the newest code works. The alert watched API errors, and the second provider was answering, so there were none.
 
-- Add automated failover.
-- Add alert on per-carrier DLR drop.
-- Schedule renewal calendar for sender IDs.
-- Run game-day next quarter.
+We tested that root cause with two local stand-ins for providers. One of them accepted each request at once and answered after 3 seconds, while the app waited only 1 second. Nothing was sent to a live API.
 
+| What the app did after the timeout | Logins | SMS sent |
+|---|---|---|
+| Switched to the second provider | 100 | 200 |
+| Asked the same provider again with the same idempotency key | 100 | 100 |
 
+The second way made users wait about 4 seconds instead of 1. That is the price, and it is a good one. After a timeout, repeat the request with the same [idempotency key](/blog/idempotency-keys-otp). On our API, a repeat sent while the first request is still running answers `409 IDEMPOTENCY_IN_PROGRESS`; wait a few seconds and repeat it. Neither that `409` nor a `429` on the repeat tells you that the first SMS was not sent. Change provider only after a clear refusal, as our guide to an [SMS API layer for several providers](/blog/sms-api-abstraction-layer-multiple-providers) builds it.
 
-## FAQ
+## Which actions really stop a repeat?
 
-Combine with the SLO framework in 
-        [our SLO guide](/blog/otp-monitoring-slos-error-budgets) 
-        for an error-budget-aware retro.
+The ones that change the system and can be tested. "Be more careful" and "improve monitoring" cannot be tested, so they never get done.
 
-## Related reading
+From the example:
 
-- [Circuit Breaker Pattern for OTP Services](/blog/circuit-breaker-pattern-otp-services)
-- [Why is OTP Delivery Slow? How to Fix Latency](/blog/otp-delivery-delay-fix)
+| Action | Type | How to test it |
+|---|---|---|
+| Treat a timeout as unknown and repeat with the same key | Prevent | Make a stub answer slowly, and count one SMS for each login |
+| Alert on logins finished, not on API errors | Notice | Block the stub for five minutes in staging. The alert must fire |
+| Say on the page that only the newest code works | Limit | Look at the page after a resend |
+| Turn the second provider on or off with a setting | Limit | Time it: under two minutes, with no deploy |
+
+Take three to five actions, not twelve. Put at least one of the "notice" type in every OTP postmortem, because an outage that lasts 5 minutes in place of 39 is mostly a matter of who saw it first.
+
+## Frequently Asked Questions
+
+**Q: What should an OTP outage postmortem include?**
+
+A: A short summary, the impact in numbers, the stage that broke, a timeline in IST, the trigger and the root cause, and three to five actions with an owner, a date and a test. For OTP, also count people who got two codes and check for wrong sign-ins.
+
+**Q: How do I measure the impact of an OTP outage?**
+
+A: Count logins finished in the window and compare with the share that finishes in the same hours of the four weeks before. The difference is the number of lost logins. Unfinished logins alone overstate it, since some people never finish on a normal day.
+
+**Q: Should the app switch to another SMS provider automatically?**
+
+A: Only after a clear refusal, never after a timeout. A request that timed out may still have sent its SMS, so a second provider sends another code. Repeat the request with the same idempotency key first.
+
+**Q: What can StartMessaging support look up after an outage?**
+
+A: Give them message ids, times and operators, and the top-level `requestId` of calls that failed. Our API reference says that id identifies the HTTP call, for support. Leave out phone numbers and codes.
+
+---
+
+Copy the template now, while nothing is broken, and practise it on your last small incident. If your timeouts are not handled yet, start with the [circuit breaker guide](/blog/circuit-breaker-pattern-otp-services), or [create an account](https://app.startmessaging.com/register) and test with one real code.

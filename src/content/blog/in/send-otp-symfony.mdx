@@ -1,159 +1,750 @@
 ---
-title: "How to Send OTP with Symfony (2026)"
-description: "Symfony OTP tutorial using StartMessaging. Uses HttpClient, ParameterBag for secrets, Form component for validation, and Session for storing the request ID."
+title: "How to Send OTP with Symfony 8: A Phone Login Authenticator"
+description: "Send OTP with Symfony 8.2 and log users in through a custom authenticator. Covers a scoped HttpClient, CSRF, the RateLimit attribute, PHPUnit tests and traps."
 publishedAt: "2026-05-10"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "send otp symfony"
-  - "symfony otp tutorial"
+  - "send otp with symfony"
+  - "symfony otp login"
+  - "symfony phone authentication"
+  - "symfony custom authenticator"
   - "symfony sms otp"
-  - "symfony authentication"
+  - "symfony httpclient retry"
+  - "symfony mockhttpclient test"
 relatedSlugs:
   - "send-otp-php-laravel"
-  - "send-otp-codeigniter"
-  - "send-otp-wordpress"
+  - "send-otp-any-framework"
+  - "send-otp-django"
   - "send-otp-nodejs"
 featured: false
+summary: "In Symfony an OTP login belongs in the security system. A controller texts the code and stores the request id in the session. A custom authenticator checks the code against /otp/verify and returns a passport for the number in the answer, so firewalls, access rules and logout work as with a password. HttpClient repeats a lost send, never a verify."
 ---
 
+To send OTP with Symfony, call `POST /otp/send` from a controller and keep the returned `requestId` in the session. Then write a custom authenticator that posts that id with the typed code to `POST /otp/verify` and returns a `SelfValidatingPassport` for the phone number in the answer. Symfony starts the login from there, and the platform makes, texts and checks the code.
 
-Symfony's service-container model and HttpClient make OTP
-        integration straightforward. This tutorial uses 
-        [StartMessaging](/otp-api).
+This tutorial builds that login on Symfony 8.2 and the [StartMessaging OTP API](/otp-api). Setting a "verified" flag in the session yourself would be shorter, but then `access_control`, `#[IsGranted]`, `app.user`, the new session id and logout would all be your job. With an authenticator they come for free. The interesting parts are the places where Symfony's defaults do not suit a code with 3 tries: when a passport's badges are checked, and which requests `retry_failed` repeats.
 
+## Set up Symfony 8.2 and the scoped client
 
-## Setup
-      
-```
-symfony new otp-symfony --webapp
-cd otp-symfony
-composer require symfony/http-client
-```
+Symfony 8.2 needs PHP 8.4.1 or newer.
 
-
-## Service Configuration
-      
 ```bash
-# .env
-SM_API_KEY=sm_live_xxxxxxxxxxxxxxxx
-SM_BASE_URL=https://api.startmessaging.com
+composer create-project symfony/skeleton:"8.2.*" otp-login
+cd otp-login
+composer require symfony/security-bundle symfony/twig-bundle symfony/http-client \
+  symfony/rate-limiter symfony/uid symfony/monolog-bundle
+composer require --dev symfony/test-pack
 ```
 
-      
+Add two lines to `.env`, and put the real key in `.env.local`, which git ignores:
+
 ```bash
-# config/services.yaml
-services:
-  App\\Service\\StartMessagingService:
-    arguments:
-      $apiKey: '%env(SM_API_KEY)%'
-      $baseUrl: '%env(SM_BASE_URL)%'
+STARTMESSAGING_BASE_URL=https://api.startmessaging.com
+STARTMESSAGING_API_KEY=
 ```
 
+The key comes from a [StartMessaging account](https://app.startmessaging.com/register) that has finished mobile verification and KYC; before that a send answers `403 FORBIDDEN`. An OTP costs ₹0.25 when it is delivered. One file configures the client, the limit per IP address, the session and the test setup:
 
-## StartMessagingService
-      
+```yaml
+# config/packages/startmessaging.yaml
+framework:
+    http_client:
+        scoped_clients:
+            startmessaging.client:
+                base_uri: '%env(STARTMESSAGING_BASE_URL)%'
+                headers: { X-API-Key: '%env(STARTMESSAGING_API_KEY)%' }
+                timeout: 10
+                retry_failed: # for the send; the verify switches it off
+                    max_retries: 2
+                    http_codes: { 0: [POST], 409: [POST], 500: [POST], 502: [POST], 503: [POST], 504: [POST] }
+    rate_limiter:
+        otp_send: { policy: sliding_window, limit: 20, interval: '1 hour' }
+    session:
+        cookie_lifetime: 604800 # 7 days
+        gc_maxlifetime: 604800
+
+when@test:
+    services:
+        App\Tests\FakeApi: ~
+    framework:
+        http_client: { mock_response_factory: App\Tests\FakeApi }
+```
+
+The list under `http_codes` matters. By default Symfony does not repeat a `POST` after a lost connection or a 500, which is the case we want covered for the send. The send is safe to repeat because it carries an idempotency key.
+
+## Step 1: Write the service and its exception
+
 ```php
 <?php
-// src/Service/StartMessagingService.php
-namespace App\\Service;
+// src/Otp/StartMessaging.php
+namespace App\Otp;
 
-use Symfony\\Contracts\\HttpClient\\HttpClientInterface;
-use Symfony\\Component\\Uid\\Uuid;
+use Symfony\Component\DependencyInjection\Attribute\Target;
+use Symfony\Contracts\HttpClient\Exception\ExceptionInterface;
+use Symfony\Contracts\HttpClient\HttpClientInterface;
 
-class StartMessagingService
+final class StartMessaging
 {
     public function __construct(
-        private HttpClientInterface $client,
-        private string $apiKey,
-        private string $baseUrl,
-    ) {}
-
-    public function sendOtp(string $phoneNumber): array
-    {
-        // Your backend generates the code; StartMessaging delivers and verifies it.
-        $otp = (string) random_int(100000, 999999);
-
-        $r = $this->client->request('POST', $this->baseUrl.'/otp/send', [
-            'headers' => ['X-API-Key' => $this->apiKey, 'Content-Type' => 'application/json'],
-            'json' => [
-                'phoneNumber' => $phoneNumber,
-                'variables' => ['otp' => $otp],
-                'idempotencyKey' => Uuid::v4()->toRfc4122(),
-            ],
-            'timeout' => 10,
-        ]);
-        // ['otpRequestId' => ..., 'messageId' => ..., 'status' => 'queued']
-        return $r->toArray()['data'];
+        #[Target('startmessaging.client')] private HttpClientInterface $api,
+    ) {
     }
 
-    public function verifyOtp(string $requestId, string $otpCode): bool
+    /** Texts a platform-generated code. Returns requestId, expiresAt and more. One key never texts twice. */
+    public function send(string $phone, string $key): array
     {
-        $r = $this->client->request('POST', $this->baseUrl.'/otp/verify', [
-            'headers' => ['X-API-Key' => $this->apiKey, 'Content-Type' => 'application/json'],
-            'json' => ['requestId' => $requestId, 'otpCode' => $otpCode],
+        return $this->post('/otp/send', [
+            'json' => ['phoneNumber' => $phone],
+            'headers' => ['X-Idempotency-Key' => $key],
         ]);
-        if ($r->getStatusCode() !== 200) return false;
-        return ($r->toArray(false)['data']['verified'] ?? false) === true;
+    }
+
+    /** Returns the proven number. Never repeated: each call uses up one of 3 tries. */
+    public function verify(string $requestId, string $code): string
+    {
+        return $this->post('/otp/verify', [
+            'json' => ['requestId' => $requestId, 'otpCode' => $code],
+            'max_retries' => 0,
+        ])['phoneNumber'];
+    }
+
+    private function post(string $path, array $options): array
+    {
+        try {
+            $response = $this->api->request('POST', $path, $options);
+            $status = $response->getStatusCode();
+            $answer = $response->toArray(false);
+        } catch (ExceptionInterface $e) {
+            throw new OtpException('NO_ANSWER', previous: $e);
+        }
+        if ($status < 300 && isset($answer['data'])) {
+            return $answer['data'];
+        }
+        $error = $answer['error'] ?? [];
+        throw new OtpException($error['code'] ?? 'UNEXPECTED_RESPONSE', $status, $error['details']['attemptsLeft'] ?? 0);
     }
 }
 ```
 
+`max_retries: 0` switches the repeats off for the verify. We removed that line and dropped the first answer to a right code: Symfony asked again, the API replied that the code was already used, and a visitor with the right code was turned away. An answer to a right code that gets lost still costs that code, and the visitor has to ask for a new one.
 
-## Auth Controller
-      
 ```php
 <?php
-// src/Controller/AuthController.php
-namespace App\\Controller;
+// src/Otp/OtpException.php
+namespace App\Otp;
 
-use App\\Service\\StartMessagingService;
-use Symfony\\Bundle\\FrameworkBundle\\Controller\\AbstractController;
-use Symfony\\Component\\HttpFoundation\\Request;
-use Symfony\\Component\\HttpFoundation\\Response;
-use Symfony\\Component\\Routing\\Attribute\\Route;
-
-class AuthController extends AbstractController
+final class OtpException extends \RuntimeException
 {
-    #[Route('/auth/send-otp', methods: ['POST'])]
-    public function send(Request $request, StartMessagingService $sm): Response
-    {
-        $phone = $request->getPayload()->getString('phoneNumber');
-        $data = $sm->sendOtp($phone);
-        $request->getSession()->set('otp_req', $data['otpRequestId']);
-        return $this->json(['status' => $data['status']]);
+    private const FINISHED = [
+        'OTP_INVALID' => 'No tries left. Ask for a new code.', // only when attemptsLeft is 0
+        'OTP_ATTEMPTS_EXCEEDED' => 'No tries left. Ask for a new code.',
+        'OTP_EXPIRED' => 'That code has expired. Ask for a new one.',
+        'OTP_ALREADY_VERIFIED' => 'That code was already used. Ask for a new one.',
+        'NOT_FOUND' => 'That code no longer works. Ask for a new one.',
+    ];
+
+    public function __construct(
+        public readonly string $reason, // error.code from the API: branch on this
+        public readonly int $status = 0, // 0 when no answer arrived
+        public readonly int $attemptsLeft = 0,
+        ?\Throwable $previous = null,
+    ) {
+        parent::__construct("$reason (HTTP $status)", previous: $previous);
     }
 
-    #[Route('/auth/verify-otp', methods: ['POST'])]
-    public function verify(Request $request, StartMessagingService $sm): Response
+    /** True when this code can never work again. */
+    public function isFinal(): bool
     {
-        $code = $request->getPayload()->getString('otpCode');
-        $rid = $request->getSession()->get('otp_req');
-        if (!$rid) return $this->json(['error' => 'no active otp'], 400);
-        $ok = $sm->verifyOtp($rid, $code);
-        if (!$ok) return $this->json(['error' => 'invalid'], 401);
-        $request->getSession()->remove('otp_req');
-        $request->getSession()->set('userPhone', 'verified');
-        return $this->json(['verified' => true]);
+        return 0 === $this->attemptsLeft && isset(self::FINISHED[$this->reason]);
+    }
+
+    /** What the visitor may read. Key, KYC, balance and network trouble stay vague. */
+    public function forVisitor(): string
+    {
+        return match (true) {
+            $this->attemptsLeft > 0 => "That code is not right. Tries left: $this->attemptsLeft.",
+            $this->isFinal() => self::FINISHED[$this->reason],
+            'RATE_LIMIT_EXCEEDED' === $this->reason && 400 === $this->status => 'Too many codes to this number. Wait 5 minutes.',
+            default => 'We could not do that just now. Try again in a minute.',
+        };
     }
 }
 ```
 
+The [SMS OTP API reference](/docs/sms/send-sms) lists all the error codes.
 
-## Form Types
+## Step 2: Send the code from a controller
 
-Use `Symfony\Component\Validator\Constraints` to enforce
-        E.164 phone shape and 4–6 digit OTP shape on incoming requests.
+```php
+<?php
+// src/Controller/LoginController.php
+namespace App\Controller;
 
+use App\Otp\OtpException;
+use App\Otp\StartMessaging;
+use Psr\Log\LoggerInterface;
+use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpKernel\Attribute\RateLimit;
+use Symfony\Component\RateLimiter\Exception\RateLimitExceededException;
+use Symfony\Component\Routing\Attribute\Route;
+use Symfony\Component\Security\Http\Attribute\IsCsrfTokenValid;
+use Symfony\Component\Security\Http\Authentication\AuthenticationUtils;
+use Symfony\Component\Uid\Uuid;
 
-## FAQ
+final class LoginController extends AbstractController
+{
+    #[Route('/login', name: 'login', methods: 'GET')]
+    public function form(Request $request, AuthenticationUtils $auth): Response
+    {
+        if ($this->getUser()) {
+            return $this->redirectToRoute('account');
+        }
+        $change = $request->query->has('change');
+        $session = $request->getSession();
+        // The key of the next OTP. It stays until a send works, so a reload or a second press cannot text twice.
+        $attempt = $session->get('otp.attempt');
+        if (!$attempt || time() - $attempt['at'] > 300) {
+            $session->set('otp.attempt', $attempt = ['id' => (string) Uuid::v4(), 'at' => time()]);
+        }
 
-Same flow in PHP/Laravel? See 
-        [our Laravel guide](/blog/send-otp-php-laravel).
+        return $this->render('login.html.twig', [
+            'pending' => $change ? null : $session->get('otp.pending'),
+            'attempt' => $attempt['id'],
+            'error' => $auth->getLastAuthenticationError(),
+        ]);
+    }
 
-## Related reading
+    #[Route('/login/send', name: 'login_send', methods: 'POST')]
+    #[IsCsrfTokenValid('authenticate')]
+    #[RateLimit('otp_send')]
+    public function send(
+        Request $request,
+        StartMessaging $otp,
+        LoggerInterface $logger,
+        ?RateLimitExceededException $tooMany = null,
+    ): Response {
+        if ($tooMany) {
+            return $this->back('Too many codes from your network. Try again in an hour.');
+        }
+        $session = $request->getSession();
+        $form = $request->getPayload();
+        $attempt = $form->getString('attempt');
+        $phone = self::indianMobile($form->getString('phone'));
+        if (!$phone || !Uuid::isValid($attempt)) {
+            return $this->back('Enter a 10-digit Indian mobile number.');
+        }
 
-- [How to Send OTP with CodeIgniter 4 (2026)](/blog/send-otp-codeigniter)
-- [How to Send OTP with WordPress (2026)](/blog/send-otp-wordpress)
+        $last = $session->get('otp.pending');
+        if ($last && $last['attempt'] === $attempt) {
+            return $this->redirectToRoute('login'); // the second tap on one form
+        }
+        if ($last && $last['phone'] === $phone && time() - $last['sentAt'] < 30) {
+            return $this->back('Wait 30 seconds before asking for another code.');
+        }
+
+        try {
+            $sent = $otp->send($phone, "$attempt:$phone");
+            if (strtotime($sent['expiresAt'] ?? 'tomorrow') < time()) {
+                // A key kept from a lost answer can replay a code that has expired since.
+                $sent = $otp->send($phone, (string) Uuid::v4());
+            }
+        } catch (OtpException $e) {
+            $logger->error('OTP send failed: '.$e->getMessage());
+
+            return $this->back($e->forVisitor());
+        }
+        $session->set('otp.pending', compact('phone', 'attempt') + ['requestId' => $sent['requestId'], 'sentAt' => time()]);
+        $session->remove('otp.attempt'); // the next OTP gets a key of its own
+
+        return $this->redirectToRoute('login');
+    }
+
+    #[Route('/login/verify', name: 'login_verify', methods: 'POST')]
+    public function verify(): never
+    {
+        throw new \LogicException('PhoneAuthenticator answers this route.');
+    }
+
+    #[Route('/account', name: 'account')]
+    public function account(): Response
+    {
+        return $this->render('account.html.twig');
+    }
+
+    /** Drops spaces and dashes but keeps a +, so a foreign number cannot pass as an Indian one. */
+    private static function indianMobile(string $typed): ?string
+    {
+        $typed = preg_replace('/[\s-]/', '', $typed);
+
+        return preg_match('/^(?:\+91|91|0)?([6-9]\d{9})$/D', $typed, $m) ? "+91$m[1]" : null;
+    }
+
+    private function back(string $error): Response
+    {
+        $this->addFlash('error', $error);
+
+        return $this->redirectToRoute('login');
+    }
+}
+```
+
+`#[RateLimit]` counts by client IP address, HTTP method and path unless you give it another key. Since 8.2 the controller can receive the `RateLimitExceededException` as an argument and show a friendly message in place of a bare 429 page. This limit stops a script that walks through many numbers. Many addresses that text one number meet the API's own limit: 3 OTPs to it in 5 minutes.
+
+`#[IsCsrfTokenValid]` reads the field `_token` by default. With another field name every form answers "Invalid CSRF token", which is easy to blame on the wrong thing.
+
+Now the form:
+
+```twig
+{# templates/login.html.twig #}
+<!doctype html>
+<meta name="viewport" content="width=device-width">
+<title>Log in</title>
+<h1>Log in</h1>
+{% for message in app.flashes('error') %}<p role="alert">{{ message }}</p>{% endfor %}
+{% if error %}<p role="alert">{{ error.messageKey }}</p>{% endif %}
+
+{% if pending %}
+  <form method="post" action="{{ path('login_verify') }}">
+    <input type="hidden" name="_token" value="{{ csrf_token('authenticate') }}">
+    <input type="hidden" name="attempt" value="{{ pending.attempt }}">
+    <label>Code sent to {{ pending.phone }}
+      <input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required autofocus>
+    </label>
+    <button>Verify</button>
+  </form>
+  <a href="{{ path('login', { change: 1 }) }}">Use another number or resend</a>
+{% else %}
+  <form method="post" action="{{ path('login_send') }}">
+    <input type="hidden" name="_token" value="{{ csrf_token('authenticate') }}">
+    <input type="hidden" name="attempt" value="{{ attempt }}">
+    <label>Mobile number <input name="phone" type="tel" autocomplete="tel" required autofocus></label>
+    <button>Send code</button>
+  </form>
+{% endif %}
+<script>
+  // Only the first tap counts: a second one, even a late one, would post a used code.
+  for (const form of document.forms) {
+    let sent = false;
+    form.addEventListener("submit", (event) => {
+      if (sent) event.preventDefault();
+      sent = true;
+    });
+    addEventListener("pageshow", () => { sent = false; }); // the Back button brings the page back as it was
+  }
+</script>
+```
+
+`attempt` stays the same until a send works and is part of the idempotency key, so two taps, or a reload and a second try, cost one SMS. The script stops a second tap on Verify before it leaves.
+
+## Step 3: Log in with a custom authenticator
+
+```php
+<?php
+// src/Security/PhoneAuthenticator.php
+namespace App\Security;
+
+use App\Otp\OtpException;
+use App\Otp\StartMessaging;
+use Psr\Cache\CacheItemPoolInterface;
+use Psr\Log\LoggerInterface;
+use Symfony\Component\HttpFoundation\RedirectResponse;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpFoundation\Session\SessionInterface;
+use Symfony\Component\Routing\Generator\UrlGeneratorInterface;
+use Symfony\Component\Security\Core\Authentication\Token\TokenInterface;
+use Symfony\Component\Security\Core\Exception\CustomUserMessageAuthenticationException;
+use Symfony\Component\Security\Core\Exception\InvalidCsrfTokenException;
+use Symfony\Component\Security\Csrf\CsrfToken;
+use Symfony\Component\Security\Csrf\CsrfTokenManagerInterface;
+use Symfony\Component\Security\Http\Authenticator\AbstractLoginFormAuthenticator;
+use Symfony\Component\Security\Http\Authenticator\Passport\Badge\UserBadge;
+use Symfony\Component\Security\Http\Authenticator\Passport\Passport;
+use Symfony\Component\Security\Http\Authenticator\Passport\SelfValidatingPassport;
+use Symfony\Component\Security\Http\Util\TargetPathTrait;
+
+final class PhoneAuthenticator extends AbstractLoginFormAuthenticator
+{
+    use TargetPathTrait;
+
+    public function __construct(
+        private StartMessaging $otp,
+        private CsrfTokenManagerInterface $csrf,
+        private UrlGeneratorInterface $urls,
+        private CacheItemPoolInterface $cache,
+        private LoggerInterface $logger,
+    ) {
+    }
+
+    public function supports(Request $request): bool
+    {
+        return 'login_verify' === $request->attributes->get('_route');
+    }
+
+    public function authenticate(Request $request): Passport
+    {
+        // Not a CsrfTokenBadge: badges are read after this method, when the try is already spent.
+        $form = $request->getPayload();
+        if (!$this->csrf->isTokenValid(new CsrfToken('authenticate', $form->getString('_token')))) {
+            throw new InvalidCsrfTokenException();
+        }
+        $code = trim($form->getString('code'));
+        if (!preg_match('/^\d{6}$/D', $code)) {
+            throw new CustomUserMessageAuthenticationException('Enter the 6 digits from the SMS.');
+        }
+        $session = $request->getSession(); // file sessions make a second tap wait here for the first
+        $tap = 'otp.tap.'.hash('sha256', $form->getString('attempt').$code);
+        if (!$phone = $this->cache->getItem($tap)->get()) {
+            $phone = $this->verify($session, $code, $tap);
+            $this->cache->save($this->cache->getItem($tap)->set($phone)->expiresAfter(10)); // for a second tap
+        }
+        $session->remove('otp.pending');
+
+        return new SelfValidatingPassport(new UserBadge($phone)); // the number the API proved
+    }
+
+    private function verify(SessionInterface $session, string $code, string $tap): string
+    {
+        if (!$pending = $session->get('otp.pending')) {
+            throw new CustomUserMessageAuthenticationException('Ask for a code first.');
+        }
+        try {
+            return $this->otp->verify($pending['requestId'], $code);
+        } catch (OtpException $e) {
+            if ($phone = $this->cache->getItem($tap)->get()) {
+                return $phone; // two taps at once, and the other one was first
+            }
+            $this->logger->info('Phone login failed: '.$e->getMessage());
+            if ($e->isFinal()) {
+                $session->remove('otp.pending');
+            }
+            throw new CustomUserMessageAuthenticationException($e->forVisitor());
+        }
+    }
+
+    public function onAuthenticationSuccess(Request $request, TokenInterface $token, string $firewallName): Response
+    {
+        $wanted = $this->getTargetPath($request->getSession(), $firewallName);
+
+        return new RedirectResponse($wanted ?? $this->urls->generate('account'));
+    }
+
+    protected function getLoginUrl(Request $request): string
+    {
+        return $this->urls->generate('login');
+    }
+}
+```
+
+Three decisions here deserve a closer look.
+
+**The CSRF token is checked by hand.** The [Symfony guide](https://symfony.com/doc/current/security/custom_authenticator.html) adds a `CsrfTokenBadge` to the passport (read on 25 December 2026). Symfony checks badges after `authenticate()` returns, and our API call sits inside that method. We tried the badge with a right code sent from another subdomain: the login was refused, but the code had been used up. Checked first, the same request changes nothing.
+
+**The passport is built from the answer.** `$phone` is the number the API proved. A phone field added to the verify form is never read; we tried that too.
+
+**A second tap gets the answer of the first.** With JavaScript off, a browser sends both taps and shows only the second answer. By then the first has moved the session to a new id, so the second starts an empty session, and its cookie replaces the login. In Chromium, 16 of 24 such double taps ended signed out. That is why the answer waits in `cache.app` for 10 seconds, under the form's `attempt` and the code, and with it all 24 ended signed in. A tap that the network holds back for longer is still refused, and that refusal does replace the session cookie.
+
+The user class and its provider are short, because the phone number is the identity:
+
+```php
+<?php
+// src/Security/PhoneUser.php
+namespace App\Security;
+
+use Symfony\Component\Security\Core\User\UserInterface;
+
+final readonly class PhoneUser implements UserInterface
+{
+    public function __construct(private string $phone)
+    {
+    }
+
+    public function getUserIdentifier(): string
+    {
+        return $this->phone;
+    }
+
+    public function getRoles(): array
+    {
+        return ['ROLE_USER'];
+    }
+}
+```
+
+```php
+<?php
+// src/Security/PhoneUserProvider.php
+namespace App\Security;
+
+use Symfony\Component\Security\Core\User\UserInterface;
+use Symfony\Component\Security\Core\User\UserProviderInterface;
+
+/** @implements UserProviderInterface<PhoneUser> */
+final class PhoneUserProvider implements UserProviderInterface
+{
+    /** Only ever called with a proven number. With a database: find or create the row here. */
+    public function loadUserByIdentifier(string $identifier): PhoneUser
+    {
+        return new PhoneUser($identifier);
+    }
+
+    public function refreshUser(UserInterface $user): PhoneUser
+    {
+        return $this->loadUserByIdentifier($user->getUserIdentifier());
+    }
+
+    public function supportsClass(string $class): bool
+    {
+        return PhoneUser::class === $class;
+    }
+}
+```
+
+If you use Doctrine, find or create the row in `loadUserByIdentifier`. It runs only once a code has been accepted, so nobody can fill the table with numbers they do not own.
+
+## Step 4: Connect the firewall
+
+```yaml
+# config/packages/security.yaml
+security:
+    providers:
+        phone: { id: App\Security\PhoneUserProvider }
+
+    firewalls:
+        dev:
+            pattern: ^/(_profiler(/|$)|(_wdt|assets|build)/)
+            security: false
+        main:
+            lazy: true
+            provider: phone
+            custom_authenticators: [App\Security\PhoneAuthenticator]
+            logout: { path: /logout, target: /login, enable_csrf: true }
+
+    access_control:
+        - { path: ^/account, roles: ROLE_USER }
+```
+
+That is all the firewall needs. Symfony gives the session a new id at login, sends visitors who open `/account` to the login page and back, and destroys the session at logout. In our tests the old id and a cookie copied before logout both led back to the login page. The page itself:
+
+```twig
+{# templates/account.html.twig #}
+<!doctype html>
+<title>Account</title>
+<p>Signed in as {{ app.user.userIdentifier }}</p>
+<form method="post" action="{{ logout_path() }}"><button>Log out</button></form>
+```
+
+## Step 5: Test it with a fake API
+
+`mock_response_factory` in the config replaces only the network. The scoped client, its headers and the retries stay real, so the tests can prove what gets repeated.
+
+```php
+<?php
+// tests/FakeApi.php
+namespace App\Tests;
+
+use Symfony\Component\HttpClient\Response\JsonMockResponse;
+use Symfony\Component\HttpClient\Response\MockResponse;
+
+/** Stands in for the API: returns the next queued answer and records the call. */
+final class FakeApi
+{
+    public static array $answers = []; // static, because the test client reboots the kernel
+    public static array $calls = [];
+
+    public function __invoke(string $method, string $url, array $options): MockResponse
+    {
+        self::$calls[] = parse_url($url, \PHP_URL_PATH).' '.($options['normalized_headers']['x-idempotency-key'][0] ?? '');
+
+        return array_shift(self::$answers) ?? new MockResponse('', ['error' => 'no answer queued']);
+    }
+
+    public static function sent(): MockResponse
+    {
+        return new JsonMockResponse(['data' => ['requestId' => '98ed10e6-4314-4802-b64a-c63d06db6bef']], ['http_code' => 201]);
+    }
+
+    public static function verified(string $phone): MockResponse
+    {
+        return new JsonMockResponse(['data' => ['verified' => true, 'phoneNumber' => $phone]]);
+    }
+
+    public static function refused(int $status, string $code, array $details = []): MockResponse
+    {
+        return new JsonMockResponse(['error' => ['code' => $code, 'details' => $details]], ['http_code' => $status]);
+    }
+}
+```
+
+```php
+<?php
+// tests/LoginTest.php
+namespace App\Tests;
+
+use Symfony\Bundle\FrameworkBundle\KernelBrowser;
+use Symfony\Bundle\FrameworkBundle\Test\WebTestCase;
+use Symfony\Component\HttpClient\Response\MockResponse;
+
+final class LoginTest extends WebTestCase
+{
+    private const PHONE = '+919876543210';
+    private KernelBrowser $browser;
+
+    protected function setUp(): void
+    {
+        FakeApi::$answers = FakeApi::$calls = [];
+        $this->browser = self::createClient(server: ['HTTP_SEC_FETCH_SITE' => 'same-origin']);
+        $this->browser->followRedirects();
+        self::getContainer()->get('cache.rate_limiter')->clear(); // each test starts at zero
+    }
+
+    private function send(string $phone = '98765 43210'): void
+    {
+        $this->browser->request('GET', '/login');
+        $this->browser->submitForm('Send code', ['phone' => $phone]);
+    }
+
+    private function verify(string $code): void
+    {
+        $this->browser->submitForm('Verify', ['code' => $code]);
+    }
+
+    public function testRightCodeLogsInTheProvenNumberUnderANewSessionId(): void
+    {
+        FakeApi::$answers = [FakeApi::sent(), FakeApi::verified(self::PHONE)];
+        $this->browser->request('GET', '/account'); // sends us to the login page
+        $this->send();
+        $before = $this->browser->getCookieJar()->get('MOCKSESSID')->getValue();
+        $this->verify('482913');
+
+        self::assertRouteSame('account');
+        self::assertSelectorTextContains('p', self::PHONE);
+        self::assertNotSame($before, $this->browser->getCookieJar()->get('MOCKSESSID')->getValue());
+    }
+
+    public function testWrongCodeKeepsTheLoginAndAnExpiredOneEndsIt(): void
+    {
+        FakeApi::$answers = [
+            FakeApi::sent(),
+            FakeApi::refused(400, 'OTP_INVALID', ['attemptsLeft' => 2]),
+            FakeApi::refused(410, 'OTP_EXPIRED'),
+        ];
+        $this->send();
+        $this->verify('000000');
+        self::assertSelectorTextContains('[role=alert]', 'Tries left: 2');
+        $this->verify('482913');
+        self::assertSelectorTextContains('[role=alert]', 'has expired');
+        self::assertSelectorNotExists('[name=code]');
+    }
+
+    public function testLostSendIsRepeatedWithOneKeyButALostVerifyIsNot(): void
+    {
+        $lost = fn () => new MockResponse('', ['error' => 'connection lost']);
+        FakeApi::$answers = [$lost(), FakeApi::sent(), $lost()];
+        $this->send();
+        $this->verify('482913');
+
+        self::assertCount(3, FakeApi::$calls);
+        self::assertSame(FakeApi::$calls[0], FakeApi::$calls[1]);
+        self::assertStringEndsWith(':'.self::PHONE, FakeApi::$calls[0]);
+        self::assertSelectorExists('[name=code]');
+    }
+
+    public function testTheSecondOfTwoTapsOnVerifyIsLoggedInToo(): void
+    {
+        FakeApi::$answers = [FakeApi::sent(), FakeApi::verified(self::PHONE)];
+        $this->send();
+        $form = $this->browser->getCrawler()->selectButton('Verify')->form(['code' => '482913']);
+        $before = $this->browser->getCookieJar()->get('MOCKSESSID');
+        $this->browser->submit($form);
+        $this->browser->getCookieJar()->set($before); // the second tap left with the old cookie
+        $this->browser->submit($form);
+
+        self::assertRouteSame('account');
+        self::assertCount(2, FakeApi::$calls);
+    }
+
+    public function testAPostFromAnotherSiteUsesUpNoTry(): void
+    {
+        FakeApi::$answers = [FakeApi::sent()];
+        $this->send();
+        $this->browser->setServerParameter('HTTP_SEC_FETCH_SITE', 'cross-site');
+        $this->verify('482913');
+
+        self::assertCount(1, FakeApi::$calls);
+        self::assertSelectorTextContains('[role=alert]', 'Invalid CSRF token');
+    }
+
+    public function testForeignNumberIsRefusedBeforeAnyCall(): void
+    {
+        $this->send('+65 8123 4567');
+        self::assertSelectorTextContains('[role=alert]', '10-digit Indian mobile');
+        self::assertSame([], FakeApi::$calls);
+    }
+}
+```
+
+Run `php bin/phpunit --testdox`:
+
+```text
+Login (App\Tests\Login)
+ ✔ Right code logs in the proven number under a new session id
+ ✔ Wrong code keeps the login and an expired one ends it
+ ✔ Lost send is repeated with one key but a lost verify is not
+ ✔ The second of two taps on verify is logged in too
+ ✔ A post from another site uses up no try
+ ✔ Foreign number is refused before any call
+
+OK (6 tests, 21 assertions)
+```
+
+**What was run.** On 25 December 2026, with Symfony 8.2 on PHP 8.5.8: these tests, then the app in the `prod` environment on PHP's built-in server with 4 workers. It talked to a local stand-in for the API that answers in the documented shapes. We tried right, wrong and expired codes, all 3 tries, a fourth send to one number, another phone number at verify, made-up session cookies, a cross-site post, an empty wallet, a `429`, a `500` and dropped connections. The login also ran in headless Chromium with JavaScript on and off: a reload during a send, a second press after three lost answers, and double taps with and without 240 ms of network delay. The live API was not called, and nginx with PHP-FPM was not tested.
+
+## Problems you will hit, and what production needs
+
+The first row is the one to check before launch.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| After 20 codes nobody can log in for an hour, or the session cookie is not `Secure` | Behind a proxy, every visitor has the proxy's address and the app sees plain HTTP | Set `SYMFONY_TRUSTED_PROXIES` to the proxy's address and `SYMFONY_TRUSTED_HEADERS=x-forwarded-for,x-forwarded-proto` |
+| `Environment variable not found: "STARTMESSAGING_BASE_URL"` only in tests | The test environment does not read `.env.local` | Keep both names in `.env`, with an empty key |
+| Queued answers vanish between two requests in a test | The test client restarts the kernel for each request | Keep the queue in a static property, as above |
+| "Too many codes to this number" | 3 OTPs to one number in 5 minutes | Wait, or test with a second number |
+
+With more than one server, the sessions and `cache.app`, which also feeds the rate limiter, need a shared store. We ran the same checks with both in Valkey 9.1, a Redis-compatible server:
+
+```yaml
+when@prod:
+    framework:
+        session: { handler_id: '%env(REDIS_URL)%' }
+        cache: { app: cache.adapter.redis, default_redis_provider: '%env(REDIS_URL)%' }
+```
+
+Failed sends are logged at `error` level with the API's code, such as `INSUFFICIENT_BALANCE`, while the visitor reads a general message. Send that log somewhere you will see it. The [OTP rate limiting guide](/blog/otp-rate-limiting-guide) helps you choose the number for your traffic.
+
+## Frequently Asked Questions
+
+**Q: Can I use this next to a password login?**
+
+A: Yes. Add `form_login` to the same firewall and keep `custom_authenticators`. Each authenticator answers only its own route. Set `entry_point` to say which login page a visitor is sent to.
+
+**Q: Should I turn on `login_throttling`?**
+
+A: It is not needed for the code, because the API ends each one after 3 tries. The limit that saves money is the one on sending.
+
+**Q: Does it work on Symfony 7.4?**
+
+A: Not unchanged. The controller uses `#[RateLimit]` with the exception as an argument, which is new in 8.2. On an older version, inject the limiter's factory and call `consume()` yourself.
+
+**Q: Why not generate the code in PHP?**
+
+A: You would then have to store it, expire it, count the tries and compare it safely under parallel requests. Leave `variables` out of the send and the platform does all four.
+
+---
+
+Next, connect the provider to your user table, set the trusted proxies and move the sessions to a shared store. The [Laravel and plain PHP tutorial](/blog/send-otp-php-laravel) does the same login with Laravel's tools, and there is a shorter sample for [CodeIgniter 4](/blog/send-otp-any-framework#codeigniter-4). For the API in more depth, read the [Node.js guide](/blog/send-otp-nodejs); why you need no [DLT registration of your own](/dlt-free-otp) is explained separately.

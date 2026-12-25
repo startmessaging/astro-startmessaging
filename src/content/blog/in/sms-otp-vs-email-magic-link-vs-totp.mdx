@@ -1,198 +1,255 @@
 ---
-title: "SMS OTP vs Email Magic Link vs TOTP: Authentication Guide 2026"
-description: "Compare SMS OTP, Email Magic Links, and TOTP authenticator apps for 2026. Learn delivery latency, security trade-offs, UX friction, and Indian market norms."
+title: "SMS OTP vs Email Magic Link vs TOTP: Authentication Guide 2027"
+description: "SMS OTP vs email magic link vs TOTP for Indian apps in 2027: reach, phishing risk, cost per login, what RFC 6238 and NIST SP 800-63B say, and a decision table."
 publishedAt: "2026-07-04"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: "comparisons"
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "sms otp vs email magic link vs totp"
-  - "otp vs magic link security comparison"
-  - "totp authenticator vs sms otp india"
-  - "authentication methods comparison 2026"
-  - "best auth method for mobile apps india"
-  - "sms verification vs email magic link ux"
+  - "otp vs magic link"
+  - "totp vs sms otp"
+  - "magic link vs otp security"
+  - "email magic link login"
+  - "authenticator app vs sms otp india"
+  - "authentication methods comparison"
+  - "best login method for apps in india"
 relatedSlugs:
   - "is-otp-secure-strengths-weaknesses"
   - "passkeys-india-sms-otp-developer-guide-2026"
   - "what-is-totp"
   - "what-is-hotp"
-  - "silent-authentication-vs-otp-india"
-image: "/blog/images/sms-otp-vs-email-magic-link-vs-totp.webp"
 featured: false
+summary: "SMS OTP proves a phone number and needs nothing installed, at ₹0.25 per delivered code. An email magic link costs about a paisa and is only as safe as the mailbox. TOTP costs nothing per code and avoids SIM swap, but needs setup and recovery codes. NIST restricts SMS, rejects email and accepts TOTP; none is phishing-resistant."
 ---
 
-When Kabir, VP of Engineering at a fast-growing Indian wealthtech platform ("RupeeWise"), reviewed login drop-off metrics across their mobile and web applications, he faced an architectural debate. During user onboarding, 18% of new users abandoned the signup funnel when asked to install a TOTP authenticator app (like Google Authenticator or Authy). Seeking a lower-friction alternative, his frontend team proposed switching entirely to Email Magic Links. However, when tested with mobile app users in Tier-2 and Tier-3 Indian cities, magic links caused deep-linking failures, email spam folder delays, and mobile browser context switching. Evaluating **sms otp vs email magic link vs totp** security, conversion UX, and operational costs reveals why SMS OTP remains the default authentication mechanism for consumer applications in India, and how hybrid multi-factor authentication strategies balance security with user experience.
+Pick SMS OTP when you must prove a phone number or reach any Indian mobile number with nothing to install, an email magic link for low-risk web sign-in where cost per login matters most, and TOTP as a second factor for people who log in often. None of the three resists phishing.
 
-This guide provides a comprehensive comparison of SMS OTP, Email Magic Links, and Time-based One-Time Password (TOTP) authenticators. We analyze security vulnerabilities, delivery latency, user friction, implementation complexity in Node.js, and Indian regulatory expectations under RBI and SEBI guidelines.
+This SMS OTP vs email magic link vs TOTP comparison is for developers choosing a login or second-factor method for an app with Indian users. The standards claims come from RFC 6238, NIST SP 800-63B and the RBI's 2025 authentication directions, each read on 24 or 25 December 2026, and the costs are worked out from published prices. The SMS column uses the StartMessaging [OTP API](/otp-api): ₹0.25 per delivered OTP, to Indian mobile numbers only.
 
----
+## SMS OTP vs email magic link vs TOTP at a glance
 
-## Technical Overview of the Three Authentication Mechanisms
+No method wins every row: SMS OTP needs nothing installed and has the highest cost per login, the magic link is cheapest and weakest, and TOTP is free per code but needs setup.
 
-Understanding the mechanics of each authentication factor helps engineering leads select the right tool for their user demographic.
-
-```
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                              Authentication Mechanism Overview                         │
-├──────────────────────────┬──────────────────────────┬──────────────────────────────────┤
-│ 1. SMS OTP               │ 2. Email Magic Link      │ 3. TOTP Authenticator            │
-│ 6-Digit SMS Code         │ Signed Cryptographic URL │ 6-Digit App-Generated Token      │
-│ Universal reach, zero app│ One-click web login,     │ High security, offline access,   │
-│ download requirement     │ requires email app       │ high initial setup friction      │
-└──────────────────────────┴──────────────────────────┴──────────────────────────────────┘
-```
-
-### 1. SMS OTP (Short Message Service One-Time Password)
-
-SMS OTP delivers a dynamic 4 to 6-digit numeric verification code to the user's mobile phone via cellular carrier networks.
-
-* **User Experience:** Frictionless. Users enter their mobile number, receive a code via SMS, and complete login. Modern iOS and Android operating systems support native SMS Retriever APIs for automatic OTP autofill.
-* **Reach:** 100% of mobile phone users across smartphones and feature phones.
-* **Security Profile:** Protected by carrier networks, but susceptible to SIM swap fraud and carrier SIM-box attacks if not paired with device fingerprinting.
-
-### 2. Email Magic Links
-
-Email Magic Links send a single-use, time-bound cryptographic token URL to the user's email address (e.g., `https://app.rupeewise.in/auth/verify?token=eyJhbGci...`).
-
-* **User Experience:** One-click login on desktop web browsers. However, on mobile devices, users must leave the app, open their email client, tap the link, and handle OS deep-linking back into the mobile app.
-* **Reach:** Requires active email access and smartphone data connectivity.
-* **Security Profile:** Vulnerable to email account compromise, shared mailbox access, and mobile browser link-hijacking.
-
-### 3. TOTP (Time-based One-Time Password)
-
-TOTP generates time-synchronized 6-digit codes on the user's device using algorithm standards (RFC 6238) paired with a shared secret key (`HMAC-SHA1`).
-
-* **User Experience:** Excellent for technical users, but introduces high initial onboarding friction (scanning QR codes, installing 3rd-party apps, saving backup recovery codes).
-* **Reach:** Limited to smartphone users willing to manage authenticator apps.
-* **Security Profile:** Extremely secure against network interception, working completely offline without cellular or email delivery dependency.
-
----
-
-## Technical Comparison Matrix
-
-| Metric / Dimension | SMS OTP | Email Magic Link | TOTP Authenticator App |
+| | SMS OTP | Email magic link | TOTP (authenticator app) |
 |---|---|---|---|
-| **User Onboarding Friction** | **Minimal (Universal 6-digit input)** | Moderate (App switching required) | **High (Requires QR code & app setup)** |
-| **Average Verification Speed** | **2–5 seconds (Sub-3s via StartMessaging)** | 10–60 seconds (SMTP queue dependent)| **Instant (Offline local generation)** |
-| **Reach Across Indian Demographics**| **100% (Smartphones & Feature phones)**| ~75% (Active smartphone email users) | ~15% (Tech-savvy / Enterprise users) |
-| **Phishing / SIM-Swap Risk** | Moderate (Mitigated via SIM-swap APIs)| High (Email account takeover) | **Low (Device-bound shared secret)** |
-| **Mobile App Deep-Linking Friction**| **Zero (Autofills inside active app)** | High (Fails on custom webviews) | Low (Switch apps & paste code) |
-| **RBI / SEBI 2FA Compliance** | **Fully Compliant (Standard AFA)** | Conditionally accepted for web | **Fully Compliant** |
-| **Unit Delivery Cost (India)** | **₹0.25 / OTP (StartMessaging)** | ~₹0.015 / email dispatch | **₹0 (Self-generated on device)** |
+| What it proves | Control of a phone number | Control of a mailbox | Possession of a device that holds a shared secret |
+| What the user needs | Any phone that receives SMS; no data connection | A mailbox they can open while signing in | A smartphone app or hardware token, enrolled beforehand |
+| Setup before first use | None | None | Scan a QR code and save recovery codes |
+| How long the secret lives | 5 minutes on our API; 10 minutes is the ceiling in NIST | You choose; no standard sets it | A new code every 30 seconds by default |
+| Works with no network | No, needs mobile signal | No, needs internet | Yes, the code is computed on the device |
+| Cost per login | ₹0.25 per delivered OTP | About ₹0.009 to ₹0.015 per email | Nothing per code |
+| Phishing-resistant | No | No | No |
+| Main takeover risk | SIM swap, number porting, malware reading SMS | A compromised mailbox | A copied secret; a lost phone locks the user out |
+| NIST SP 800-63B | Allowed, but "restricted" | Not allowed for authentication | Allowed as a single-factor OTP |
+| RBI's 2025 list of example factors | Named ("SMS based OTP") | Not named | Not named as such; "software token" is |
+| Recovery | Operator reissues the SIM | The mail provider's account recovery | Recovery codes or another factor |
+| Users outside India | Not through our API (+91 only) | Yes | Yes |
 
----
+## How was this comparison done?
 
-## Security vs. Conversion UX Trade-Offs in India
+Every rule below is quoted from the document that sets it, and every cost is arithmetic you can redo. The documents:
 
-Selecting an authentication stack requires balancing conversion funnel optimization against fraud risk.
+- **[RFC 6238](https://www.rfc-editor.org/rfc/rfc6238)**, the IETF's TOTP specification from May 2011, with RFC 4226 for the HOTP algorithm underneath it. Read on 24 and 25 December 2026.
+- **[NIST SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html)**, revision 4, read on 24 December 2026. It binds US federal agencies, not Indian companies; it is used here as the most detailed public rulebook for these methods.
+- **The RBI's [Authentication mechanisms for digital payment transactions Directions, 2025](https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=12898)**, issued on 25 September 2025, read on 25 December 2026.
+- **Prices:** our own from the [pricing](/pricing) page; email from the Amazon SES pricing page (`aws.amazon.com/ses/pricing`, read on 25 December 2026), which lists $0.10 per 1,000 emails à la carte and $0.16 per 1,000 on its Essentials plan. Dollar prices are converted at ₹92.8311 per US dollar, the FBIL reference rate for 24 December 2026.
 
-```
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                              Conversion vs Security Spectrum                           │
-├────────────────────────────────────────────────────────────────────────────────────────┤
-│ High Conversion / Low Friction  <──────────────────────────>  High Security / High Friction│
-│           [SMS OTP]                    [Email Magic Link]              [TOTP App]      │
-│  94% Signup Conversion                  78% Conversion                 52% Conversion  │
-└────────────────────────────────────────────────────────────────────────────────────────┘
-```
+There are no conversion or delivery percentages in this post, because we have no measured figures to give.
 
-### Why SMS OTP Dominates Consumer Applications in India
+## SMS OTP: best for proving a phone number
 
-In the Indian market, phone numbers serve as the primary digital identity identifier across UPI payments (Razorpay, PhonePe, Paytm), e-commerce (Flipkart, Amazon India), and government services (Aadhaar, DigiLocker). 
+SMS OTP is the only one of the three that proves the user holds a phone number, and it asks nothing of them beyond owning a phone. Your server generates a random code, an SMS carries it, and the user types it back. If you are new to the mechanism, start with [what an OTP is](/blog/what-is-otp).
 
-1. **Native OS Autofill Integration:** Modern mobile operating systems (Android SMS Retriever API and iOS WebOTP API) extract SMS OTPs automatically. Users complete verification in a single tap without leaving the application context.
-2. **Feature Phone & Rural Access:** Millions of users in Tier-3 cities and rural India rely on feature phones without active mobile data plans. SMS OTP functions over standard GSM voice/text channels where email magic links fail completely.
-3. **Regulatory Standardization:** The [Reserve Bank of India (RBI)](https://rbi.org.in) and [SEBI](https://sebi.gov.in) mandate two-factor authentication (2FA) tied to registered mobile numbers for digital banking, stock trading, and credit disbursals.
+**What the standards say.** NIST section 3.1.3.2 requires a code of "at least six decimal digits", valid for at most 10 minutes and accepted "only once", with a limit on failed attempts. Section 3.2.9 then names SMS and voice as the one restricted authenticator: "the use of the PSTN for out-of-band authentication". A service that uses it must offer at least one alternative that is not restricted and tell users about the risk. Section 3.1.3.3 adds that it should weigh signals such as "device swap, SIM change, number porting" before sending a code.
 
----
+**Price.** ₹0.25 per OTP on StartMessaging, charged when the operator confirms delivery; a failed message is not charged and verifying is free. The only thing added is Razorpay's gateway fee when you top up the wallet.
 
-## Implementation Guide: Multi-Factor Node.js Authentication Architecture
+**Strengths.**
 
-Let's build a Node.js authentication controller demonstrating how to implement primary SMS OTP using [StartMessaging API](/otp-api) paired with optional TOTP validation.
+- Nothing to install or enrol, and it works on a feature phone with no data connection.
+- The code can be filled in with one tap on Android, and iOS offers it above the keyboard when it recognises the message; our guide to [OTP autofill](/blog/otp-autofill-android-ios-sms-retriever) has the details.
+- The API generates, sends and checks the code. A code is valid for 5 minutes, allows 3 tries and works once.
 
-```typescript
-import crypto from 'crypto';
-import 'dotenv/config';
+**Weaknesses.**
 
-const STARTMESSAGING_API_KEY = process.env.STARTMESSAGING_API_KEY!;
-const BASE_URL = 'https://api.startmessaging.com';
+- A [SIM swap](/blog/sim-swap-otp-protection-india) hands the number, and every code sent to it, to someone else.
+- It has the highest cost per login of the three.
+- Delivery depends on mobile operators, and our API sends to Indian numbers only.
+- Every OTP goes out as one fixed message with no app name in it. NIST's usability notes say such messages "should contain contextual information for the user, such as the name of the service being accessed", and a shared route cannot do that.
 
-export class AuthenticationEngine {
-  /**
-   * Primary Authentication: Dispatches an SMS OTP via StartMessaging
-   */
-  static async sendSmsOtp(phoneNumber: string) {
-    // Your backend generates the code; StartMessaging delivers and verifies it
-    const otp = crypto.randomInt(100000, 1000000).toString();
+## Email magic link: best for low-risk web sign-in
 
-    const response = await fetch(`${BASE_URL}/otp/send`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': STARTMESSAGING_API_KEY,
-      },
-      body: JSON.stringify({
-        phoneNumber,
-        variables: { otp },
-      }),
-    });
+A magic link is the cheapest method and the easiest to build, and it is exactly as secure as the user's mailbox. Your server emails a URL that carries a long random token, valid once and for a few minutes; opening it proves control of the mailbox. No RFC or NIST section defines a magic link, so the lifetime and token length are your call. NIST demands rate limiting for any secret shorter than 64 bits, so use a token far longer than that, such as 32 random bytes.
 
-    const payload = await response.json();
-    if (!response.ok) {
-      throw new Error(payload.error?.message || 'SMS OTP dispatch failed.');
-    }
+**What the standards say.** NIST section 3.1.3.1 is blunt: "Email SHALL NOT be used for out-of-band authentication because it may be vulnerable to" access using only a password, interception in transit or at intermediate mail servers, and rerouting attacks. The same section adds that codes sent to validate an email address, or issued for account recovery, "are not authentication processes and not affected by the above prohibition". OWASP ASVS 5.0 requirement 6.3.6 says the same for its highest level: email is not to be used as a single-factor or multi-factor authentication mechanism (read on 24 December 2026).
 
-    // { otpRequestId, messageId, status: 'queued' }
-    // Pass otpRequestId as `requestId` to verifySmsOtp()
-    return payload.data;
-  }
+**Price.** At Amazon SES list prices an email costs $0.0001 to $0.00016, which is ₹0.009 to ₹0.015.
 
-  /**
-   * Verifies SMS OTP code
-   */
-  static async verifySmsOtp(requestId: string, otpCode: string): Promise<boolean> {
-    const response = await fetch(`${BASE_URL}/otp/verify`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': STARTMESSAGING_API_KEY,
-      },
-      body: JSON.stringify({
-        requestId,
-        otpCode,
-      }),
-    });
+**Strengths.**
 
-    const payload = await response.json();
-    return payload.data?.verified === true;
-  }
+- An SMS OTP costs 17 to 27 times as much (₹0.25 against ₹0.009 to ₹0.015), and there is no phone number to collect.
+- It reaches users in any country.
+- On a laptop with the mailbox open in the same browser, sign-in is one click.
+
+**Weaknesses.**
+
+- Whoever gets into the mailbox gets into your app, and a mailbox may be guarded by a password alone, which is the first reason NIST gives.
+- The link can open in a different browser or device from the one that asked for it, such as a mail app's built-in browser on a phone. Decide which session the click signs in, and say so on the page.
+- Delivery time and spam filtering are outside your control.
+- It does not prove a phone number, which a product may need for delivery, support or recovery.
+
+Email works better as the second route than as the only one. When an SMS does not arrive, an emailed code is a reasonable fallback, and [SMS OTP with email fallback](/blog/sms-otp-email-fallback-architecture) covers that design.
+
+## TOTP: best as a second factor for repeat users
+
+TOTP costs nothing per login and does not depend on the mobile network, which makes it the best fit for people who sign in every day. The server and an authenticator app share a secret; each computes a code from that secret and the current time, so nothing is sent. Our explainer on [what TOTP is](/blog/what-is-totp) walks through the algorithm, and [HOTP](/blog/what-is-hotp) is the counter-based version underneath it.
+
+**What the standards say.** RFC 6238 builds TOTP on HMAC-SHA-1, with HMAC-SHA-256 and HMAC-SHA-512 allowed, and says "We RECOMMEND a default time-step size of 30 seconds". For checking a code it recommends "that at most one time step is allowed as the network delay", and it requires that the verifier "MUST NOT accept the second attempt of the OTP after the successful validation". Each user gets a unique random key, and the RFC recommends encrypting the keys on the server. RFC 4226 sets the code at 6 digits or more and the secret at 128 bits at least, with 160 recommended. NIST section 3.1.4 accepts this as a single-factor OTP, without the "restricted" label, and requires a limit on failed attempts because a 6-digit output is under 64 bits.
+
+**Price.** No charge per code. The costs are the enrolment screen, recovery codes and the support work when a phone is lost.
+
+**Strengths.**
+
+- Free per login, and it works in a basement with no signal.
+- No SIM swap, number porting or SMS interception to worry about.
+- Authenticator apps such as Google Authenticator and Microsoft Authenticator are free.
+
+**Weaknesses.**
+
+- The user must install an app and scan a QR code first, so it cannot be the method for a first sign-up.
+- A lost or reset phone locks the user out unless you issued recovery codes or kept a second method.
+- Your server stores a long-lived secret it must be able to read back. A leak of that table exposes every future code, while a leaked SMS code is dead in minutes.
+- It proves a device, not a phone number.
+
+## Which method should you pick, and where does SMS OTP lose?
+
+Choose by what you need to prove and how often the user signs in.
+
+| Your situation | Pick | Why |
+|---|---|---|
+| Consumer app in India, sign-up by mobile number | SMS OTP | Proves the number with nothing to install |
+| You need a verified number for delivery, support or recovery | SMS OTP | The other two do not prove a number |
+| B2B SaaS or an admin panel, users sign in daily | Password or SSO, plus TOTP | No per-login cost and no dependence on a SIM |
+| Low-risk web app, users known by email, cost matters most | Magic link | Cheapest; accept mailbox-level security |
+| Users outside India | Magic link or TOTP | Our SMS API sends to +91 numbers only |
+| The SMS did not arrive | Emailed code as a fallback | A second route for the same login |
+| Phishing is the main threat to high-value accounts | None of these alone | Add passkeys; see below |
+
+SMS OTP, and so StartMessaging, loses in four places. It costs ₹0.25 on every login where the others cost about a paisa or nothing. It is exposed to SIM swap, which is why NIST restricts it. Our API covers Indian numbers only. And the fixed message cannot carry your app's name.
+
+**Cost at one volume.** Say an app has 20,000 logins a month and every message is delivered.
+
+| Method | Arithmetic | Monthly cost |
+|---|---|---|
+| SMS OTP | 20,000 × ₹0.25 = ₹5,000, plus Razorpay's fee on that wallet top-up: 2% (₹100) and 18% GST on the fee (₹18) | About ₹5,118 |
+| Email magic link, SES Essentials | 20,000 ÷ 1,000 × $0.16 = $3.20 | ₹297 |
+| Email magic link, SES à la carte | 20,000 ÷ 1,000 × $0.10 = $2.00 | ₹186 |
+| TOTP | No per-code charge | ₹0 |
+
+**Payments are a separate question.** The RBI's directions apply to domestic digital payment transactions, not to app login in general, and compliance was due by 1 April 2026. They require "at least two distinct factors of authentication", with at least one "dynamically created or proven" for anything other than a card-present transaction. The definition of a factor lists "password, SMS based OTP, passphrase, PIN, card hardware, software token, fingerprint, or any other form of biometrics". Email is not in the list, though the list is open-ended. This is informational content, not legal advice.
+
+**None of the three stops phishing.** NIST section 3.2.5 says authenticators that involve "the manual entry of an authenticator output (e.g., out-of-band and OTP authenticators) SHALL NOT be considered phishing-resistant", because a fake site can relay the code to the real one. Its example of a method that does resist phishing is WebAuthn, the standard behind passkeys; our post on [passkeys in India](/blog/passkeys-india-sms-otp-developer-guide-2026) looks at where they fit. Under NIST's AAL2, an SMS code or a TOTP code each counts as the "something you have" beside a password, which is the [multi-factor](/blog/what-is-mfa) pattern most products end up with.
+
+## How do you add TOTP or email beside SMS OTP?
+
+Keep SMS OTP for sign-up and recovery, then add the other two where they are stronger. In order:
+
+1. **Sign up and recover with SMS OTP.** It proves the number and needs no enrolment. The two API calls are below.
+2. **Offer TOTP in account settings.** Generate a random 20-byte secret, show it as a QR code, and confirm it with one code before you switch it on. Store the secret encrypted, and hand out recovery codes.
+3. **At login, ask for TOTP if the user enrolled, and SMS OTP if not.**
+4. **Fall back to email when the SMS is not delivered.** The SMS API has no delivery webhooks, so poll `GET /messages/:id` for the status.
+5. **Limit attempts on every route.** The [OTP security best practices](/blog/otp-security-best-practices) checklist applies to all three.
+
+The SMS side is two HTTPS calls from your server. Leave `variables` out and the platform generates the 6-digit code.
+
+```javascript
+// sms-otp.mjs: the two StartMessaging calls. Node.js 18 or newer, no packages.
+import { randomUUID } from 'node:crypto';
+
+const API = process.env.STARTMESSAGING_BASE_URL ?? 'https://api.startmessaging.com';
+const headers = {
+  'Content-Type': 'application/json',
+  'X-API-Key': process.env.STARTMESSAGING_API_KEY,
+};
+
+export async function sendSmsOtp(phoneNumber) {
+  const response = await fetch(`${API}/otp/send`, {
+    method: 'POST',
+    headers: { ...headers, 'X-Idempotency-Key': randomUUID() },
+    body: JSON.stringify({ phoneNumber }), // no `variables`: the platform generates the code
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error.code);
+  return result.data.requestId; // keep it on the server, against the pending login
+}
+
+export async function verifySmsOtp(requestId, otpCode) {
+  const response = await fetch(`${API}/otp/verify`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ requestId, otpCode }),
+  });
+  const result = await response.json();
+  return response.ok && result.data.verified === true;
 }
 ```
 
----
+A wrong, expired or used code comes back as an error with a code such as `OTP_INVALID` or `OTP_EXPIRED`; the [SMS OTP API reference](/docs/sms/send-sms) lists them, and the [Node.js](/blog/send-otp-nodejs) tutorial maps each one for the client. The TOTP side needs no service at all. This is RFC 6238 in plain Node.js.
+
+```javascript
+// totp.mjs: RFC 6238 with node:crypto. Node.js 18 or newer, no packages.
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
+// RFC 6238 defaults: a 30-second time step and HMAC-SHA-1. Six digits is the RFC 4226 minimum.
+export function totp(secret, unixSeconds = Date.now() / 1000, { step = 30, digits = 6, algorithm = 'sha1' } = {}) {
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(unixSeconds / step)));
+  const mac = createHmac(algorithm, secret).update(counter).digest();
+  const offset = mac[mac.length - 1] & 0x0f; // dynamic truncation, RFC 4226 section 5.3
+  const binary = mac.readUInt32BE(offset) & 0x7fffffff;
+  return (binary % 10 ** digits).toString().padStart(digits, '0');
+}
+
+// Accepts the current time step and one step back, and never the same step twice.
+// Returns the matched step, which the caller stores as lastUsedStep, or null.
+export function verifyTotp(secret, submitted, lastUsedStep = -1, now = Date.now() / 1000) {
+  const current = Math.floor(now / 30);
+  for (const step of [current, current - 1]) {
+    if (step <= lastUsedStep) continue; // this step was already accepted once
+    const expected = Buffer.from(totp(secret, step * 30));
+    const given = Buffer.from(String(submitted));
+    if (given.length === expected.length && timingSafeEqual(given, expected)) return step;
+  }
+  return null;
+}
+```
+
+**How this code was checked.** On 25 December 2026, on Node.js 26.4.0, `totp()` reproduced all 18 test values in Appendix B of RFC 6238 (SHA-1, SHA-256 and SHA-512 at six timestamps). `verifyTotp()` accepted a code in its own time step and one step later, and refused it two steps later and on a second use. The SMS module ran against a local stand-in that answers in the shapes of the API reference: a wrong code returned false, the right code true, and the same code a second time false. Nothing was sent to the live API.
 
 ## Frequently Asked Questions
 
-**Q: Which authentication method is best for consumer mobile apps in India?**
+**Q: Which is more secure, SMS OTP or TOTP?**
 
-A: SMS OTP is the best primary authentication method for consumer mobile applications in India. It delivers the highest signup conversion rates (94%+), supports native Android and iOS OTP autofill APIs, works seamlessly across Tier-1 to Tier-3 demographics, and satisfies RBI/SEBI 2FA regulatory mandates.
+A: TOTP is stronger against the attacks specific to phones: it has no SIM to swap and no message to intercept, and NIST accepts it without the "restricted" label it puts on SMS. Both fail the same way against phishing, because a fake site can relay either code. TOTP also makes you protect a long-lived secret on your server.
 
-**Q: Are Email Magic Links secure for financial transactions in India?**
+**Q: Is an email magic link safe enough for login?**
 
-A: Email Magic Links are generally insufficient as a standalone authentication factor for high-value financial transactions in India. Because magic links rely on email account security—which can be compromised via phishing, weak passwords, or shared mailboxes—regulatory bodies like the RBI favor dynamic SMS OTPs or device-bound tokens for financial authorizations.
+A: For a low-risk account, often yes; for money or sensitive data, no. A magic link is exactly as secure as the mailbox it lands in, and NIST SP 800-63B says email "SHALL NOT be used for out-of-band authentication". Use it where a takeover would be an annoyance, and add a stronger factor where it would be a loss.
 
-**Q: When should an application use TOTP authenticators instead of SMS OTP?**
+**Q: How long is a TOTP code valid?**
 
-A: TOTP authenticators (such as Google Authenticator or Authy) should be used for high-security B2B SaaS platforms, crypto wallets, cloud admin consoles, and developer infrastructure access where users prioritize maximum security over onboarding speed. For consumer apps, TOTP should be offered as an optional secondary 2FA layer rather than a mandatory onboarding step.
+A: RFC 6238 recommends a 30-second time step and accepting at most one extra step for delay, so a code is usable for 30 to 60 seconds in practice. NIST requires a clock-based code to change at least once every two minutes. Each code must be accepted only once.
 
-**Q: What is the unit cost difference between SMS OTP and Email Magic Links in India?**
+**Q: What does SMS OTP cost compared with email and TOTP?**
 
-A: SMS OTP dispatches cost ₹0.25 per OTP using [StartMessaging's flat-rate DLT-free API](/pricing), whereas transactional emails cost approximately ₹0.015 per message via SMTP gateways. However, because Email Magic Links suffer from 15% to 25% higher mobile onboarding drop-offs, the lost customer acquisition revenue far exceeds the minor savings in delivery messaging costs.
+A: On StartMessaging an SMS OTP costs ₹0.25 when delivered. An email costs about ₹0.009 to ₹0.015 at Amazon SES list prices on 25 December 2026, and a TOTP code costs nothing to produce. For 20,000 logins a month that is ₹5,000 plus about ₹118 in gateway fee at top-up, ₹186 to ₹297, and ₹0.
+
+**Q: Can I use TOTP for first-time sign-up?**
+
+A: No. TOTP needs a secret shared with the user's device before it can produce a code, so the account has to exist first. Verify the phone number or email at sign-up, then offer TOTP as a second factor from the settings page.
 
 ---
 
-After analyzing onboarding drop-off metrics and deep-linking friction, Kabir re-established SMS OTP via StartMessaging as RupeeWise’s primary login method while offering TOTP authenticators as an optional 2FA setting for advanced traders. User signup conversion rates rebounded from 52% to 95%, while sub-3-second OTP delivery guaranteed instant access for users across India.
-
-Looking for high-conversion authentication for your app? [Sign up for StartMessaging](https://app.startmessaging.com/register) to send high-speed, DLT-free SMS OTPs at ₹0.25/OTP, or read our [OTP API documentation](/otp-api) to test your integration in under 5 minutes.
+Choose SMS OTP to prove a phone number, a magic link for cheap low-risk web sign-in, and TOTP as the second factor for daily users; add passkeys where phishing is the real threat. For the SMS part, [create a StartMessaging account](https://app.startmessaging.com/register) and make the two calls above.

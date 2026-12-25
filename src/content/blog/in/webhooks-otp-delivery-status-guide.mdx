@@ -1,110 +1,785 @@
 ---
-title: "Webhooks for OTP Delivery Status: Complete Guide"
-description: "How to implement and operate OTP delivery-status webhooks: signature verification, idempotent handlers, retries, dead-letter queues, and observability."
+title: "OTP Delivery Status Tracking: SMS Polling and WhatsApp Webhooks"
+description: "Track OTP delivery status in Node.js: poll GET /messages/:id for SMS on a 7-check schedule, verify signed WhatsApp webhooks in Express and alert on failures."
 publishedAt: "2026-05-20"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
+  - "otp delivery status"
+  - "track otp delivery status"
+  - "sms delivery status api"
   - "otp webhook"
-  - "sms delivery status webhook"
-  - "dlr webhook"
-  - "webhook signature verification"
-  - "otp callback url"
+  - "whatsapp webhook signature verification"
+  - "poll sms delivery status"
+  - "whatsapp delivery webhook"
+  - "otp delivery tracking node.js"
 relatedSlugs:
   - "otp-delivery-status-polling-vs-webhooks"
   - "idempotency-keys-otp"
   - "otp-monitoring-slos-error-budgets"
 featured: false
+summary: "The SMS OTP API reports delivery only when asked, so this build polls GET /messages/:id at 2, 7, 17, 37, 77, 157 and 277 seconds and stops at delivered or failed. WhatsApp statuses arrive as signed message.* webhooks, checked with HMAC-SHA256 in Express. Both feed one store and one failure-rate alert."
 ---
 
+To track OTP delivery status with StartMessaging you build two things, one per channel. The SMS OTP API has no delivery webhooks, so you poll `GET /messages/:id` until the status is `delivered` or `failed`. The WhatsApp API pushes signed `message.sent`, `message.delivered`, `message.read` and `message.failed` events to an HTTPS endpoint of yours.
 
-Polling DLR endpoints wastes both your CPU and the
-        provider's. Webhooks push delivery status the moment it
-        changes. This guide covers production-grade implementation.
+This post has one job: building both in Node.js. You end with a poller for the [SMS OTP API](/otp-api) that checks each message at most 7 times, one store for the final status, an alert on a rising failure rate, and an Express receiver that verifies the WhatsApp signature the documented way. Which design is better, and what each costs in requests, is a separate question, answered in [polling vs webhooks for OTP delivery status](/blog/otp-delivery-status-polling-vs-webhooks). Allow about an hour. Every file passed `node --check` and ran against a local stand-in for both APIs; none of it ran against the live API.
 
+## What you need before you start
 
-## Why Webhooks Beat Polling
+You need Node.js 22 or newer, Express, an API key for each channel you use and, for WhatsApp, a public HTTPS address.
 
+- **Node.js and Express.** The files below were checked on Node.js 26.4.0 with Express 5.3.0, the version `npm install express` installed on 24 December 2026.
+- **For SMS:** a StartMessaging account with mobile verification and the one-time KYC finished (a send answers `403 FORBIDDEN` until then), wallet balance and an API key.
+- **For WhatsApp:** a workspace with your own WhatsApp Business Account connected, an API key holding the `messages:send`, `messages:read` and `webhooks:manage` scopes, and an approved authentication template if you send OTPs.
+- **A public address for the receiver:** `https://` on port 443. Localhost and private addresses are refused, so use a tunnelling service during development.
 
-- Real-time, sub-second.
-- Lower load on both sides.
-- Cleaner architecture.
+The two channels differ in almost every detail that matters here, so keep this table open while you build. The SMS column comes from the [SMS OTP API reference](/docs/sms/send-sms), the WhatsApp column from the [WhatsApp webhooks reference](/docs/whatsapp/webhooks) and its send-message page.
 
+| | SMS OTP API | WhatsApp API |
+|---|---|---|
+| How a status reaches you | You poll `GET /messages/:id` | Signed webhooks, plus `GET /api/v1/messages/{id}` for a single lookup |
+| Base URL | `https://api.startmessaging.com` | `https://waba-api.startmessaging.com/api/v1` |
+| Auth header | `X-API-Key` | `Authorization: Bearer` |
+| Statuses | `initiated`, `queued`, `sent`, `delivered`, `failed` | `queued`, `sent`, `delivered`, `read`, `failed` |
+| Why it failed | `failureReason` | `failureCode` and `failureReason`, both Meta's own |
+| What delivery costs | ₹0.25, charged at `delivered`; a `failed` message is free | Meta bills your WhatsApp Business Account; we add no per-message fee |
 
+Create the project and add your keys:
 
-## Webhook Shape
-      
+```bash
+mkdir otp-status && cd otp-status
+npm init -y
+npm pkg set type=module
+npm install express
 ```
-POST /webhooks/sm
+
+```bash
+# .env
+STARTMESSAGING_API_KEY=sm_live_your_sms_api_key
+SM_API_KEY=sm_live_your_whatsapp_api_key
+SM_WEBHOOK_SECRET=whsec_your_signing_secret
+```
+
+Node reads that file when you start it with `node --env-file=.env`. Keep it out of git. If you use one channel only, leave the other channel's lines out here and in `server.js`.
+
+Both channels write to one store. The tutorial keeps it in memory so that nothing but Express is installed:
+
+```javascript
+// store.js
+// One row per message sent. A Map keeps the tutorial free of dependencies; in
+// production this is one database table with the same fields.
+const rows = new Map(); // message id -> row
+const handledEvents = new Set(); // webhook event ids already handled
+
+export function saveMessage({ messageId, channel, reference, status, firstCheckInSeconds }) {
+  if (rows.has(messageId)) return rows.get(messageId); // a webhook got here first
+  const row = {
+    messageId, // SMS: data.messageId. WhatsApp: data.id
+    channel, // "sms" or "whatsapp"
+    reference, // your own id for the login attempt
+    status, // the last status the API reported
+    outcome: null, // ours: "delivered", "failed" or "unconfirmed"
+    failureReason: null,
+    costAmount: null,
+    deliveredAt: null,
+    createdAt: new Date().toISOString(),
+    checks: 0,
+    nextCheckAt: Date.now() + firstCheckInSeconds * 1000,
+  };
+  rows.set(messageId, row);
+  return row;
+}
+
+export const getMessage = (messageId) => rows.get(messageId) ?? null;
+
+export function findByReference(reference) {
+  return [...rows.values()].filter((row) => row.reference === reference);
+}
+
+// Rows of one channel whose next check is due, oldest first, at most `limit`.
+export function dueMessages(channel, now, limit) {
+  return [...rows.values()]
+    .filter((row) => row.channel === channel && row.outcome === null)
+    .filter((row) => row.nextCheckAt !== null && row.nextCheckAt <= now)
+    .sort((a, b) => a.nextCheckAt - b.nextCheckAt)
+    .slice(0, limit);
+}
+
+// An event id is marked only after its handler succeeded. Marking it first
+// would make the redelivery of an event that failed halfway look like a repeat.
+export const wasHandled = (eventId) => handledEvents.has(eventId);
+export const markHandled = (eventId) => handledEvents.add(eventId);
+```
+
+Two fields carry the design. `status` is whatever the API last reported. `outcome` is ours and has three values: `delivered`, `failed`, and `unconfirmed` for a message that still had no final status when we stopped looking. The row holds no phone number: the message id and your own reference are enough to find it.
+
+## Step 1: poll SMS status on a schedule that stops
+
+Poll `GET /messages/:id` with the `messageId` from the send response at widening intervals, and stop at `delivered`, at `failed` or after the seventh check. This is the response, copied from the API reference:
+
+```json
 {
-  "eventId": "evt_01HQ...",
-  "type":    "otp.delivered",
-  "createdAt": "2026-05-20T08:01:42Z",
+  "success": true,
+  "statusCode": 200,
+  "requestId": "req_78d5d703df2b44da",
+  "timestamp": "2026-12-22T10:57:04.120Z",
   "data": {
-    "requestId": "req_01HQ...",
-    "phoneNumberHash": "...",
+    "id": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+    "phoneNumber": "+919876543210",
     "status": "delivered",
-    "deliveredAt": "2026-05-20T08:01:39Z"
+    "renderedContent": "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.",
+    "failureReason": null,
+    "costAmount": "0.2500",
+    "createdAt": "2026-12-22T10:56:59.894Z",
+    "deliveredAt": "2026-12-22T10:57:02.310Z"
   }
 }
 ```
 
+The reference says the response also carries `userId`, `apiKeyId`, `statusHistory` and a few other fields. `initiated` and `queued` mean the message is being prepared, `sent` means it was handed to the operator, `delivered` means it reached the phone and is when you are charged, and `failed` means it was not delivered and not charged, with the reason in `failureReason`.
 
-## Signature Verification
-      
-```typescript
-function verify(headers: Headers, rawBody: string, secret: string) {
-  const sig = headers.get('x-sm-signature')!;
-  const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
-  return crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
+The reference leaves two things unsaid. It does not say how long a message can stay at `sent`, so there is no documented moment after which a late delivery is ruled out. And it does not say whether a status request costs anything: it lists one price, ₹0.25 per delivered OTP, and says verifying is free. This build therefore stops on its own schedule, and counts status requests against the request limit, the one cost that is documented.
+
+The schedule is ours, not an API rule:
+
+| Check | Due, seconds after the send | Gap from the check before |
+|---|---|---|
+| 1 | 2 | 2 |
+| 2 | 7 | 5 |
+| 3 | 17 | 10 |
+| 4 | 37 | 20 |
+| 5 | 77 | 40 |
+| 6 | 157 | 80 |
+| 7 | 277 | 120 |
+
+The gaps double from 5 to 80 seconds and the last is cut to 120, so the seventh check is due at 2 + 5 + 10 + 20 + 40 + 80 + 120 = 277 seconds, 23 seconds before a 5-minute code expires. The early checks are close together because that is when the user is looking at the screen and when a resend timer of 30 to 60 seconds runs out. After the code has expired, the status can no longer change what the login screen should do, so the poller stops asking.
+
+A due time is not the time a check runs. The loop wakes once a second and makes at most 10 SMS checks per wake, so a check runs up to a second late, and later when more than 10 are due at once. Each due time is counted from the send, not from the check before, so that lateness does not add up. Measured in our local run, one message was checked at 3.0, 8.0, 18.0, 38.0, 77.1, 157.2 and 277.4 seconds. With 100 messages sent in the same second, the seventh check ran between 277.3 and 286.2 seconds, still inside the 300, but the early checks slipped: the second, due at 7 seconds, ran between 12.9 and 21.9. That is the price of the cap.
+
+The senders save a row the moment the send response arrives:
+
+```javascript
+// send.js
+import { randomUUID } from "node:crypto";
+import { saveMessage } from "./store.js";
+import { SCHEDULE } from "./tracker.js";
+
+const SMS_BASE = process.env.STARTMESSAGING_BASE_URL ?? "https://api.startmessaging.com";
+const WA_BASE = process.env.SM_WA_BASE_URL ?? "https://waba-api.startmessaging.com";
+
+async function post(url, headers, body) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const result = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(result?.error?.code ?? `HTTP ${res.status}`);
+  return result.data;
+}
+
+// SMS OTP: the API generates the code. Keep data.requestId for POST /otp/verify.
+export async function sendSmsOtp(phoneNumber, reference, idempotencyKey = randomUUID()) {
+  const data = await post(
+    `${SMS_BASE}/otp/send`,
+    { "X-API-Key": process.env.STARTMESSAGING_API_KEY, "X-Idempotency-Key": idempotencyKey },
+    { phoneNumber },
+  );
+  saveMessage({
+    messageId: data.messageId,
+    channel: "sms",
+    reference,
+    status: data.status,
+    firstCheckInSeconds: SCHEDULE.sms[0],
+  });
+  return data;
+}
+
+// WhatsApp OTP: you generate and check the code; the API delivers the
+// authentication template. "login_otp" stands for your own approved template.
+export async function sendWhatsAppOtp(to, code, reference) {
+  const data = await post(
+    `${WA_BASE}/api/v1/messages`,
+    { Authorization: `Bearer ${process.env.SM_API_KEY}`, "Idempotency-Key": `otp-${reference}` },
+    {
+      to,
+      type: "template",
+      template: {
+        name: "login_otp",
+        language: "en_US",
+        parameters: [{ text: code }],
+        buttonParameters: [{ index: 0, subType: "url", text: code }],
+      },
+      clientReference: reference, // comes back on every message.* webhook
+    },
+  );
+  saveMessage({
+    messageId: data.id,
+    channel: "whatsapp",
+    reference,
+    status: data.status,
+    firstCheckInSeconds: SCHEDULE.whatsapp[0],
+  });
+  return data;
 }
 ```
 
+If a send times out, repeat it with the same idempotency key: the API returns the first response again, so you still get the `messageId` to track and no second SMS goes out.
 
-Always read the raw body before `express.json()` parses.
+The tracker is one loop that wakes every second, picks the rows that are due and asks about each:
 
+```javascript
+// tracker.js
+import { dueMessages } from "./store.js";
+import { recordOutcome } from "./alerts.js";
 
-## Idempotent Handlers
-      
-```typescript
-async function onWebhook(event: Event) {
-  const inserted = await db.insert('webhook_events').values({
-    id: event.eventId, ...
-  }).onConflictDoNothing();
-  if (!inserted.rowCount) return; // already processed
-  await processEvent(event);
+// When each check is due, in seconds after the row was created (the moment
+// the send response arrived). SMS: seven checks, the last one 23 seconds
+// before a 5-minute code expires. WhatsApp: one look at 5 minutes, and only
+// if no webhook settled the message first. Our choices, not API rules.
+export const SCHEDULE = {
+  sms: [2, 7, 17, 37, 77, 157, 277],
+  whatsapp: [300],
+};
+
+// Never ask about one message twice within 2 seconds, even when catching up.
+const MIN_GAP_MS = 2_000;
+
+// Status requests per second. SMS: 10 a second is 600 a minute, half of the
+// 1,200 requests a minute per IP that sends and verifies also draw on.
+const CHECKS_PER_TICK = { sms: 10, whatsapp: 1 };
+
+const SMS_BASE = process.env.STARTMESSAGING_BASE_URL ?? "https://api.startmessaging.com";
+const WA_BASE = process.env.SM_WA_BASE_URL ?? "https://waba-api.startmessaging.com";
+
+const API = {
+  sms: {
+    url: (id) => `${SMS_BASE}/messages/${id}`,
+    headers: () => ({ "X-API-Key": process.env.STARTMESSAGING_API_KEY }),
+    read: (data) => ({
+      status: data.status,
+      failureReason: data.failureReason,
+      costAmount: data.costAmount,
+      deliveredAt: data.deliveredAt,
+    }),
+  },
+  whatsapp: {
+    url: (id) => `${WA_BASE}/api/v1/messages/${id}`,
+    headers: () => ({ Authorization: `Bearer ${process.env.SM_API_KEY}` }),
+    read: (data) => ({
+      status: data.status,
+      failureReason: data.failureCode ? `${data.failureCode}: ${data.failureReason}` : null,
+    }),
+  },
+};
+
+const RANK = { initiated: 0, queued: 0, sent: 1, delivered: 2, read: 3 };
+const pausedUntil = { sms: 0, whatsapp: 0 };
+
+// The one place a status changes, for polls and webhooks alike. Forward only:
+// webhooks can arrive out of order, and a late "sent" must not undo "delivered".
+export function applyStatus(row, { status, failureReason = null, costAmount = null, deliveredAt = null }) {
+  if (row.outcome === "failed") return;
+  const late = row.outcome === "unconfirmed"; // already counted as not delivered in time
+  if (status === "failed") {
+    if (row.outcome === "delivered") return; // it reached the phone: keep that
+    Object.assign(row, { status, outcome: "failed", failureReason, nextCheckAt: null });
+    if (!late) recordOutcome(row.channel, "failed", failureReason);
+    return;
+  }
+  if (!(status in RANK) || RANK[status] <= RANK[row.status]) return; // unknown, late or repeated
+  row.status = status;
+  if (RANK[status] < RANK.delivered || row.outcome === "delivered") return; // in flight, or "read"
+  Object.assign(row, { outcome: "delivered", costAmount, deliveredAt, nextCheckAt: null });
+  if (!late) recordOutcome(row.channel, "delivered");
+}
+
+async function fetchStatus(row) {
+  const api = API[row.channel];
+  const res = await fetch(api.url(encodeURIComponent(row.messageId)), {
+    headers: api.headers(),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const body = await res.json().catch(() => null);
+  return {
+    httpStatus: res.status,
+    retryAfter: Number(res.headers.get("retry-after")) || 0,
+    code: body?.error?.code ?? "UNKNOWN",
+    update: res.ok && body?.data ? api.read(body.data) : null,
+  };
+}
+
+async function checkOne(row) {
+  const schedule = SCHEDULE[row.channel];
+  // Claim the row before the request, so a slow answer cannot get it picked twice.
+  // The next one is timed from the send, not from now, so lateness cannot add up.
+  row.checks += 1;
+  row.nextCheckAt =
+    row.checks < schedule.length
+      ? Math.max(Date.parse(row.createdAt) + schedule[row.checks] * 1000, Date.now() + MIN_GAP_MS)
+      : null;
+
+  // A timeout or a dropped connection is not an answer: the next check asks again.
+  const result = await fetchStatus(row).catch(() => null);
+
+  if (result?.httpStatus === 429) {
+    // The limit is per IP (SMS) or per workspace (WhatsApp), not per message:
+    // pause every check on this channel and give this one back.
+    pausedUntil[row.channel] = Date.now() + (result.retryAfter || 10) * 1000;
+    row.checks -= 1;
+    row.nextCheckAt = pausedUntil[row.channel];
+    return;
+  }
+  if (result && result.httpStatus >= 400 && result.httpStatus < 500) {
+    // Our own mistake (a bad key, a wrong id). Asking again cannot fix it and
+    // it says nothing about delivery, so it is logged, not counted as a failure.
+    console.error(`[tracker] ${row.channel} ${row.messageId}: HTTP ${result.httpStatus} ${result.code}`);
+    Object.assign(row, { nextCheckAt: null, lookupError: result.code });
+    return;
+  }
+  if (result?.update) applyStatus(row, result.update);
+  if (row.outcome === null && row.nextCheckAt === null) {
+    // Schedule used up with no final status: stop asking.
+    row.outcome = "unconfirmed";
+    recordOutcome(row.channel, "unconfirmed");
+  }
+}
+
+async function tick() {
+  const now = Date.now();
+  const due = [];
+  for (const channel of Object.keys(SCHEDULE)) {
+    if (now >= pausedUntil[channel]) due.push(...dueMessages(channel, now, CHECKS_PER_TICK[channel]));
+  }
+  await Promise.all(due.map(checkOne));
+}
+
+export function startTracker() {
+  const timer = setInterval(() => tick().catch((err) => console.error("[tracker]", err)), 1000);
+  return () => clearInterval(timer);
 }
 ```
 
+There are three ways a message leaves the loop. A final status settles it and stores `costAmount`, `deliveredAt` or `failureReason`. A seventh check with no final status marks it `unconfirmed`. A `4xx` other than `429` means the lookup itself is wrong, so the row is flagged and never counted as a delivery failure.
 
-## Provider Retries and DLQ
+A `429` is handled differently because it is not about one message. The API allows 1,200 requests a minute per IP across all endpoints, and your sends and verifies draw on the same budget, so a poller without a cap can make logins fail. The cap of 10 checks a second keeps status requests at 600 a minute at most. The reference names a `Retry-After` header on one `429` only, the one for more than 200 sends in 10 seconds. For the verify limit and for the per-IP limit it states the `429` and no header. So the code waits for the header when it is present and 10 seconds when it is not.
 
+## Step 2: store the outcome and alert on a rising failure rate
 
-- Most providers retry 5–10 times with backoff.
-- Return 2xx fast — process async.
-- Monitor unprocessed-event lag for DLQ.
+Every message is counted once, when it gets its outcome, and the alert fires when the share of recent outcomes that are not `delivered` passes a threshold and is climbing. `unconfirmed` counts as not delivered: a message that never leaves `sent` produces no `failed` to count, so an alert on `failed` alone would stay silent through it.
 
+```javascript
+// alerts.js
+const WINDOW_MS = 15 * 60_000; // judge the last 15 minutes
+const BASELINE_MS = 60 * 60_000; // against the hour before them
+const MIN_SAMPLE = 20; // below this, one failure is noise
+const THRESHOLD = 0.1; // more than 10% not delivered
+const RISE = 2; // and at least twice the baseline rate
 
+const outcomes = []; // { at, channel, outcome, reason }, oldest first
+const lastAlertAt = { sms: 0, whatsapp: 0 };
 
-## Observability
+function summarise(channel, from, to) {
+  const slice = outcomes.filter((o) => o.channel === channel && o.at >= from && o.at < to);
+  const bad = slice.filter((o) => o.outcome !== "delivered");
+  return { total: slice.length, bad, rate: slice.length ? bad.length / slice.length : 0 };
+}
 
+async function notify(text) {
+  console.error(`[alert] ${text}`);
+  if (!process.env.ALERT_URL) return;
+  await fetch(process.env.ALERT_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text }),
+    signal: AbortSignal.timeout(5_000),
+  }).catch((err) => console.error(`[alert] not sent: ${err.message}`));
+}
 
-- Webhook receipt count.
-- Verification failure count (signal of misconfig or attack).
-- Processing latency p95.
-- Lag between OTP send and DLR.
+// Called once per message, when it gets its outcome.
+export function recordOutcome(channel, outcome, reason = null) {
+  const now = Date.now();
+  outcomes.push({ at: now, channel, outcome, reason });
+  while (outcomes[0].at < now - WINDOW_MS - BASELINE_MS) outcomes.shift();
 
+  const recent = summarise(channel, now - WINDOW_MS, now + 1);
+  const baseline = summarise(channel, now - WINDOW_MS - BASELINE_MS, now - WINDOW_MS);
+  if (recent.total < MIN_SAMPLE || recent.rate <= THRESHOLD) return;
+  // With too little history to compare against, the threshold alone decides.
+  if (baseline.total >= MIN_SAMPLE && recent.rate < baseline.rate * RISE) return;
+  if (now - lastAlertAt[channel] < WINDOW_MS) return; // one alert per window
+  lastAlertAt[channel] = now;
 
+  const counts = {};
+  for (const o of recent.bad) {
+    const key = o.reason ?? o.outcome;
+    counts[key] = (counts[key] ?? 0) + 1;
+  }
+  const top = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+  const pct = (rate) => `${(rate * 100).toFixed(1)}%`;
+  void notify(
+    `${channel}: ${recent.bad.length} of ${recent.total} messages not delivered in 15 minutes ` +
+      `(${pct(recent.rate)}; the hour before: ${pct(baseline.rate)}). Most common: ${top[0]} (${top[1]}).`,
+  );
+}
+```
 
-## FAQ
+Say the last 15 minutes hold 200 outcomes, 26 of them not delivered: 26 / 200 = 13%. The hour before held 800 with 32 not delivered: 32 / 800 = 4%. 13% is above the 10% threshold and more than twice 4%, so one alert goes out, and no second one for 15 minutes.
 
-Compare with polling at 
-        [our polling vs webhooks guide](/blog/otp-delivery-status-polling-vs-webhooks)
-        .
+We ran the rule on a simulated clock at 800 outcomes an hour, with the rate jumping from 4% to a steady 13%. It alerted 10.4 minutes after the jump, when the 15-minute window crossed 10%, and once more 15 minutes later. After that the baseline hour had absorbed the new rate and the alert stayed quiet. That is what a rising-rate alert is for; if you also need to hear that a high rate is persisting, add a plain threshold alert beside it.
 
-## Related reading
+The five constants are starting values picked for this example, not figures measured on our traffic. Set them from a week of your own outcomes. `ALERT_URL` is optional and can be any endpoint of yours that accepts a JSON POST. The alert names the most common reason exactly as the API returned it, because the reference does not list the possible `failureReason` values and a hand-made mapping would be a guess.
 
-- [Idempotency Keys in OTP APIs Explained](/blog/idempotency-keys-otp)
-- [Monitoring OTP Health: SLOs, Error Budgets, and Alerts](/blog/otp-monitoring-slos-error-budgets)
+## Step 3: receive WhatsApp delivery webhooks with a verified signature
+
+Subscribe an HTTPS endpoint to the `message.*` events and accept a delivery only after its HMAC-SHA256 signature checks out. The reference describes two ways to add an endpoint, the dashboard and the API. This tutorial uses the API call, because its response carries the signing secret:
+
+```bash
+curl -X POST "https://waba-api.startmessaging.com/api/v1/webhooks" \
+  -H "Authorization: Bearer sm_live_your_whatsapp_api_key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "url": "https://example.com/webhooks/startmessaging",
+    "description": "OTP delivery tracking",
+    "events": ["message.sent", "message.delivered", "message.read", "message.failed"]
+  }'
+```
+
+The `201` response returns the endpoint and `data.secret`, a string starting `whsec_`. Put it in `SM_WEBHOOK_SECRET` now: the call that lists endpoints never returns secrets. The key needs `webhooks:manage` and the read scope of every event family it subscribes to, here `messages:read`. Endpoints per workspace depend on the plan: 5 on the free trial, 2 on Developer, 1 on Team and 5 on Business.
+
+Every delivery carries `X-SM-Timestamp` (Unix seconds) and `X-SM-Signature` (`v1=` followed by a hex digest). The reference gives five rules for checking them:
+
+1. Take the raw request body exactly as received. Parsing and re-serialising JSON changes the bytes.
+2. Compute HMAC-SHA256 over the timestamp, a dot and the raw body: `"<timestamp>.<raw body>"`.
+3. Use the whole signing secret as the key, `whsec_` prefix included, as text. Do not strip the prefix or base64-decode the rest.
+4. Compare the hex digest in constant time with each `v1=` value in the header and accept the delivery if any one matches. During a secret rotation several values arrive.
+5. Refuse a timestamp more than 5 minutes from your clock.
+
+A status event looks like this (the `message.failed` sample from the reference):
+
+```json
+{
+  "id": "evt_0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+  "type": "message.failed",
+  "createdAt": "2026-10-02T10:16:00.000Z",
+  "workspaceId": "d1e2f3a4-b5c6-4d7e-8f9a-0b1c2d3e4f5a",
+  "data": {
+    "message": {
+      "id": "7d1e2f3a-4b5c-4d6e-8f9a-0b1c2d3e4f5a",
+      "conversationId": "3f6c2a1e-8b4d-4c7a-9e21-5d0b7f9a1c33",
+      "to": "+919812345678",
+      "status": "failed",
+      "failureCode": 131026,
+      "failureReason": "Message undeliverable",
+      "campaignId": null,
+      "clientReference": "order-1042",
+      "timestamp": "2026-10-02T10:16:00.000Z"
+    }
+  }
+}
+```
+
+The receiver uses the reference's own `verifySignature` function unchanged and handles all five `message.*` events:
+
+```javascript
+// wa-webhook.js
+import { createHmac, timingSafeEqual } from "node:crypto";
+import express from "express";
+import { getMessage, markHandled, saveMessage, wasHandled } from "./store.js";
+import { SCHEDULE, applyStatus } from "./tracker.js";
+
+// rawBody: the request body exactly as received (a Buffer or string),
+// before any JSON parsing. secret: the whole "whsec_..." string.
+export function verifySignature(rawBody, headers, secret) {
+  const timestamp = String(headers["x-sm-timestamp"] ?? "");
+  // Refuse a missing timestamp, and anything older than 5 minutes.
+  if (!/^\d+$/.test(timestamp)) return false;
+  if (Math.abs(Date.now() / 1000 - Number(timestamp)) > 300) return false;
+
+  const expected = Buffer.from(
+    createHmac("sha256", secret)
+      .update(`${timestamp}.`)
+      .update(rawBody)
+      .digest("hex"),
+  );
+
+  // While a secret is being rotated, several signatures arrive; accept any.
+  return String(headers["x-sm-signature"] ?? "")
+    .split(",")
+    .some((part) => {
+      const signature = Buffer.from(part.trim().replace(/^v1=/, ""));
+      // Compare byte lengths first: timingSafeEqual throws on a mismatch.
+      return (
+        signature.length === expected.length &&
+        timingSafeEqual(signature, expected)
+      );
+    });
+}
+
+function onStatus(message) {
+  // Track what the API sent with a clientReference. Messages from the inbox,
+  // automations and campaigns carry none and are not ours to follow here.
+  const row =
+    getMessage(message.id) ??
+    (message.clientReference
+      ? saveMessage({
+          messageId: message.id,
+          channel: "whatsapp",
+          reference: message.clientReference,
+          status: "queued",
+          firstCheckInSeconds: SCHEDULE.whatsapp[0],
+        })
+      : null);
+  if (!row) return;
+
+  applyStatus(row, {
+    status: message.status, // sent, delivered, read or failed
+    failureReason: message.failureCode ? `${message.failureCode}: ${message.failureReason}` : null,
+    deliveredAt: message.status === "failed" ? null : message.timestamp,
+  });
+}
+
+function handleEvent(event) {
+  switch (event.type) {
+    case "message.sent":
+    case "message.delivered":
+    case "message.read":
+    case "message.failed":
+      return onStatus(event.data.message);
+    case "message.received":
+      // A customer's message to you, not a delivery status. Hand it to your inbox code.
+      return console.log(`[wa] inbound message ${event.data.message.id}`);
+    default:
+      return; // "ping" from Send test event, and event types added later
+  }
+}
+
+export const webhookRouter = express.Router();
+
+webhookRouter.post(
+  "/webhooks/startmessaging",
+  express.raw({ type: "application/json" }), // raw bytes, for this route only
+  (req, res) => {
+    const secret = process.env.SM_WEBHOOK_SECRET;
+    if (!Buffer.isBuffer(req.body) || !verifySignature(req.body, req.headers, secret)) {
+      return res.sendStatus(401);
+    }
+    try {
+      const event = JSON.parse(req.body.toString("utf8"));
+      // At-least-once delivery: skip an event already handled, on the signed
+      // body's id. The id is marked after the handler, never before it.
+      if (!wasHandled(event.id)) {
+        handleEvent(event);
+        markHandled(event.id);
+      }
+      return res.sendStatus(200);
+    } catch (err) {
+      // Not handled and not marked: a non-2xx answer makes StartMessaging
+      // deliver it again, and the redelivery is handled like a first delivery.
+      console.error(`[wa] event not handled: ${err.message}`);
+      return res.sendStatus(500);
+    }
+  },
+);
+```
+
+Four choices in that file come straight from the delivery rules in the reference:
+
+- **Raw bytes for this route only.** [`express.raw()`](https://expressjs.com/en/5x/api/express/#expressraw) parses a matching body as a `Buffer` (Express documentation, read on 24 December 2026). If a global `express.json()` runs first, the bytes are gone and every signature fails.
+- **Deduplicate on the body's `id`, after handling.** Delivery is at least once, and retries and redeliveries repeat an event. The `X-SM-Event-Id` header holds the same id, but only the body is signed. The id is marked as handled only once the handler has returned: marked before it, an event whose handler threw would be skipped when it is delivered again.
+- **Statuses only move forward.** Events can arrive out of order, so `applyStatus` ignores a `sent` that turns up after `delivered`.
+- **Answer fast.** A request has 10 seconds in all, and anything other than a `2xx` is retried after 1 minute, 5 minutes, 30 minutes, 2 hours, 6 hours and 12 hours: seven attempts in about 20 hours. The handler does one small write and answers, and if that write throws it answers `500` to ask for the event again.
+
+`clientReference` is what ties an event to a login attempt. It comes back on every status event for a message sent through the API, so `sendWhatsAppOtp` in `send.js` sets it to your attempt id. The WhatsApp API has no verify endpoint, so the code itself is yours to generate and check; the [WhatsApp OTP developer guide](/blog/whatsapp-otp-india-developer-guide-authentication-template-sms-fallback) covers the template and that part.
+
+Webhooks alone leave one gap. A phone that is switched off produces no delivery event while it stays off, and events are not kept while your endpoint is turned off. So each WhatsApp row also gets one scheduled look at 5 minutes: if no webhook has settled it, the tracker calls `GET /api/v1/messages/{id}` once and records what it finds, or `unconfirmed`.
+
+## Run it and check the result
+
+Wire the pieces into one Express app, mounting the webhook route before `express.json()`:
+
+```javascript
+// server.js
+import { randomUUID } from "node:crypto";
+import express from "express";
+import { sendSmsOtp } from "./send.js";
+import { findByReference } from "./store.js";
+import { startTracker } from "./tracker.js";
+import { webhookRouter } from "./wa-webhook.js";
+
+for (const name of ["STARTMESSAGING_API_KEY", "SM_API_KEY", "SM_WEBHOOK_SECRET"]) {
+  if (!process.env[name]) throw new Error(`${name} is not set`);
+}
+
+const app = express();
+app.use(webhookRouter); // before express.json(): this route needs the raw bytes
+app.use(express.json());
+
+app.post("/login/sms-otp", async (req, res) => {
+  const reference = randomUUID(); // your id for this login attempt
+  try {
+    const data = await sendSmsOtp(req.body?.phoneNumber, reference);
+    res.status(201).json({ reference, requestId: data.requestId });
+  } catch (err) {
+    res.status(502).json({ error: err.message }); // the API's error.code
+  }
+});
+
+// What a login screen or a support tool reads. It never calls the API itself.
+app.get("/delivery/:reference", (req, res) => {
+  res.json(findByReference(req.params.reference));
+});
+
+startTracker();
+const port = Number(process.env.PORT ?? 8080);
+app.listen(port, () => console.log(`tracking on port ${port}`));
+```
+
+Check the syntax of every file, then start it:
+
+```bash
+for f in *.js; do node --check "$f"; done
+node --env-file=.env server.js
+```
+
+To test the receiver without waiting for a real message, sign an event yourself. This script signs the sample event above with your secret and posts it three times:
+
+```javascript
+// send-test-event.js
+// Usage: node --env-file=.env send-test-event.js [url]
+// Signs the reference's sample message.failed event the documented way and
+// posts it three times: as is, as a repeat, and with a changed body.
+import { createHmac } from "node:crypto";
+
+const url = process.argv[2] ?? "http://localhost:8080/webhooks/startmessaging";
+const secret = process.env.SM_WEBHOOK_SECRET;
+
+const body = JSON.stringify({
+  id: "evt_0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+  type: "message.failed",
+  createdAt: "2026-10-02T10:16:00.000Z",
+  workspaceId: "d1e2f3a4-b5c6-4d7e-8f9a-0b1c2d3e4f5a",
+  data: {
+    message: {
+      id: "7d1e2f3a-4b5c-4d6e-8f9a-0b1c2d3e4f5a",
+      conversationId: "3f6c2a1e-8b4d-4c7a-9e21-5d0b7f9a1c33",
+      to: "+919812345678",
+      status: "failed",
+      failureCode: 131026,
+      failureReason: "Message undeliverable",
+      campaignId: null,
+      clientReference: "order-1042",
+      timestamp: "2026-10-02T10:16:00.000Z",
+    },
+  },
+});
+
+async function deliver(label, sentBody) {
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  // Always sign the original body, so a changed body carries a stale signature.
+  const signature = createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex");
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-SM-Event": "message.failed",
+      "X-SM-Timestamp": timestamp,
+      "X-SM-Signature": `v1=${signature}`,
+    },
+    body: sentBody,
+  });
+  console.log(label, res.status);
+}
+
+await deliver("signed event:", body);
+await deliver("same event again:", body);
+await deliver("changed body:", body.replace("131026", "131027"));
+```
+
+Run on our machine against the server above, it printed:
+
+```text
+signed event: 200
+same event again: 200
+changed body: 401
+```
+
+The repeat answers `200` and changes nothing, and the altered body is refused. `curl http://localhost:8080/delivery/order-1042` then returned the stored row (reformatted here):
+
+```json
+[
+  {
+    "messageId": "7d1e2f3a-4b5c-4d6e-8f9a-0b1c2d3e4f5a",
+    "channel": "whatsapp",
+    "reference": "order-1042",
+    "status": "failed",
+    "outcome": "failed",
+    "failureReason": "131026: Message undeliverable",
+    "costAmount": null,
+    "deliveredAt": null,
+    "createdAt": "2026-12-24T19:02:16.056Z",
+    "checks": 0,
+    "nextCheckAt": null
+  }
+]
+```
+
+We ran one more case, because it is the one a receiver most easily gets wrong: the handler was made to throw on the first delivery of an event, the way a store that is down would. The receiver answered `500` and stored nothing. The same event delivered again answered `200` and stored the `failed` outcome, and a third delivery answered `200` and changed nothing.
+
+For the SMS side, the same local run pointed `STARTMESSAGING_BASE_URL` at a stand-in that answers in the reference's response shape: `sent` on the first check and `delivered` on the second. The row read `"status": "sent"` with `"checks": 1` three seconds after the send, and `"outcome": "delivered"`, `"costAmount": "0.2500"` and `"checks": 2` after nine. That proves the loop, not the live API. To see it against the real one, post your own number to `/login/sms-otp`, wait, and read `/delivery/` followed by the `reference` it returned.
+
+## Problems you will hit
+
+Most failures in this build come from the raw body, the shared request budget or state kept in memory.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Every webhook answers `401` | The body was parsed before verification, the `whsec_` prefix was stripped, or the dot between timestamp and body is missing | Mount the route before `express.json()` and use the whole secret as text |
+| `401` only after rotating the secret | The receiver compares the first `v1=` value only | Accept any of the values; the old secret keeps signing for 24 hours |
+| A status applied twice | At-least-once delivery | Deduplicate on the body's `id` and keep statuses forward-only |
+| A redelivered event is skipped and its status never stored | The event id was marked as handled before the handler ran, and the handler threw | Mark the id after the handler, or in the same transaction |
+| Logins start failing with `429` | Status polling used up the 1,200 requests a minute per IP that sends and verifies share | Cap checks per second and pause the whole poller on a `429` |
+| Rows stay without an outcome after a deploy | The schedule lived in process memory | Keep `nextCheckAt` in the database |
+| The endpoint is turned off, `disabledReason: "failing"` | 50 exhausted deliveries in a row, or 24 hours of failing with at least 3 exhausted | Fix it, turn it back on in the dashboard, redeliver from its delivery log |
+| A wallet charge for an `unconfirmed` message | It was delivered after the last check, and the charge follows delivery | Re-check `unconfirmed` rows once a day |
+
+## Going to production
+
+The in-memory store is the first thing to replace: use one table with the same fields as `store.js`, and everything else follows from that.
+
+- **The table.** Make the message id the primary key, index `reference`, and index the rows that still need a check (no outcome, `nextCheckAt` set) so the poller's query stays small however many settled rows exist. Our [OTP verification flow](/blog/otp-verification-flow) shows the login-attempt record the `reference` points back to.
+- **More than one instance.** Claim due rows inside a transaction with `FOR UPDATE SKIP LOCKED`, or run each check as a delayed job in a queue. Our post on [queue-based OTP delivery with BullMQ](/blog/queue-based-otp-delivery-bullmq-redis-india) sets one up for sending. The 1,200 requests a minute are counted per IP, so instances behind one outgoing address share one budget.
+- **Event ids.** Replace the `Set` with a unique key on the event id, written in the same transaction as the status change, so an event is either applied and remembered or neither. Keep ids for longer than the retry span of about 20 hours.
+- **Late deliveries.** Re-check `unconfirmed` SMS rows once a day and compare delivered rows' `costAmount` with your wallet debits. The reference sets no time after which `sent` can no longer become `delivered`, so how long you keep re-checking is your call.
+- **Act on the outcome.** A `failed` or `unconfirmed` row is the trigger to offer a resend or a second channel; the [SMS OTP and email fallback architecture](/blog/sms-otp-email-fallback-architecture) shows one.
+- **Team plan.** It includes one webhook endpoint, so staging and production cannot each have their own in one workspace.
+
+## Frequently Asked Questions
+
+**Q: Does the StartMessaging SMS API have delivery webhooks?**
+
+A: No. The SMS OTP API reports delivery only when you ask, through `GET /messages/:id` with the `messageId` from the send response. The WhatsApp API is the one with webhooks: it posts signed `message.sent`, `message.delivered`, `message.read` and `message.failed` events to your endpoint.
+
+**Q: How often should I poll an OTP delivery status?**
+
+A: Often at first, then less. This build checks at 2, 7, 17, 37, 77, 157 and 277 seconds after the send and stops at the first `delivered` or `failed`, so one OTP costs at most 7 status requests. The schedule is our choice, not an API rule; the rule is 1,200 requests a minute per IP across all endpoints.
+
+**Q: How do I verify a StartMessaging WhatsApp webhook signature?**
+
+A: Compute HMAC-SHA256 over the `X-SM-Timestamp` value, a dot and the raw request body, using the whole `whsec_` secret as the key. Compare the hex digest in constant time with each `v1=` value in `X-SM-Signature` and accept if any matches. Refuse a timestamp more than 5 minutes from your clock.
+
+**Q: Am I charged for an OTP that shows failed?**
+
+A: No. An SMS OTP costs ₹0.25 and is charged when its status becomes `delivered`; a `failed` message is not charged. The reference's sample of a delivered message carries a `costAmount` of `0.2500`. On WhatsApp, Meta bills your own WhatsApp Business Account and StartMessaging adds no per-message fee.
+
+**Q: What happens if my webhook endpoint is down?**
+
+A: Each failed delivery is retried after 1 minute, 5 minutes, 30 minutes, 2 hours, 6 hours and 12 hours, seven attempts in about 20 hours. An endpoint that keeps failing is turned off, and events are not kept while it is off. Look up messages you still care about with `GET /api/v1/messages/{id}`.
+
+---
+
+Start with the SMS poller if you send SMS OTPs today: it needs no public endpoint, only the `messageId` you already receive. To send your first OTP, create an API key at [app.startmessaging.com](https://app.startmessaging.com/register).

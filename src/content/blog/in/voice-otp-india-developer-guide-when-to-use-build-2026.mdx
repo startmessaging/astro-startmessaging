@@ -1,7 +1,8 @@
 ---
-title: "Voice OTP in India: 2026 Developer & Build Guide"
-description: "Rural network gaps and SMS delays increase OTP failures in India. Learn when to use Voice OTP, how it works under TRAI, and how to build a Node.js fallback."
+title: "Voice OTP in India (2027): When to Use It and How to Build It"
+description: "Voice OTP in India for 2027: when to add a call behind SMS OTP, what TRAI's A2P call rules require, vendor prices read on 25 December 2026, and Node.js code."
 publishedAt: "2026-07-02"
+updatedAt: "2026-12-25"
 category: "guides"
 country: "in"
 author: "StartMessaging Team"
@@ -11,9 +12,9 @@ keywords:
   - "voice otp vs sms otp india"
   - "voice call otp india developer"
   - "ivr otp india"
-  - "voice otp for rural india"
-  - "voice otp bsnl india"
-  - "otp delivery rural india"
+  - "voice otp price india"
+  - "voice otp dlt registration india"
+  - "a2p call declaration trai"
   - "voice otp node.js india"
   - "automated voice call otp india"
 relatedSlugs:
@@ -21,355 +22,253 @@ relatedSlugs:
   - "sms-pumping-fraud-india-otp-detection-prevention"
   - "cash-on-delivery-otp-verification-india-ecommerce-cod-fraud"
   - "cnap-caller-name-display-voice-otp-india"
-image: "/blog/images/voice-otp-india-developer-guide-when-to-use-build-2026.webp"
 featured: false
+summary: "A voice OTP is an automated call that reads a login code aloud. In India it belongs behind SMS, as a call the user requests when no text arrives. Prices read on 25 December 2026 run from ₹0.22 a call to about ₹4.60 a minute at Twilio (₹9.25 through Twilio Verify), and TRAI wants automated calls declared in advance."
 ---
 
-Ramesh, an agricultural coordinator in a remote district of Himachal Pradesh, was trying to log into a cooperative banking app to verify a fertilizer subsidy. The screen displayed a countdown: "Resending OTP in 59 seconds." But Ramesh's phone, connected to a BSNL cell tower five kilometers away, remained silent. By the time the SMS arrived forty minutes later in a bulk burst, the session had long expired. Ramesh wasn't alone; over 18% of the bank's rural sign-ups were abandoning checkouts because of the same SMS delivery gap.
+Voice OTP is an automated call that reads a one-time code aloud. In India it belongs behind SMS, for users who missed the text or cannot read it. A call costs from ₹0.22 at one Indian vendor to about ₹4.60 a minute at Twilio (₹9.25 through Twilio Verify), and TRAI requires automated calls to be declared in advance.
 
-For developers building verification pipelines for the Indian market, solving the last-mile delivery challenge is critical. While urban centers enjoy high-speed 5G connectivity, deep rural and semi-urban geographies frequently experience network congestion and high SMS latencies. Standard SMS-based verification flows fail regularly under these conditions, particularly on state-owned networks like BSNL. For these user segments, voice-based verification—delivering a verification code via an automated voice call—is the most reliable alternative.
+This page is the voice OTP India build guide for a team adding a call from another vendor: when a call is worth it, what TRAI's text says, what vendors charge and the Node.js code. StartMessaging does not offer voice OTP, flash call or a voice fallback. We send SMS OTP through the [OTP API](/otp-api) at ₹0.25 per delivered OTP, and WhatsApp authentication templates through the WhatsApp API. The definition is in [what voice OTP is](/blog/what-is-voice-otp), and the channel-by-channel comparison is in [voice OTP vs SMS OTP](/blog/voice-otp-vs-sms-otp-india).
 
----
+## How a Voice OTP Call Works
 
-## What Voice OTP Is and How It Differs From SMS OTP
+A voice OTP is the same [one-time password](/blog/what-is-otp) as an SMS OTP, carried by a phone call: your server makes the code, a voice vendor dials the number, and a recorded or text-to-speech voice reads the digits when the user answers.
 
-Voice OTP is an automated outbound phone call placed directly to a user's mobile or landline number. When the customer answers the call, an Interactive Voice Response (IVR) system powered by a text-to-speech (TTS) engine reads the verification code aloud. The message is typically played twice, separated by a brief pause, to ensure the customer can write down the numbers. Because this method relies on standard voice channel routing rather than cellular data or SMS queues, it bypasses messaging delays and works on any phone that can receive calls.
+1. The user asks for a code, or asks for a call because the SMS has not arrived.
+2. Your backend creates a 4 to 6 digit code and stores it with an expiry.
+3. Your backend calls the voice vendor's API with the phone number and the code.
+4. The vendor places the call through an operator. If the user answers, the voice reads the code, usually twice.
+5. The user types the code into your app, and your backend checks it exactly as it would for an SMS.
 
-Developers often confuse voice OTP with other voice-based verification systems, which can lead to integration errors. The following three technologies are distinct and serve different purposes:
+Two things differ from SMS. The call has to be answered at that moment, where a text waits in the inbox. And nothing on the phone can read a spoken code, so the SMS autofill that Android and iOS offer has no voice equivalent: the user always listens and types.
 
-1.  **Voice OTP (Interactive Voice Response):** An outbound call where a text-to-speech engine or pre-recorded audio file reads a dynamic 4-to-6 digit code to the listener. This post focuses on implementing this specific channel.
-2.  **Missed Call Verification:** A verification flow where the system displays a phone number to the user and prompts them to call it. Once the call rings, the system automatically drops the call and verifies the user's identity based on their caller ID (CLI). This is a different product with a different pricing model.
-3.  **Flash Call Verification:** An automated verification method where the app requests a call to the user's device. The application reads the incoming caller ID directly from the device's call logs to verify the user without requiring them to answer the call. This method is limited to Android devices with call log permissions and is not supported on iOS or feature phones. For a deeper look, see our guide on [flash call verification vs SMS OTP](/blog/flash-call-verification-india-vs-sms-otp-developer-review).
+Three call-based methods get mixed up, and only the first reads a code aloud.
 
-```
-┌────────────────────────────────────────────────────────────────────────┐
-│                   Comparison of Voice Verification Channels             │
-└────────────────────────────────────────────────────────────────────────┘
-  [Voice OTP / IVR]           [Missed Call Auth]          [Flash Call Auth]
-  • User answers call         • User calls system         • App reads call logs
-  • TTS reads code aloud      • Call drops automatically  • Bypasses user input
-  • Works on all phones       • Verifies caller ID        • Limited to Android
-```
+| Method | Who calls whom | How the number is proved | What it needs |
+|---|---|---|---|
+| Voice OTP | The system calls the user | The user hears a code and types it | Any phone that can take a call |
+| Missed call verification | The user calls a number shown on screen | The system sees the caller's number and drops the call | The user to place a call |
+| Flash call | The system calls and hangs up | The app reads the calling number, whose last digits are the code | An Android app allowed to see the incoming number |
 
-### Call Completion Rates vs. SMS Delivery
-In areas with weak signal coverage or congested SMS gateways, voice calls have higher delivery priority on carrier networks. Voice OTP channels typically achieve an 85% to 90% answer rate on the first attempt. With a single automated retry, completion rates rise to 93% to 95%.
+Flash call is a separate decision with its own platform limits. The comparison is in [flash call vs SMS OTP](/blog/flash-call-verification-india-vs-sms-otp-developer-review), and the definition is in [what flash call authentication is](/blog/what-is-flash-call-auth).
 
-For users with feature phones (which make up roughly 15% of the mobile market in India), voice calls are more visible than SMS messages. Feature phones often have limited storage, and when a user's SMS inbox is full, incoming SMS verification codes are blocked by the device. A voice call bypasses this storage limit entirely.
+## When Voice OTP Is Worth Adding, and When SMS Is Enough
 
-### Cost Dynamics of Voice OTP in India
-Voice OTP is more expensive than standard SMS verification. In India, a transactional SMS OTP costs between ₹0.12 and ₹0.25, while a voice OTP call ranges from ₹0.35 to ₹0.65 depending on call duration (typically billed in 15-second increments).
+Add voice as a second channel the user can ask for, and keep SMS as the first attempt. At 2Factor, whose price page lists both, a voice OTP costs about twice an OTP SMS; a call also rings a phone that may be in a meeting, and it fails whenever nobody picks up. It is worth having for the logins a text cannot complete.
 
-While the cost per transaction is higher, voice verification is often more cost-effective when evaluating customer acquisition costs. If an SMS fails to deliver, the merchant loses a customer signup. Paying an extra ₹0.30 to verify that customer via voice call is a small price to pay to secure the acquisition.
+| Situation | What to do |
+|---|---|
+| The user says the SMS did not arrive, or `GET /messages/:id` shows `failed` | Offer "Call me instead" |
+| The user cannot read the text (low vision, low literacy) | Offer the call from the first screen |
+| The number is a landline | Voice is the only code channel; our SMS API accepts Indian mobile numbers only |
+| Your users are inside an app on a smartphone with WhatsApp | Consider a WhatsApp authentication template as the second channel |
+| Frequent, low-value checks such as a session refresh | SMS only; a ringing phone for each one is a nuisance |
+| The user may be in a meeting, a hospital ward or a classroom | SMS first, and let the user choose the call |
 
----
+A call travels over the voice network, not the SMS path, so a delayed text does not hold it up. It fails in its own ways:
 
-## When Voice OTP Is the Right Answer for Your App
+- **Nobody answers.** A user who does not pick up unknown numbers never hears the code. What the caller name display rules change is covered in [CNAP and voice OTP](/blog/cnap-caller-name-display-voice-otp-india).
+- **Misheard digits.** Read the code digit by digit, twice, and let the user ask for the call again.
+- **Call forwarding.** A forwarded call reads the code to whoever holds the other phone. A DoT order of 28 March 2024, as reported by PTI (DoT's own copy did not open for us on 25 December 2026), told operators to discontinue USSD-based call forwarding, the `*401#` codes, from 15 April 2024 till further notice because the facility was being misused. Forwarding set up by other means still exists, so a voice OTP is no stronger proof of possession than an SMS.
+- **Abuse.** An endpoint that makes any phone ring is a harassment tool. Limit calls per code and per number, separately from your SMS limits.
+- **Language.** The prompt and the digits must be in a language the user follows. Check which languages your vendor's text-to-speech supports before you promise one.
 
-Because voice calls are more expensive than SMS and can disrupt users in quiet environments, they should be used strategically. E-commerce and fintech brands should implement a clear routing framework to determine when to use voice calls.
+## What TRAI's Rules Say About an Automated OTP Call
 
----
+TRAI's commercial communication regulations, TCCCPR 2018, cover voice calls as well as SMS, and four parts of them bear on a voice OTP. Each was read in TRAI's own documents on 24 December 2026.
 
-### Use Voice OTP as the Primary Channel When:
+> This is informational content, not legal advice. Consult a lawyer for your specific situation.
 
-*   **Your User Base is Rural:** If a high percentage of your users reside in districts where BSNL is the dominant carrier (such as parts of Jammu & Kashmir, the Northeast states, and rural hill districts), standard SMS delivery will be inconsistent.
-*   **Your Target Audience is Older:** If your application serves users aged 55 and older, voice calls are often preferred. This demographic answers phone calls more reliably than they read or navigate SMS notification headers, especially on feature phones.
-*   **You Build for the BFSI or Government Sectors:** Financial services, agricultural apps, and pension portals serve a large number of feature phone users who rely on voice verification for access.
-*   **Operator SMS Latency is High:** If your analytics show that SMS delivery times for a specific operator or regional circle consistently exceed 8% latency, route those signups to voice immediately.
+**An OTP call is a service call.** Regulation 2(bh)(i), as substituted by the [Third Amendment](https://www.trai.gov.in/sites/default/files/2026-09/Regulation_18092026.pdf) notified on 18 September 2026, defines a "Service message or Service Call" to include "OTPs for authentication, such as app login, password reset, two-factor authentication", and says such messages or voice calls "are not promotional in nature and do not require Explicit Consent". A subscriber's `BLOCK PROMO` preference blocks promotional communication only, as the [TRAI rules hub](/blog/trai-sms-rules-india) explains.
 
----
+**An automated call must be declared in advance.** Regulation 2(ea) defines an A2P call as a voice call "initiated by an application, software system, or automated platform without direct human dialling", including autodialled, robo and pre-recorded calls. A voice OTP placed by software fits that wording as we read it, and TRAI's explanatory memorandum records stakeholders naming "voice-based OTPs" among such calls. Regulation 4 then says "Every Sender shall declare to the Originating Access Provider (OAP), in advance, about the use of Application-to-Person (A2P) calls", with the calling-number ranges, and the operator records the declaration on the DLT platform. A call made without it "shall be treated as Unsolicited commercial communication". Regulation 4 starts sixty days after Gazette publication, about 17 November 2026 counted from the notification date.
 
-### Use Voice OTP as a Secondary Fallback When:
+**The number series matters.** Regulation 3 allows commercial communication only from registered headers or from number series assigned for it. The memorandum lists them: the 140 series for promotional calls, the 1600 series for government and for service and transactional calls by entities in the BFSI sector, and the 1601 series for service and transactional calls by other sectors, opened in phases. Regulation 21A says numbers from these series are not to be flagged to recipients as suspected spam, and regulation 34A bars call-management apps from tagging, blocking or filtering them. The sectors and turnover test for the 1601 series are in the [Third Amendment guide](/blog/tcccpr-third-amendment-sms-developer-guide).
 
-*   **The SMS Delivery Webhook Times Out:** If your system does not receive a "delivered" status callback from your SMS gateway within 30 to 45 seconds, escalate the verification request to voice automatically. For troubleshooting slow SMS delivery, see our guide on [resolving delayed SMS delivery](/blog/sms-otp-slow-delivery-fix-india).
-*   **The User Requests a Call:** Always include a "Call me instead" button on your OTP input screen. This allows users who are not receiving SMS codes to request a voice call manually.
-*   **The Number Belongs to the BSNL Network:** Use a phone number intelligence lookup to identify BSNL numbers during signup. If a number is identified as BSNL, route the verification to voice to bypass messaging queues.
+**The per-minute charge has not started.** Regulation 35A lets the terminating operator charge the originating operator up to ₹0.05 per minute on A2P calls, with none on calls from the 140, 1600 or 1601 series. The [Fourth Amendment](https://www.trai.gov.in/sites/default/files/2026-11/Regulation_TCCCPR_04112026.pdf) of 4 November 2026 says it comes into force on a date TRAI appoints, and none had been appointed when read.
 
----
+Voice OTP is not exempt from DLT registration in the regulation's text. The declaration in regulation 4 is recorded on the DLT platform, regulation 3 requires a sender to be registered with an operator, and the definition of a content template for transactions covers a "transactional voice call, service call" as well as messages. What vendors say is narrower: Edesy's price page, for example, says voice OTP needs no SMS DLT template registration (`https://www.edesy.in/voice-otp/pricing`, read on 25 December 2026). Ask your voice vendor three things: whether your use is declared to the operator as A2P, which number series your calls leave from, and in whose name the sender is registered.
 
-### Do Not Use Voice OTP as the Primary Channel When:
+## What Voice OTP Costs at Other Vendors
 
-*   **Users are in Professional Environments:** If your product is primarily used in offices, hospitals, or libraries, unexpected phone calls can be disruptive and lead to rejected calls.
-*   **Your App is Focused on Urban Demographics:** If your user base is concentrated in Tier 1 metros where SMS delivery rates are above 97%, the extra cost of voice calls is not justified.
-*   **Transactions are Frequent:** Do not use voice OTP for high-frequency actions like session refreshes or minor profile updates. Use voice calls only for high-value actions like registration, password resets, and transaction approvals.
+On the four vendors' price pages we opened, a voice OTP costs from ₹0.22 a call to about ₹4.60 for a one-minute call at Twilio's list rate, or about ₹9.25 when that call goes through Twilio Verify. A delivered SMS OTP on our API is ₹0.25. Every row below was read on the vendor's own page on 25 December 2026.
 
----
+| Vendor | Printed price | Unit and conditions | Page |
+|---|---|---|---|
+| 2Factor | ₹0.35, ₹0.28 or ₹0.22 on its Starter, Growth and Enterprise columns | Per voice OTP call; billed for connected calls only; 18% GST extra | `https://2factor.in/v4/pricing.html` |
+| Plivo | ₹0.38 a minute | Calls within India; "Pulse is 30 seconds"; number rental ₹200 a month | `https://www.plivo.com/voice/pricing/in/` |
+| Edesy | ₹1.50 per answered minute | One-minute minimum; unanswered calls not charged; 18% GST extra | `https://www.edesy.in/voice-otp/pricing` |
+| Twilio | $0.0496 a minute to Indian mobiles | The call only; Verify adds $0.05 per successful verification | `https://www.twilio.com/en-us/voice/pricing/in` and `https://www.twilio.com/en-us/verify/pricing` |
 
-## How Indian Telecom Handles Voice OTP Calls
+Dollar prices are converted at ₹92.8311 per US dollar, the FBIL reference rate shown on rbi.org.in for 24 December 2026. That makes Twilio's call ₹4.6044 a minute, and a call through Twilio Verify ($0.0496 + $0.05 = $0.0996) ₹9.2460 if it is billed as one minute. On the same 2Factor page an OTP SMS is ₹0.17, ₹0.14 or ₹0.12, so a voice OTP there costs about twice the SMS at each level (0.35 ÷ 0.17 = 2.06).
 
-Voice traffic in India is regulated by the Telecom Regulatory Authority of India (TRAI). However, the infrastructure used for voice calls differs from the Distributed Ledger Technology (DLT) framework used for SMS.
+Say an app sends 1,00,000 login codes a month by SMS and 3,000 of those logins end in a connected voice call. The 3% is an assumption; replace it with your own figure.
 
-```
-┌──────────────────────────────────────────────────────────┐
-│              Voice OTP Outbound Call Path                │
-└──────────────────────────────────────────────────────────┘
-  [Backend API Trigger] ──> [Voice Provider Gateway] ──> [Carrier Voice Network]
-                                                                │
-  ┌─────────────────────────────────────────────────────────────┘
-  ▼
-  [Airtel / Jio / Vi / BSNL PSTN Interconnect] ──> [End-User Device Rings]
-```
+| Line | Arithmetic | Monthly cost |
+|---|---|---|
+| SMS OTP on our API | 1,00,000 × ₹0.25, if every SMS is delivered | ₹25,000 |
+| Voice at 2Factor's Starter price | 3,000 × ₹0.35 = ₹1,050, plus 18% GST | ₹1,239 |
+| Voice at Plivo | 3,000 × ₹0.38, each call billed as one minute | ₹1,140 |
+| Voice at Edesy | 3,000 × ₹1.50 = ₹4,500, plus 18% GST | ₹5,310 |
+| Voice at Twilio's list rate | 3,000 × ₹4.6044, one minute each | ₹13,813 |
+| Voice through Twilio Verify | 3,000 × ₹9.2460 | ₹27,738 |
 
-### Exemption from DLT Registration
-The most significant operational benefit of voice OTP is that it does not require DLT template registration. Because the DLT registry only covers SMS traffic, voice services are exempt. 
+At an Indian vendor's entry price the voice fallback adds about 5% to the SMS bill (₹1,239 on ₹25,000). Through Twilio Verify the same 3,000 calls cost more than all 1,00,000 SMS OTPs. Our ₹0.25 is charged only when the operator confirms delivery. The only thing added is Razorpay's gateway fee when you top up: 2% plus GST on that fee.
 
-Developers can update their voice scripts and verification messages without waiting for carrier template approvals. This makes voice calls a useful fallback when SMS templates are delayed or rejected in the DLT portal.
+The price pages leave three things out. None of the pages we read says which number series its calls leave from. Plivo's page does not say whether tax is added, and Twilio's gives no billing unit shorter than a minute. And if Regulation 35A is ever brought into force, a per-minute charge between operators may reach the price of calls from ordinary numbers. SMS prices across providers are in the [OTP API pricing comparison](/blog/otp-api-pricing-comparison-india).
 
-### DND and NDNC Regulations
-Commercial promotional calls are strictly regulated under the National Do Not Call (NDNC) registry. However, voice calls containing OTPs are classified as **Service Implicit** transactions. 
+## Build It: A Voice Call Behind SMS OTP in Node.js
 
-As long as your voice provider routes your traffic through transactional voice gateways, your calls will bypass DND blocks. Ensure your provider does not use promotional routes, as those calls will be blocked for users registered on DND.
+The build is four endpoints on your own backend: send the code by SMS, report the SMS status, place a call when the user asks, and check the code. You need Node.js 18 or later, Express 5 (it turns a rejected async handler into a 500), Redis with the `redis` client version 4 or later, a StartMessaging API key (a one-time KYC is needed before live sending) and an account with a voice vendor.
 
-### Caller ID Formatting
-When a voice call is placed to a user, the incoming number format is critical for call completion rates. Calls displaying "unknown" or "private number" are often rejected by users or blocked by spam filters (like Truecaller).
+Four decisions shape the code:
 
-Ensure your voice provider routes calls using a clean, numeric caller ID (such as a local landline number or a registered carrier shortcode). A recognizable caller ID increases answer rates by up to 35%. Since 1 November 2026 CNAP shows your registered name on every 4G and 5G call; the [CNAP and voice OTP post](/blog/cnap-caller-name-display-voice-otp-india) covers registration and the answer-rate impact.
+- **Your backend makes the code.** The voice vendor has to be told what to read, so generate the code yourself and send the same digits to our API as `variables.otp`. If you send SMS only, leave out `variables`, let the API generate the code and check it with `POST /otp/verify`.
+- **One code for both channels.** The user enters the same six digits whether the text or the call delivered them.
+- **The user asks for the call.** A call nobody requested is an interruption, and it is the abuse case.
+- **Poll for delivery.** The SMS API has no delivery webhooks, so the screen learns the status from `GET /messages/:id`.
 
-### Verification Call Retry Logic
-If a customer does not answer the verification call, do not spam them with consecutive dial attempts. The best-practice retry pattern is:
-
-1.  **Call 1:** Place the first call and let it ring for 30 seconds.
-2.  **Wait:** If unanswered, wait 45 seconds before attempting a retry.
-3.  **Call 2:** Place a second call. If this call is also unanswered, stop automated dial attempts.
-4.  **Fallback:** Update the user interface to show a "Resend via SMS" button, allowing the user to request a text message manually.
-
----
-
-## Full Implementation in Node.js
-
-To build a reliable verification system, your backend should support both SMS and Voice OTP, with automated logic to switch channels when delivery delays occur.
-
-```
-                   ┌──────────────────────────────────────┐
-                   │           App Backend                │
-                   └──────────┬──────────────┬────────────┘
-                              │              │
-                   (1) Check  │              │ (2) Store in Redis
-                       Prefix │              ▼
-                              │      ┌───────────────┐
-                              ▼      │   Redis DB    │
-                      Is BSNL Range? └───────────────┘
-                              │
-             ┌─── Yes ────────┴──────── No ───┐
-             ▼                                ▼
-     ┌───────────────┐                ┌───────────────┐
-     │ Send Voice    │                │ Send SMS      │
-     │ Gateway API   │                │ API Route     │
-     └───────────────┘                └───────┬───────┘
-                                              │
-                                       (3) DLR Timeout?
-                                              ▼
-                                      ┌───────────────┐
-                                      │ Trigger Voice │
-                                      │ Fallback Call │
-                                      └───────────────┘
-```
-
-The Node.js implementation below demonstrate how to cache verification codes in Redis, identify BSNL numbers, send an SMS, and escalate to a voice call if delivery callbacks are delayed:
+The voice request below is a placeholder, because every vendor's API differs: map `to`, `code`, `language` and `repeat` to your vendor's fields.
 
 ```javascript
-const express = require('express');
-const axios = require('axios');
-const redis = require('redis');
-const crypto = require('crypto');
+import express from 'express';
+import { createClient } from 'redis';
+import { createHash, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
+
+const SMS_API = 'https://api.startmessaging.com';
+const smsHeaders = {
+  'Content-Type': 'application/json',
+  'X-API-Key': process.env.STARTMESSAGING_API_KEY,
+};
+
+const redis = createClient({ url: process.env.REDIS_URL });
+await redis.connect();
 
 const app = express();
 app.use(express.json());
 
-// Initialize Redis Client
-const redisClient = redis.createClient({ url: process.env.REDIS_URL });
-redisClient.connect().catch(console.error);
+const load = async (id) => JSON.parse((await redis.get(`otp:${id}`)) ?? 'null');
+const digest = (value) => createHash('sha256').update(String(value)).digest();
 
-// API Configurations
-// SMS OTP: StartMessaging
-const SMS_API_URL = 'https://api.startmessaging.com/otp/send';
-const API_KEY = process.env.STARTMESSAGING_API_KEY;
-
-// Voice OTP: a separate voice provider (StartMessaging does not offer voice OTP).
-// The URL and key below are placeholders for that provider's API.
-const VOICE_API_URL = process.env.VOICE_PROVIDER_OTP_URL;
-const VOICE_API_KEY = process.env.VOICE_PROVIDER_API_KEY;
-
-// BSNL Mobile Number Series (TRAI allocated prefix ranges)
-const BSNL_PREFIXES = ['94', '95', '73', '77', '90'];
-
-function isBsnlNumber(phoneNumber) {
-  // Normalize number format (remove country code +91 or 91)
-  const cleanNumber = phoneNumber.trim().replace(/^(\+91|91)/, '');
-  const prefix = cleanNumber.substring(0, 2);
-  return BSNL_PREFIXES.includes(prefix);
+// The SMS status: initiated, queued, sent, delivered or failed.
+async function smsStatus(attempt) {
+  if (!attempt.messageId) return 'failed';
+  const status = await fetch(`${SMS_API}/messages/${attempt.messageId}`, { headers: smsHeaders });
+  const result = await status.json();
+  return status.ok ? result.data.status : 'unknown';
 }
 
-/**
- * Endpoint to initiate verification
- */
-app.post('/api/auth/send-verification', async (req, res) => {
+// Counts in Redis so two requests at once cannot both slip under a limit.
+async function count(key, seconds) {
+  const n = await redis.incr(key);
+  if (n === 1) await redis.expire(key, seconds);
+  return n;
+}
+
+// Step 1: create the code and send it by SMS.
+app.post('/auth/otp', async (req, res) => {
   const { phoneNumber } = req.body;
-
-  if (!phoneNumber) {
-    return res.status(400).json({ success: false, error: 'Phone number required.' });
+  if (!/^\+91[6-9]\d{9}$/.test(phoneNumber ?? '')) {
+    return res.status(400).json({ error: 'INVALID_NUMBER' });
   }
+  const attemptId = randomUUID();
+  const code = String(randomInt(0, 1_000_000)).padStart(6, '0');
 
-  try {
-    // 1. Generate 6-digit OTP code
-    const otpCode = crypto.randomInt(100000, 999999).toString();
-    
-    // 2. Cache in Redis for 10 minutes (600s)
-    const redisKey = `otp:${phoneNumber}`;
-    await redisClient.set(redisKey, JSON.stringify({
-      otpCode,
-      attempts: 0
-    }), { EX: 600 });
+  const sms = await fetch(`${SMS_API}/otp/send`, {
+    method: 'POST',
+    headers: { ...smsHeaders, 'X-Idempotency-Key': attemptId },
+    body: JSON.stringify({ phoneNumber, variables: { otp: code } }),
+  });
+  const result = await sms.json();
+  const messageId = sms.ok ? result.data.messageId : null;
 
-    // 3. Channel Selection Logic
-    if (isBsnlNumber(phoneNumber)) {
-      // BSNL Range: Use Voice OTP as primary channel
-      console.log(`BSNL range detected. Routing primary verification to Voice API.`);
-      const voiceResponse = await triggerVoiceCall(phoneNumber, otpCode);
-      return res.status(200).json({
-        success: true,
-        channel: 'voice',
-        callId: voiceResponse.callId
-      });
-    }
-
-    // Default: Send SMS OTP
-    const smsResponse = await triggerSms(phoneNumber, otpCode);
-    
-    // Start a background timer to check for SMS delivery status
-    startSmsDeliveryMonitor(phoneNumber, smsResponse.data.messageId, otpCode);
-
-    return res.status(200).json({
-      success: true,
-      channel: 'sms',
-      requestId: smsResponse.data.otpRequestId
-    });
-
-  } catch (error) {
-    console.error('Verification error:', error.message);
-    return res.status(500).json({ success: false, error: 'Failed to send verification.' });
-  }
+  // The call has to read the code aloud, so the code itself is kept, for 5 minutes only.
+  const attempt = { phoneNumber, code, messageId, createdAt: Date.now() };
+  await redis.set(`otp:${attemptId}`, JSON.stringify(attempt), { EX: 300 });
+  res.status(201).json({ attemptId, sms: sms.ok ? result.data.status : result.error.code });
 });
 
-async function triggerSms(phoneNumber, otpCode) {
-  const response = await axios.post(SMS_API_URL, {
-    phoneNumber,
-    templateId: 'YOUR_TEMPLATE_ID',
-    variables: { otp: otpCode, appName: 'YourApp' }
-  }, {
-    headers: { 'X-API-Key': API_KEY, 'Content-Type': 'application/json' }
+// Step 2: the screen polls this to decide when to offer "Call me instead".
+app.get('/auth/otp/:id/status', async (req, res) => {
+  const attempt = await load(req.params.id);
+  if (!attempt) return res.status(410).json({ error: 'EXPIRED' });
+  res.json({ sms: await smsStatus(attempt) });
+});
+
+// Step 3: the user asked for a call.
+app.post('/auth/otp/:id/call', async (req, res) => {
+  const attempt = await load(req.params.id);
+  if (!attempt) return res.status(410).json({ error: 'EXPIRED' });
+  // In the first 30 seconds, call only if the SMS has already failed.
+  if (Date.now() - attempt.createdAt < 30_000 && (await smsStatus(attempt)) !== 'failed') {
+    return res.status(429).json({ error: 'WAIT_FOR_SMS' });
+  }
+  // 2 calls per code and 3 calls per number in an hour: a ringing phone is easy to abuse.
+  const perCode = await count(`otp:${req.params.id}:calls`, 300);
+  const perNumber = await count(`calls:${attempt.phoneNumber}`, 3600);
+  if (perCode > 2 || perNumber > 3) return res.status(429).json({ error: 'CALL_LIMIT' });
+
+  // Placeholder request: map these fields to your voice provider's API.
+  const call = await fetch(process.env.VOICE_PROVIDER_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${process.env.VOICE_PROVIDER_KEY}`,
+    },
+    body: JSON.stringify({ to: attempt.phoneNumber, code: attempt.code, language: 'en-IN', repeat: 2 }),
   });
-  return response.data;
-}
+  if (!call.ok) return res.status(502).json({ error: 'CALL_FAILED' });
+  res.json({ channel: 'voice' });
+});
 
-async function triggerVoiceCall(phoneNumber, otpCode) {
-  const response = await axios.post(VOICE_API_URL, {
-    to: phoneNumber,
-    code: otpCode,
-    language: 'en-IN', // Indian English TTS voice
-    repeatCount: 2
-  }, {
-    headers: { 'Authorization': `Bearer ${VOICE_API_KEY}`, 'Content-Type': 'application/json' }
-  });
-  return response.data;
-}
+// Step 4: one check for both channels. 3 tries, single use.
+app.post('/auth/otp/:id/verify', async (req, res) => {
+  const attempt = await load(req.params.id);
+  if (!attempt) return res.status(410).json({ error: 'EXPIRED' });
 
-/**
- * Background monitor to trigger Voice OTP fallback if SMS delivery report (DLR) is delayed
- */
-function startSmsDeliveryMonitor(phoneNumber, messageId, otpCode) {
-  // Wait 30 seconds before checking SMS delivery status
-  setTimeout(async () => {
-    try {
-      // Check if user has already verified their code to avoid duplicate calls
-      const redisKey = `otp:${phoneNumber}`;
-      const cached = await redisClient.get(redisKey);
-      if (!cached) return; // User already verified, data cleared from cache
+  const tries = await count(`otp:${req.params.id}:tries`, 300);
+  if (tries > 3) return res.status(429).json({ error: 'TOO_MANY_TRIES' });
 
-      // Check SMS delivery status with StartMessaging
-      const statusResponse = await axios.get(`https://api.startmessaging.com/messages/${messageId}`, {
-        headers: { 'X-API-Key': API_KEY }
-      });
+  if (!timingSafeEqual(digest(req.body.code), digest(attempt.code))) {
+    return res.status(400).json({ error: 'WRONG_CODE', triesLeft: 3 - tries });
+  }
+  await redis.del(`otp:${req.params.id}`);
+  res.json({ verified: true, phoneNumber: attempt.phoneNumber });
+});
 
-      const deliveryStatus = statusResponse.data.data.status;
-      if (deliveryStatus !== 'delivered') {
-        console.log(`SMS ${messageId} delivery delayed (status: ${deliveryStatus}). Triggering Voice OTP fallback call.`);
-        await triggerVoiceCall(phoneNumber, otpCode);
-      }
-    } catch (err) {
-      console.error('Failed in SMS delivery monitor:', err.message);
-    }
-  }, 30000);
-}
+app.listen(3000);
 ```
 
-This Node.js backend implements an automated fallback flow. It checks mobile number prefixes to identify BSNL users and routes them directly to the voice API, while monitoring SMS delivery status to escalate slower transactions to voice calls automatically.
+Save it as an `.mjs` file. Step 1 reads `data.messageId` and `data.status` from the send response; on an error it passes back `error.code`, for example `RATE_LIMIT_EXCEEDED` after 3 OTPs to one number in 5 minutes. Step 2 returns the message status: `initiated`, `queued`, `sent`, `delivered` or `failed`. We ran this file on 25 December 2026 against stubbed Express, Redis and HTTP calls to check the limits and the verify path. It has not been run against a voice vendor, so test that request with yours before release.
 
-To ensure your multi-channel system performs well, monitor these three key performance indicators:
+On the screen, show the code field at once, poll the status every few seconds, and offer "Call me instead" after 30 seconds or as soon as the status is `failed`. Then measure three things per channel:
 
-1.  **Channel Distribution Rate:** Track what percentage of verification requests go through SMS vs. Voice. If voice calls exceed 15% of your traffic, optimize your SMS configurations.
-2.  **Voice Completion Rate (Target: >88%):** The percentage of voice calls successfully answered and verified. If this is low, check your caller ID settings.
-3.  **blended OTP Acquisition Cost:** Monitor the average cost to verify a user across both channels. A balanced setup should see only a slight cost increase while delivering much higher verification rates.
-
----
-
-## Cost Model and ROI at Scale
-
-To justify the higher cost of voice calls to your finance team, calculate the return on investment (ROI) based on customer acquisition metrics.
-
-Let's compare the costs of using SMS-only verification vs. a multi-channel setup with Voice fallback:
-
-| Metrics | Scenario A: SMS Only | Scenario B: SMS + Voice Fallback |
-| :--- | :--- | :--- |
-| **Total Signup Attempts** | 100,000 | 100,000 |
-| **SMS Delivery Success Rate** | 93% (7% failed delivery) | 93% |
-| **Successful Verifications** | 93,000 | 93,000 (SMS) + 5,500 (Voice) |
-| **Abandoned Registrations** | 7,000 | 1,500 (80% recovery rate) |
-| **Blended Verification Cost** | ₹15,000 (at ₹0.15 per SMS) | ₹15,000 (SMS) + ₹2,750 (5,500 voice calls at ₹0.50) |
-| **Total Program Cost** | ₹15,000 | ₹17,750 (an increase of ₹2,750) |
-
-In Scenario A, the brand loses 7,000 potential registrations due to failed SMS delivery. In Scenario B, the system triggers voice calls to recover 5,500 of those users.
-
-For a business with a Customer Lifetime Value (LTV) of ₹1,500, recovering 5,500 signups generates ₹82.5 lakh in additional value. 
-
-Spending ₹2,750 on voice verification to secure this value represents an exceptional return on investment.
-
----
+1. The share of login attempts that end in a call. A rising share points at an SMS problem to fix first.
+2. Connected calls as a share of calls placed. A low share means users are not picking up.
+3. Cost per verified login, SMS and voice separately, so the fallback is judged on what it recovers.
 
 ## Frequently Asked Questions
 
-**Q: Does voice OTP require DLT registration in India?**
+**Q: Does voice OTP need DLT registration in India?**
 
-A: No, TRAI regulations for DLT registration only apply to SMS traffic. Outbound voice calls and IVR services do not require template pre-registration, allowing you to update your scripts and codes without waiting for carrier approvals.
+A: TRAI's regulations do not exempt it. An automated call must be declared to the originating operator in advance and that declaration is recorded on the DLT platform, a sender must be registered with an operator, and the content template definition covers service calls. Some vendors say no SMS-style template registration is needed for a voice OTP. Ask your vendor what it registers and declares for you.
 
-**Q: What is the difference between voice OTP, missed call verification, and flash call verification?**
+**Q: How much does a voice OTP call cost in India?**
 
-A: Voice OTP is an outbound call where a text-to-speech engine reads a code aloud. Missed call verification requires the user to place a call to a number displayed on the screen. Flash call verification uses an automated call to the user's phone, which an Android application reads directly from call logs to verify identity.
+A: On vendor pages read on 25 December 2026: ₹0.22 to ₹0.35 per connected call at 2Factor, ₹0.38 a minute at Plivo, ₹1.50 per answered minute at Edesy, and $0.0496 a minute to Indian mobiles at Twilio, about ₹4.60. Twilio Verify adds $0.05 per successful verification. The Indian vendors' prices exclude 18% GST where their pages say so.
 
-**Q: How does voice OTP handle users who don't pick up?**
+**Q: Will a voice OTP reach a number registered for DND?**
 
-A: The system wait for a delivery response from the voice gateway. If a call goes unanswered, busy, or is rejected, the system waits 45 seconds before placing a second call. If that attempt also fails, the backend stops call attempts and prompts the user to request an SMS.
+A: An OTP call for authentication is a service call under regulation 2(bh)(i) of TCCCPR, and the subscriber preference that replaced `FULLY BLOCK`, called `BLOCK PROMO`, blocks promotional communication only. The call still has to be answered, and a call made by software without the advance A2P declaration is treated as unsolicited commercial communication.
 
-**Q: Is voice OTP compliant with RBI's authentication directions?**
+**Q: Does StartMessaging offer voice OTP or a voice fallback?**
 
-A: Yes, the RBI's 2025 Authentication Directions permit voice-based authentication as a valid out-of-band factor, provided the call is routed through secure voice gateways and logs are recorded for compliance audits. For more details on compliance, see our [RBI developer guide](/blog/rbi-authentication-directions-2025-developer-guide).
+A: No. StartMessaging sends SMS OTP in India at ₹0.25 per delivered OTP, with a fixed approved message and no DLT registration on your side, and WhatsApp authentication templates through its WhatsApp API on your own WhatsApp Business Account. A voice call has to come from a separate vendor that your backend calls.
 
-**Q: What does a voice OTP call sound like to the end user?**
+**Q: What is the difference between voice OTP, missed call verification and flash call?**
 
-A: When the customer answers, they hear a clear, computer-generated voice stating: *"Hello, your verification code is 4, 8, 2, 9, 1, 0. I repeat, your code is 4, 8, 2, 9, 1, 0. Thank you."*
-
-**Q: Can I use voice OTP for BSNL users specifically?**
-
-A: Yes, you can identify BSNL phone numbers by checking their prefixes against carrier ranges allocated by TRAI. If a number is identified as BSNL, your backend can route the verification request to the voice API immediately, avoiding SMS network queues.
+A: In a voice OTP the system calls the user and reads a code aloud. In missed call verification the user calls a displayed number and the system recognises the caller. In a flash call the system calls and hangs up, and an Android app reads the calling number, whose last digits are the code.
 
 ---
 
-## Multi-Channel Verification with StartMessaging
-
-StartMessaging handles the SMS side of this setup. It does not offer voice OTP or automatic voice fallback, so the voice calls in this guide come from a separate voice provider that your backend calls:
-
-*   **SMS OTP API:** Send codes with `POST /otp/send`, verify them with `POST /otp/verify`, and poll `GET /messages/:id` for the delivery status that drives your voice escalation.
-*   **No DLT Paperwork:** Send OTPs over pre-approved DLT routes without registering your own entity or templates.
-*   **Voice Layer:** Pick a separate voice provider with transactional routes and a clean caller ID, and trigger it from the same backend logic.
-*   **DPDP Compliance:** Automate your log handling to purge personal data within 90 days, keeping your verification systems compliant with national privacy laws.
-
-Ready to improve your delivery rates? [Create a free account on StartMessaging](https://app.startmessaging.com/register) to integrate the SMS OTP API today.
+Put SMS first, add "Call me instead" behind it, and ask your voice vendor about the A2P declaration before the first call goes out. For the SMS side, [create an account](https://app.startmessaging.com/register) and send at ₹0.25 per delivered OTP with [no DLT registration](/dlt-free-otp); for a second channel inside the app, an authentication template on the [WhatsApp API](/whatsapp) runs on your own WhatsApp Business Account, and Meta bills that message to you directly.

@@ -1,78 +1,210 @@
 ---
-title: "OTP SMS Going Over 160 Characters? Fix Guide"
-description: "When an OTP SMS exceeds 160 characters: GSM-7 vs UCS-2 encoding, multi-part segments, the cost impact in India, and template tightening that keeps one segment."
+title: "OTP SMS Going Over 160 Characters? How to Fix the Split"
+description: "The OTP 160 character limit explained: where an SMS splits at 160, 306 and 459 characters, what the extra part costs, and how to trim a DLT template to fit."
 publishedAt: "2026-05-16"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "otp 160 character limit"
-  - "sms split fix"
+  - "sms 160 characters"
   - "multipart sms otp"
+  - "sms split fix"
+  - "sms part length"
   - "gsm7 vs ucs2"
-  - "sms encoding"
 relatedSlugs:
   - "unicode-otp-encoding-issue"
-  - "dlt-template-approval-guide"
+  - "unicode-regional-language-sms-india"
+  - "dlt-template-variables-rules-india"
   - "reduce-sms-otp-cost-india"
 featured: false
+summary: "An English SMS holds 160 characters. At 161 it becomes two parts of up to 153 each, and most providers charge for both. Count your OTP with every variable at its longest value, cut greetings and thank-you lines from the template, and register the shorter text on DLT, because an approved template cannot be edited."
 ---
 
+The OTP 160 character limit is the size of one English SMS. At 161 characters the message is sent as two parts of up to 153 characters each, and most providers bill both. To fix it, count the text with every variable at its longest, cut the greeting and the thank-you, and register the shorter version as a new DLT template.
 
-SMS has hard character limits. OTP templates that go over the
-        limit silently fragment into multiple SMS, doubling cost and
-        sometimes confusing the user.
+This guide is for teams that send OTPs on their own DLT header with their own text. It gives the exact lengths where a message splits, a tested counter, what the second part costs, and what to cut. If you would rather not manage a template, a [DLT-free OTP API](/dlt-free-otp) sends one fixed text that fits in one part.
 
+## At what length does an SMS split?
 
-## SMS Character Limits
+An English SMS splits after 160 characters, and one with any Indian script, ₹ sign or emoji splits after 70. The limits come from [3GPP TS 23.038](https://www.etsi.org/deliver/etsi_ts/123000_123099/123038/19.00.00_60/ts_123038v190000p.pdf) and [TS 23.040](https://www.etsi.org/deliver/etsi_ts/123000_123099/123040/19.00.00_60/ts_123040v190000p.pdf), both read on 25 December 2026.
 
+| Parts | English text, up to | Unicode text, up to |
+|---|---|---|
+| 1 | 160 | 70 |
+| 2 | 306 | 134 |
+| 3 | 459 | 201 |
+| 4 | 612 | 268 |
 
-- GSM-7 (English / basic Latin): 160 chars per part.
-- UCS-2 ([Unicode](/blog/unicode-regional-language-sms-india), Hindi, etc.): 70 chars per part.
-- Multi-part overhead: 7 chars per segment for the join header.
+A single SMS carries 140 bytes. When a message needs more than one, each part gives up 6 bytes to a header that tells the phone how to join them. That is why a part of a longer message holds 153 characters and not 160.
 
+So the 161st character is the expensive one. A text of 161 characters and a text of 306 cost the same. A two-place symbol that falls on the join can push a text of exactly 306 into a third part.
 
+### Characters that count as two
 
-## GSM-7 vs UCS-2
+Nine symbols are in the English SMS alphabet but take two places each: `^`, `{`, `}`, `\`, `[`, `~`, `]`, `|` and `€`. A text of 159 letters plus one square bracket is 161, which is two parts. You will rarely need any of them in an OTP.
 
-Stick to GSM-7-safe characters (basic Latin) to keep your OTP at
-        160 chars. A single Unicode character pushes the entire SMS to
-        UCS-2 — meaning 70-char limit per part.
+Other characters, such as a curly quote pasted from a document, are not in the alphabet at all. They cut the limit to 70 for the whole message. If your text looks well under 160 and still goes out as two parts, that is the likely reason, and [finding the character](/blog/unicode-otp-encoding-issue) is a separate job.
 
+## Count the longest version, not the sample
 
-## Multi-Part SMS
+Measure the template with each variable at the longest value your data can hold. A template that fits with a sample name can split for a customer with a long one, and you will only see it on the bill.
 
-Carriers reassemble parts on arrival, but DLR is per-part. A
-        partial-delivery condition is possible (rare).
+This counter does it. It needs no packages.
 
+```javascript
+// sms-parts.mjs: counts the parts an SMS will be sent as.
+const BASIC =
+  '@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !"#¤%&\'()*+,-./0123456789:;<=>?' +
+  '¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà';
+const DOUBLE = '^{}\\[~]|€'; // in the 7-bit alphabet, but each counts as two
 
-## Cost Impact
+export function smsParts(text) {
+  const chars = [...text];
+  const gsm = chars.every((c) => BASIC.includes(c) || DOUBLE.includes(c));
+  const sizes = chars.map((c) => (gsm ? (DOUBLE.includes(c) ? 2 : 1) : c.length));
+  const length = sizes.reduce((sum, n) => sum + n, 0);
+  const [single, joined] = gsm ? [160, 153] : [70, 67];
+  if (length <= single) return { encoding: gsm ? 'GSM 7-bit' : 'Unicode', length, parts: 1 };
 
+  let parts = 1;
+  let used = 0;
+  for (const n of sizes) {
+    if (used + n > joined) { parts += 1; used = 0; } // a two-unit character is never cut in half
+    used += n;
+  }
+  return { encoding: gsm ? 'GSM 7-bit' : 'Unicode', length, parts };
+}
 
-- 1 part: Rs 0.25.
-- 2 parts: Rs 0.50.
-- 3 parts: Rs 0.75.
+// Fill a DLT template with sample values, or with the longest your data allows.
+export const fill = (template, values) => {
+  let i = 0;
+  return template.replace(/\{#\w+#\}/g, () => values[i++]);
+};
+```
 
+Here it is on three templates. The brand name and values are made-up sample data, and the tags are written the way Vi's portal writes them.
 
+```javascript
+// demo.mjs
+import { smsParts, fill } from './sms-parts.mjs';
 
-## Tightening Templates
+const long =
+  'Dear Customer, your One Time Password (OTP) to log in to your Acme Travel account is {#num#}. ' +
+  'This OTP is valid for 10 minutes. Please do not share this OTP with anyone. Thank you for using Acme Travel.';
+const short = '{#num#} is your OTP to log in to Acme Travel. Valid for 10 minutes. Do not share it with anyone.';
+console.log(smsParts(fill(long, ['482913'])));
+console.log(smsParts(fill(short, ['482913'])));
 
+const named =
+  'Hi {#alp#}, {#num#} is your OTP to confirm your booking to {#alp#} with Acme Travel. ' +
+  'Valid for 10 minutes. Do not share it with anyone.';
+console.log(smsParts(fill(named, ['Asha', '482913', 'Pune'])));
+console.log(smsParts(fill(named, ['A'.repeat(30), '482913', 'B'.repeat(30)])));
+```
 
-- Drop "Thank you for using {`{brand}`}".
-- Drop apostrophes and curly quotes.
-- Use "mins" not "minutes".
-- Don't embed support phone in OTP SMS.
+Run on Node.js 26.4, it prints:
 
+```text
+{ encoding: 'GSM 7-bit', length: 201, parts: 2 }
+{ encoding: 'GSM 7-bit', length: 95, parts: 1 }
+{ encoding: 'GSM 7-bit', length: 128, parts: 1 }
+{ encoding: 'GSM 7-bit', length: 180, parts: 2 }
+```
 
+The first two lines are the same message before and after trimming. The last two are one template: 128 characters for a short name and city, 180 when both variables reach 30 characters. The portals let a variable run to 40, so the worst case there is longer still.
 
-## FAQ
+## What does the second part cost?
 
-[StartMessaging](/dlt-free-otp) templates are
-        defaulted to single-part GSM-7 — you stay at Rs 0.25 / OTP without
-        thinking about encoding.
+It doubles the price of the message on any provider that bills by the part, and most do. Amazon's SMS guide says so directly: "you're charged for the number of message parts contained in the message" (`docs.aws.amazon.com/sms-voice/latest/userguide/sms-limitations-character.html`, read on 25 December 2026).
 
-## Related reading
+Say you send 20,000 OTPs a month at ₹0.20 a part, plus 18% GST, which is ₹0.236. The rate is an example, not a quote.
 
-- [Unicode OTP Not Sending? Encoding Issue Fix](/blog/unicode-otp-encoding-issue)
-- [DLT Template Approval: Tips to Get Approved](/blog/dlt-template-approval-guide)
+| Template | Parts | Per OTP | A month | A year |
+|---|---|---|---|---|
+| The 95-character version | 1 | ₹0.236 | ₹4,720 | ₹56,640 |
+| The 201-character version | 2 | ₹0.472 | ₹9,440 | ₹1,13,280 |
+
+The longer text says nothing the shorter one does not, and it costs ₹56,640 more a year. If your bill looks doubled, divide the parts billed by the messages sent. A result between 1 and 2 means some messages split and others do not, which points at a variable. [Cutting SMS OTP cost](/blog/reduce-sms-otp-cost-india) covers the other causes.
+
+### Does a split OTP also arrive less reliably?
+
+It has more ways to go wrong. The standard says the network handles each part "like any other short message" and that the phone puts them back together, so one part can be late or missing while another arrives. Put the code in the first few words. Then a reader who gets only the first part, or sees only the notification, can still log in. If codes are missing altogether, length is rarely the only suspect; work through the [OTP delivery debugging guide](/blog/otp-sms-delivery-failure-india-debugging-guide-2026).
+
+## What to cut from an OTP template
+
+Cut everything that is not the code, the purpose, the brand, the validity and the warning. These are common phrases with their lengths, spaces included.
+
+| Phrase | Characters | Replace with | Saves |
+|---|---|---|---|
+| "Dear Customer, " | 15 | Nothing | 15 |
+| "Your One Time Password (OTP) is " | 32 | "Your OTP is " (12) | 20 |
+| "This OTP is valid for 10 minutes." | 33 | "Valid for 10 minutes." (21) | 12 |
+| "Please do not share this OTP with anyone." | 41 | "Do not share it." (16) | 25 |
+| " Thank you for using Acme Travel." | 33 | Nothing, if the brand is already in the text | 33 |
+| " For help call 1800123456." | 26 | Nothing. Put it in the app | 26 |
+
+Three things should stay, even when you are short of room:
+
+- **Your brand name.** Vi's FAQ and Jio's template form both ask for it, and a template can be rejected without it.
+- **What the code is for.** "To log in" or "to confirm your payment" helps a person notice a code they did not ask for.
+- **The warning not to share it.** Shorten the sentence, but keep it.
+
+Do not save characters with "ur", "pls" or "txn". They save a few characters each and can make a real message look like a fake one.
+
+### Leave room for autofill
+
+Zero-tap autofill on Android needs a shorter message than 160. [Google's SMS Retriever guide](https://developers.google.com/identity/sms-retriever/verify) (read on 25 December 2026) says the message must be "no longer than 140 bytes" and include an 11-character hash for your app. If you plan to use it, count one byte per character to be safe and keep your own text to about 125 before you add the hash. The [OTP autofill guide](/blog/otp-autofill-android-ios-sms-retriever) has the alternatives that need no hash.
+
+## How do you change the template on DLT?
+
+You register the shorter text as a new template and switch over; you do not edit the old one. Jio's FAQ says a template "cannot be edited once it is registered", and Vi's says only the variable part can change.
+
+1. **Write and count the new text.** Use the longest values. Stay under 160, or under 70 for an Indian language.
+2. **Register it** on the same portal, under the same header and message type. [DLT template variable rules](/blog/dlt-template-variables-rules-india) covers the tags.
+3. **Wait for approval, then deploy.** The new text and the new template ID have to change together in your code. The new text with the old ID fails the operator's check.
+4. **Send one to yourself** on each operator, and confirm the provider reports one part.
+5. **Keep the old template** until traffic on it has stopped.
+
+DLT itself does not limit you to 160 characters. Jio's form accepts templates of up to 800, so approval tells you nothing about cost. Nothing we read on the portals warns you that a text will split.
+
+### When two parts are fine
+
+Not every message has to fit. A payment OTP that names the amount and the merchant can be worth a second part, because those details are how a customer spots a fraud. Regional language messages have less room as well: our [Hindi and regional OTP guide](/blog/unicode-regional-language-sms-india) has texts in nine languages that fit in 70 characters. Decide on purpose, and put the cost in the budget.
+
+## Keep it from growing back
+
+Add the counter to your tests, so a wording change cannot double the bill unnoticed.
+
+- Give each template a test that fills every variable with its longest value and expects one part.
+- Cut long names in code before they reach the SMS. Thirty characters is a sensible cap, and it is the variable length TRAI's rules work to.
+- Record the part count your provider returns, and alert when the average rises.
+
+## How long is the StartMessaging OTP message?
+
+It is 83 characters with a 6-digit code, so it is always one part. The [OTP API](/otp-api) sends every OTP as one approved message: `Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.` You cannot change the text or the sender name, so there is no length to manage and no template to register.
+
+The price is ₹0.25 for each delivered OTP, charged when the operator confirms delivery. A one-time KYC is needed before you send. For your own wording you need your own DLT registration, and our terms of use say sending on your own header and templates is available on request.
+
+## Frequently Asked Questions
+
+**Q: What is the character limit for an OTP SMS in India?**
+
+A: 160 characters for one English SMS and 70 for one in Hindi, Tamil or any other Indian script. A longer message is still delivered, but as parts of 153 or 67 characters, and most providers bill each part.
+
+**Q: Is a 161-character SMS charged as two?**
+
+A: Yes, on any provider that bills by the part. The message is split into two parts, and it costs the same as one of 306 characters. Cutting a single character brings it back to one.
+
+**Q: Do spaces count in the 160 characters?**
+
+A: Yes. Spaces, full stops and line breaks each count as one. The symbols `^ { } \ [ ~ ] |` and `€` count as two.
+
+**Q: Will DLT reject a template longer than 160 characters?**
+
+A: We found no such rule. Jio's template form accepts up to 800 characters. Length affects what you pay, not whether the template is approved.
+
+---
+
+Run your live templates through the counter with the longest values first; the ones that split are usually the ones with a greeting and a name. If login codes are all you send, [create a StartMessaging account](https://app.startmessaging.com/register) and use a text that already fits.
