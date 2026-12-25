@@ -1,566 +1,378 @@
 ---
-title: "OTP Expiry and Attempt Limits: Design Guide"
+title: "OTP Expiry Time and Attempt Limits: A Design Guide for SMS OTP"
 description: "Best practices for OTP time windows, max verification attempts, lockout strategies, resend cooldowns, and the UX tradeoffs developers need to consider."
 publishedAt: "2026-02-03"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "OTP expiry time"
-  - "OTP attempt limit"
-  - "OTP lockout strategy"
-  - "OTP resend cooldown"
-  - "OTP TTL best practice"
-  - "OTP verification attempts"
-  - "OTP timeout"
-  - "OTP design guide"
+  - "otp expiry time"
+  - "otp attempt limit"
+  - "otp lockout strategy"
+  - "otp resend cooldown"
+  - "otp ttl best practice"
+  - "otp verification attempts"
+  - "otp timeout"
+  - "otp design guide"
 relatedSlugs:
   - "otp-security-best-practices"
   - "otp-verification-flow"
+  - "otp-database-schema-best-practices"
+  - "otp-resend-cooldown-implementation"
 featured: false
+summary: "Use a 5-minute expiry, 3 verification attempts per code and single use for SMS OTP. Three tries at a 6-digit code are a 0.0003% chance of a lucky guess, and NIST and OWASP cap an out-of-band code at 10 minutes. The StartMessaging API enforces 5 minutes, 3 tries and single use itself; you cannot change them."
 ---
 
+The right OTP expiry time for SMS is 5 minutes, with 3 verification attempts per code and single use. A 6-digit code has 1,000,000 possible values, so 3 tries give a random guess a 0.0003% chance, and NIST and OWASP both cap a code sent by SMS at 10 minutes.
 
-Two parameters define how secure and usable an OTP system feels: the expiry window (how
-        long a code remains valid) and the attempt limit (how many times a user can try to enter
-        it). Set them too tight and you frustrate legitimate users. Set them too loose and you
-        invite brute-force attacks.
-
-
-This guide covers the design decisions behind both parameters, including the lockout
-        strategies, resend cooldowns, and UX patterns that tie everything together into a coherent
-        verification experience.
-
-
-## Why Expiry and Limits Matter
-
-An OTP code is essentially a temporary password. The shorter its lifespan and the fewer
-        guesses an attacker gets, the harder it is to compromise. Consider the math:
-
-
-
-- A 6-digit OTP has 1,000,000 possible values.
-- With unlimited attempts, an attacker can try all of them in seconds via an automated script.
-- With 3 attempts, the probability of a random guess succeeding is 3 in 1,000,000 (0.0003%).
-- With a 5-minute expiry, even if the attacker somehow obtains the code (e.g., by reading the SMS off a screen), they have a narrow window to use it.
-
-
-
-Together, expiry and attempt limits reduce the attack surface to near zero for standard OTP
-        implementations. But the specific values you choose affect your user experience significantly.
-
+Set the two numbers too tight and you frustrate real users; set them too loose and you invite guessing. This guide covers the design decisions behind both, with the lockout rules, resend cooldowns and UX patterns that tie them into one verification experience. It is written for developers who verify codes themselves. If the StartMessaging [OTP API](/otp-api) verifies for you, the expiry, the tries and single use are fixed on our side, and the last section lists exactly what it enforces and what is still yours.
 
 ## Choosing the Right Expiry Window
 
-The expiry window defines how long after generation an OTP code can be successfully
-        verified. Here is how different windows map to use cases:
+Use 5 minutes for SMS, and never more than 10. The expiry window is how long after it is generated a code can still be verified. A short window matters even against someone who never has to guess: a person who reads the SMS off a screen has only that long to use the code.
 
-      <div>
-        <table>
-          <thead>
-            <tr>
-              <th>Expiry Window</th>
-              <th>Best For</th>
-              <th>Tradeoff</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>2 minutes</td>
-              <td>High-security financial transactions</td>
-              <td>Some users on slow networks may not receive SMS in time</td>
-            </tr>
-            <tr>
-              <td>5 minutes</td>
-              <td>Login, registration, standard verification</td>
-              <td>Best balance of security and usability for most apps</td>
-            </tr>
-            <tr>
-              <td>10 minutes</td>
-              <td>Email-based OTP, low-urgency verification</td>
-              <td>Wider attack window but accommodates slower channels</td>
-            </tr>
-            <tr>
-              <td>15 minutes</td>
-              <td>Cross-device flows (start on mobile, verify on desktop)</td>
-              <td>Borderline too long; consider alternatives for this scenario</td>
-            </tr>
-            <tr>
-              <td>30+ minutes</td>
-              <td>Not recommended for any use case</td>
-              <td>Unnecessarily wide attack window</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+| Expiry window | Best for | Tradeoff |
+|---|---|---|
+| 2 minutes | High-security financial transactions | Some users on slow networks may not receive the SMS in time |
+| 5 minutes | Login, registration, standard verification | The usual balance of security and usability |
+| 10 minutes | Email-based OTP, low-urgency verification | A wider attack window, but it suits slower channels. This is the ceiling in the standards below |
+| 15 minutes | Cross-device flows (start on mobile, verify on desktop) | Longer than NIST and OWASP allow; choose another design for this case |
+| 30+ minutes | Not recommended for any use case | An unnecessarily wide attack window |
 
-**The 5-minute window is the industry standard for SMS OTP.** It accounts for
-        the typical SMS delivery time in India (3-10 seconds under normal conditions, up to 30
-        seconds during peak hours) plus ample time for the user to read and enter the code.
-
+Two published standards set the ceiling. [NIST SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html) (revision 4, section 3.1.3.2) says of codes sent out of band, which includes SMS: "the authentication SHALL be considered invalid unless completed within 10 minutes". [OWASP ASVS 5.0](https://github.com/OWASP/ASVS/blob/v5.0.0/5.0/en/0x15-V6-Authentication.md) requirement 6.5.5 says the same: "Out of band requests must have a maximum lifetime of 10 minutes". Both were read on 24 December 2026. Five minutes sits at half that ceiling and still leaves time for a slow SMS and for the user to switch apps, read the code and type it.
 
 Key implementation details:
 
+- Store the expiry as an absolute timestamp (`expiresAt`), not a relative duration. This avoids clock drift between services.
+- Check expiry *before* comparing the code. An expired code is rejected even when it is correct, and the cheap check comes first.
+- Use server time, not client time, for every expiry calculation. Client clocks can be changed.
 
+The rules fit in one small module. It stores a keyed hash of the code, not the code, and decides each verification try in a fixed order.
 
-- Store the expiry as an absolute timestamp (`expiresAt`), not a relative duration. This avoids clock drift issues between services.
-- Check expiry *before* comparing the hash. Do not waste compute on bcrypt comparison if the OTP has already expired.
-- Use server time, not client time, for all expiry calculations. Client clocks can be manipulated.
+```javascript
+// otp-rules.js: the rules, with no database in them. Node.js 18 or newer.
+import { createHmac, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 
+export const OTP_TTL_MS = 5 * 60_000; // 5 minutes
+export const MAX_ATTEMPTS = 3;
 
-      
-```typescript
-// Creating an OTP with expiry
-const OTP_EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
+// 32 random bytes, base64. Kept in your secret store, never in the database.
+const key = Buffer.from(process.env.OTP_HMAC_KEY ?? '', 'base64');
+if (key.length !== 32) throw new Error('OTP_HMAC_KEY must be 32 bytes, base64 encoded');
 
-async function createOtp(phoneNumber: string) {
-  const code = generateSecureOtp();
-  const hash = await bcrypt.hash(code, 10);
+const hashCode = (id, code) => createHmac('sha256', key).update(`${id}:${code}`).digest();
 
-  const otpRequest = await db.otpRequests.create({
-    phoneNumber,
-    otpHash: hash,
-    expiresAt: new Date(Date.now() + OTP_EXPIRY_MS),
-    attemptsLeft: 3,
-    resendCount: 0,
-    createdAt: new Date(),
-  });
-
-  await sendSms(phoneNumber, code);
-  return { requestId: otpRequest.id, expiresAt: otpRequest.expiresAt };
+/** A new code and the record to store. The code goes into the SMS and nowhere else. */
+export function createOtp(phone, purpose, now = Date.now()) {
+  const id = randomUUID();
+  const code = randomInt(0, 1_000_000).toString().padStart(6, '0'); // keeps leading zeros
+  const record = {
+    id,
+    phone,
+    purpose,
+    codeHash: hashCode(id, code),
+    expiresAt: now + OTP_TTL_MS, // an absolute time on the server's clock
+    attempts: 0,
+    verifiedAt: null,
+    revokedAt: null,
+  };
+  return { code, record };
 }
 
-// Verifying with expiry check first
-async function verifyOtp(requestId: string, code: string) {
-  const request = await db.otpRequests.findOne(requestId);
+/**
+ * Decides one verification try. Cheap checks come first, the comparison last.
+ * Save `record` from the result in the same transaction that read it.
+ */
+export function checkOtp(record, submitted, now = Date.now()) {
+  if (!record) return { outcome: 'NOT_FOUND' };
+  if (record.verifiedAt) return { outcome: 'ALREADY_USED', record };
+  if (record.revokedAt) return { outcome: 'REPLACED', record };
+  if (record.expiresAt <= now) return { outcome: 'EXPIRED', record };
+  if (record.attempts >= MAX_ATTEMPTS) return { outcome: 'ATTEMPTS_EXCEEDED', record };
 
-  // Check expiry BEFORE hash comparison
-  if (!request || request.expiresAt < new Date()) {
-    throw new Error('OTP has expired. Please request a new one.');
-  }
-
-  if (request.attemptsLeft <= 0) {
-    throw new Error('Too many attempts. Please request a new OTP.');
-  }
-
-  // Now compare the hash
-  const isValid = await bcrypt.compare(code, request.otpHash);
-  // ... handle result
+  const attempts = record.attempts + 1; // a try is spent whether or not the code is right
+  const match = timingSafeEqual(record.codeHash, hashCode(record.id, String(submitted)));
+  if (match) return { outcome: 'VERIFIED', record: { ...record, attempts, verifiedAt: now } };
+  return {
+    outcome: 'INVALID',
+    attemptsLeft: MAX_ATTEMPTS - attempts,
+    record: { ...record, attempts },
+  };
 }
 ```
 
+`checkOtp` only decides. The read, the decision and the write have to be one step in your datastore, or parallel guesses all read `attempts: 0` and all reach the comparison. Our guide to the [OTP database schema](/blog/otp-database-schema-best-practices) has the table for this record and a single `UPDATE` that enforces the same rules, tested with 50 parallel guesses. It also explains the choice of HMAC over a slow hash such as bcrypt for a 6-digit code.
 
 ## Max Verification Attempts
 
-The attempt limit caps how many times a user (or attacker) can try to verify a specific OTP
-        before it is invalidated. The standard range is 3 to 5 attempts.
-
+Allow 3 attempts per code; 3 to 5 is the usual range. The attempt limit caps how many times a user, or an attacker, can try one code before it is dead.
 
 ### Why 3 Attempts is the Sweet Spot
 
-Three attempts provides enough room for legitimate user errors (misreading a digit, typo on
-        a small phone keyboard) while keeping the brute-force probability negligible:
+Three attempts leave room for honest mistakes, such as a misread digit or a slip on a small keyboard, while keeping the chance of a lucky guess negligible:
 
+- **3 attempts out of 1,000,000:** a 0.0003% chance that a random guess succeeds.
+- **5 attempts out of 1,000,000:** 0.0005%. Slightly weaker, still very safe.
+- **10 attempts out of 1,000,000:** 0.001%. Still a small number, though ten tries at one code is more than a typo needs.
 
+With no limit at all the arithmetic collapses: a script that can keep guessing will reach the code, because there are only 1,000,000 values to try.
 
-- **3 attempts out of 1,000,000:** 0.0003% chance of a random guess succeeding.
-- **5 attempts out of 1,000,000:** 0.0005% chance. Marginally less secure but still extremely safe.
-- **10 attempts out of 1,000,000:** 0.001% chance. Starting to provide unnecessary room for attackers with no real UX benefit.
+A user who fails three times is usually typing a code from an earlier request, or the SMS went to a different device. A new OTP solves both.
 
+Three per code does not mean three in total. NIST's usability guidance in SP 800-63B, under "Common Usability Considerations for Authenticators", says: "Allow at least 10 entry attempts for authenticators that require the entry of the authenticator output by the user." A limit of 3 per code meets that across codes, as long as the user can ask for a new one: four codes are 12 tries. What it argues against is shutting the user out after the first or second exhausted code.
 
-
-In practice, legitimate users almost always enter the correct code on the first or second
-        attempt. If they fail three times, the most likely explanation is that they are entering an
-        OTP from a different request or that the SMS was delivered to the wrong device. A new OTP
-        solves both cases.
-
+The limit per code is not the whole rule. NIST SP 800-63B section 3.2.2 sets an outer bound of 100 consecutive failed attempts on one account, and section 3.1.3.2 adds: "Generating a new authentication secret SHALL NOT reset the failed authentication count." So count wrong codes per phone number or account as well as per code. The lockout section below does that.
 
 ### 4-Digit vs 6-Digit OTPs
 
-If you use 4-digit OTP codes (10,000 possible values), attempt limits become even more
-        critical:
+With 4-digit codes there are only 10,000 possible values, and the attempt limit matters far more:
 
+- 3 attempts out of 10,000: a 0.03% chance of random success.
+- 5 attempts out of 10,000: 0.05%.
+- 10 attempts out of 10,000: 0.1%, or 1 in 1,000. That is uncomfortably high for anything sensitive.
 
-
-- 3 attempts out of 10,000: 0.03% chance of random success.
-- 5 attempts out of 10,000: 0.05% chance.
-- 10 attempts out of 10,000: 0.1% or 1 in 1,000 chance. This is uncomfortably high for security-sensitive applications.
-
-
-
-For this reason, 6-digit OTPs are strongly recommended for any application handling
-        financial data, personal information, or account access. Use 4-digit codes only for
-        low-risk scenarios like newsletter signup confirmation.
-
+Use 6 digits for any application that handles money, personal information or account access. NIST requires out-of-band codes of "at least six decimal digits", and OWASP ASVS 6.5.4 asks for a minimum of 20 bits of entropy, which it says 6 random digits typically provide. Keep 4-digit codes for low-risk cases such as confirming a newsletter signup.
 
 ## Lockout Strategies
 
-When a user exhausts their verification attempts, you need a lockout strategy. The goal is
-        to prevent rapid retry abuse while allowing the legitimate user to recover.
-
+When a user runs out of attempts on a code, slow down the next code instead of handing over three fresh tries at once. The goal is to stop rapid retry abuse while letting the real user recover.
 
 ### Progressive Lockout
 
-The most user-friendly approach is progressive lockout, where each consecutive exhausted OTP
-        increases the cooldown before a new one can be requested:
+The friendliest approach is a progressive lockout: each code in a row that runs out of tries lengthens the wait before a new one can be requested.
 
-      <div>
-        <table>
-          <thead>
-            <tr>
-              <th>Failed OTP Count</th>
-              <th>Cooldown Before Next OTP</th>
-              <th>Rationale</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>1st exhausted OTP</td>
-              <td>30 seconds</td>
-              <td>Likely a typo; let them retry quickly</td>
-            </tr>
-            <tr>
-              <td>2nd exhausted OTP</td>
-              <td>60 seconds</td>
-              <td>Possibly entering wrong code; slight pause helps</td>
-            </tr>
-            <tr>
-              <td>3rd exhausted OTP</td>
-              <td>5 minutes</td>
-              <td>Suspicious; slow them down significantly</td>
-            </tr>
-            <tr>
-              <td>4th exhausted OTP</td>
-              <td>15 minutes</td>
-              <td>Likely automated; long cooldown needed</td>
-            </tr>
-            <tr>
-              <td>5th+ exhausted OTP</td>
-              <td>1 hour</td>
-              <td>Almost certainly abuse; near-lockout</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      
-```typescript
-// Progressive lockout calculation
-function getLockoutDurationMs(consecutiveFailures: number): number {
-  const durations = [
-    0,        // 0 failures: no lockout
-    30_000,   // 1 failure: 30 seconds
-    60_000,   // 2 failures: 1 minute
-    300_000,  // 3 failures: 5 minutes
-    900_000,  // 4 failures: 15 minutes
-    3600_000, // 5+ failures: 1 hour
-  ];
-  const index = Math.min(consecutiveFailures, durations.length - 1);
-  return durations[index];
+| Codes exhausted in a row | Wait before the next OTP | Rationale |
+|---|---|---|
+| 1 | 30 seconds | Probably a typo; let them retry quickly |
+| 2 | 60 seconds | Possibly typing an old code; a short pause helps |
+| 3 | 5 minutes | Suspicious; slow them down |
+| 4 | 15 minutes | Likely automated; a long wait is needed |
+| 5 or more | 1 hour | Almost certainly abuse; close to a lockout |
+
+The schedule has the same shape as an optional technique NIST lists in section 3.2.2: a wait after each failed attempt that grows as the account nears its limit, with "30 seconds up to an hour" as the example range.
+
+```javascript
+// Wait before the next OTP, by how many codes in a row ran out of tries.
+const LOCKOUT_MS = [0, 30_000, 60_000, 300_000, 900_000, 3_600_000];
+
+export function lockoutMs(exhaustedInARow) {
+  return LOCKOUT_MS[Math.min(exhaustedInARow, LOCKOUT_MS.length - 1)];
 }
 
-async function canRequestNewOtp(phoneNumber: string): Promise<{
-  allowed: boolean;
-  waitMs: number;
-}> {
-  const recentFailures = await db.otpRequests.count({
-    where: {
-      phoneNumber,
-      attemptsLeft: 0,
-      verifiedAt: IsNull(), // Not successfully verified
-      createdAt: MoreThan(new Date(Date.now() - 3600_000)), // Last hour
-    },
-  });
-
-  const lockoutMs = getLockoutDurationMs(recentFailures);
-  const lastRequest = await db.otpRequests.findOne({
-    where: { phoneNumber },
-    order: { createdAt: 'DESC' },
-  });
-
-  if (!lastRequest) return { allowed: true, waitMs: 0 };
-
-  const elapsed = Date.now() - lastRequest.createdAt.getTime();
-  if (elapsed < lockoutMs) {
-    return { allowed: false, waitMs: lockoutMs - elapsed };
-  }
-
-  return { allowed: true, waitMs: 0 };
+/** lastExhaustedAt: when the most recent code ran out of tries, in ms. */
+export function canRequestNewOtp(exhaustedInARow, lastExhaustedAt, now = Date.now()) {
+  if (exhaustedInARow === 0) return { allowed: true, waitMs: 0 };
+  const waitMs = lastExhaustedAt + lockoutMs(exhaustedInARow) - now;
+  return waitMs > 0 ? { allowed: false, waitMs } : { allowed: true, waitMs: 0 };
 }
 ```
 
+Keep the count per phone number or account, not per code, and clear it only when a code is verified.
+
+The difference is easy to work out. Say the only limits are 3 tries per code and 3 codes per number in 5 minutes. A guesser gets 9 tries every 5 minutes, which is 288 × 9 = 2,592 tries in a day: a 0.26% chance of hitting a 6-digit code. With the schedule above, codes can be requested at 0:00, 0:30, 1:30, 6:30 and 21:30, and then once an hour. That is 28 codes and 28 × 3 = 84 tries in the first day, a 0.0084% chance. More schedules, with their trade-offs, are in our guide to [failed-attempt lockout strategies](/blog/otp-failed-attempt-lockout-strategies).
 
 ### Hard Lockout
 
-For high-security applications (banking, payment authorisation), consider a hard lockout
-        after 3-5 consecutive exhausted OTPs. The user must contact support or use an alternative
-        verification method (email, security questions) to regain access.
+For high-security applications such as banking or payment authorisation, consider a hard lockout after 4 or 5 exhausted codes in a row. That is 12 to 15 wrong tries, which stays above the 10 entry attempts NIST's usability guidance asks for. The user must contact support or use another verification method to get back in; an [email fallback](/blog/sms-otp-email-fallback-architecture) is one option.
 
+Hard lockouts cut the abuse risk to nearly nothing and create support work. They also let anyone lock a victim out by typing wrong codes, so use them only where the security requirement justifies the cost.
 
-Hard lockouts reduce abuse risk to near zero but create support burden. Use them only when
-        the security requirement justifies the operational cost.
+### Resend Cooldowns
 
+A resend cooldown governs how often a user can request a new code. It prevents wasted SMS spend and gives the current OTP time to arrive.
 
-## Resend Cooldowns
+Start at **30 seconds** for the first resend and lengthen the wait on each later one: 30, 60, then 120 seconds works well. The StartMessaging API reference advises a resend timer of 30 to 60 seconds on your side. The money is small per tap and real at volume: if a timer prevents one needless resend in every 100 logins, an app with 1,00,000 logins a month avoids 1,000 OTPs, or 1,000 × ₹0.25 = ₹250.
 
-Resend cooldowns govern how frequently a user can request a new OTP code. They serve a dual
-        purpose: preventing SMS cost abuse and giving the current OTP time to be delivered.
+Enforce the cooldown on the server and only display it in the button. The build, with a Redis key, an unlock time issued by the server and a React countdown, is in our [OTP resend timer tutorial](/blog/otp-resend-cooldown-implementation), and the limits per number and per IP address are in the [rate limiting guide](/blog/otp-rate-limiting-guide).
 
-
-The recommended resend cooldown is **30 seconds** for the first resend, with
-        progressive increases for subsequent resends within the same session.
-
-
-### Why 30 Seconds?
-
-
-- SMS delivery in India typically takes 3-10 seconds. By the time 30 seconds have passed, the original message has almost certainly been delivered or it has permanently failed.
-- Users who tap "Resend" immediately often do so because they are impatient, not because the SMS actually failed. A 30-second cooldown reduces unnecessary resends by 60-70%.
-- From a cost perspective, preventing even one unnecessary resend per 100 OTP flows saves Rs 0.25 per 100 flows (at StartMessaging rates), which adds up at scale.
-
-
-
-### Progressive Resend Schedule
-      
-```typescript
-// Resend cooldown schedule
-const RESEND_COOLDOWNS_MS = [
-  30_000,   // 1st resend: 30 seconds
-  60_000,   // 2nd resend: 1 minute
-  120_000,  // 3rd resend: 2 minutes
-  300_000,  // 4th resend: 5 minutes
-];
-
-function getResendCooldown(resendCount: number): number {
-  if (resendCount >= RESEND_COOLDOWNS_MS.length) {
-    return RESEND_COOLDOWNS_MS[RESEND_COOLDOWNS_MS.length - 1];
-  }
-  return RESEND_COOLDOWNS_MS[resendCount];
-}
-```
-
-
-When a resend is triggered, invalidate the previous OTP. Only one OTP should be active for
-        a given phone number and purpose at any time. This prevents confusion (user has two valid
-        codes and enters the wrong one) and eliminates the attack surface of having multiple valid
-        codes simultaneously.
-
+When a resend is triggered, retire the previous OTP. Only one code should be active for a phone number and purpose at any time. Two valid codes confuse the user, who may type the older one, and they double what an attacker can aim at.
 
 ## Invalidation Rules
 
-An OTP should be invalidated (made permanently unusable) under any of these conditions:
+A code must stop working, for good, in each of these five cases. The [OWASP Multifactor Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Multifactor_Authentication_Cheat_Sheet.html) (read on 24 December 2026) says an OTP implementation should, at a minimum, enforce a short time-to-live, single use and strict attempt limits and invalidate the code on successful verification. It also recommends: "On "resend", generate a new OTP and overwrite the old record".
 
+- **Successful verification.** The user entered the correct code. Mark it used at once and never accept it again.
+- **Expiry.** The `expiresAt` time has passed. Reject the code even if it is correct.
+- **Attempts exhausted.** All allowed tries were used without success.
+- **A new OTP was generated.** When the user asks for a resend, retire the previous code for the same phone number and purpose.
+- **The session ended.** If the user leaves the verification flow or the pending login expires, retire any open code. What comes before and after verification is covered in [OTP session management](/blog/otp-session-management-best-practices).
 
-
-- **Successful verification:** The user entered the correct code. Mark it as used immediately. Never allow a verified code to be used again.
-- **Expiry:** The `expiresAt` timestamp has passed. Reject the code even if it is correct.
-- **Attempts exhausted:** The user used all allowed verification attempts without success.
-- **New OTP generated:** When the user requests a resend, invalidate the previous OTP for the same phone number and purpose.
-- **Session ended:** If the user navigates away from the verification flow or their session expires, consider invalidating any pending OTPs.
-
-
-      
-```typescript
-// Invalidate previous OTPs when a new one is created
-async function invalidatePreviousOtps(
-  phoneNumber: string,
-  purpose: string
-) {
-  await db.otpRequests.update(
-    {
-      phoneNumber,
-      purpose,
-      verifiedAt: IsNull(),
-      expiresAt: MoreThan(new Date()), // Only active (non-expired) ones
-    },
-    {
-      expiresAt: new Date(), // Set expiry to now
-      attemptsLeft: 0,       // Zero out attempts
-    }
-  );
-}
-```
-
+In the module above, the first four are the `verifiedAt`, `expiresAt`, `attempts` and `revokedAt` checks. To retire a code, set `revokedAt` on the open record before you store the new one. A code should also be bound to its purpose, so a login code cannot confirm a password reset; OWASP ASVS 6.6.2 words it as codes "bound to the original authentication request for which they were generated".
 
 ## UX Considerations
 
-Security parameters directly affect user experience. Here are the UX patterns that make
-        expiry and attempt limits feel natural rather than frustrating:
-
+Security settings shape the experience directly. These patterns make expiry and attempt limits feel natural instead of frustrating.
 
 ### Show a Countdown Timer
 
-Display a visible countdown showing how much time remains before the OTP expires. This sets
-        clear expectations and reduces anxiety. When the timer reaches zero, show a prompt to
-        request a new code.
-
+Display how much time is left before the code expires. It sets expectations, and when it reaches zero the screen can offer a new code. Count down to the absolute expiry time the server gave you, not from a number held in the page.
 
 ### Show Remaining Attempts
 
-After a failed verification, tell the user how many attempts they have left: "Incorrect
-        code. 2 attempts remaining." This prevents the surprise of a sudden lockout.
-
+After a wrong code, say how many tries are left: "Incorrect code. 2 attempts remaining." This prevents the surprise of a sudden lockout. NIST's usability guidance asks for the same: "Provide clear, meaningful feedback on the number of remaining allowed attempts."
 
 ### Resend Button with Cooldown
 
-Show the resend button with a countdown: "Resend code in 28s". When the cooldown
-        expires, enable the button. Never hide the resend option entirely; users need to know it
-        exists even when it is temporarily unavailable.
-
+Show the resend button with its countdown: "Resend code in 28s". When the wait ends, enable the button. Never hide the option entirely; users need to know it exists even while it is unavailable.
 
 ### Clear Error Messages
 
-Use specific, actionable error messages:
-
-
+Use specific messages that tell the user what to do next:
 
 - "Incorrect code. 2 attempts remaining." (not just "Invalid OTP")
-- "This code has expired. We have sent a new one." (auto-resend on expiry)
+- "This code has expired. Request a new one."
 - "Too many attempts. You can request a new code in 4 minutes."
-- "Code sent! Check your SMS inbox." (confirmation after resend)
-
-
+- "Code sent. Check your SMS inbox." (confirmation after a resend)
 
 ### Auto-Resend on Expiry (Optional)
 
-Some applications automatically send a new OTP when the previous one expires, if the user
-        is still on the verification screen. This reduces friction but increases SMS costs. Use it
-        selectively for high-value conversion flows (e.g., checkout verification) where drop-off is
-        costly.
-
-
-## Implementation Patterns
-
-Here is a complete OTP request record structure that supports all the patterns discussed:
-
-      
-```typescript
-// OTP Request entity
-interface OtpRequest {
-  id: string;
-  phoneNumber: string;
-  purpose: 'login' | 'registration' | 'payment' | 'password-reset';
-  otpHash: string;           // bcrypt hash of the OTP code
-  expiresAt: Date;           // Absolute expiry timestamp
-  attemptsLeft: number;      // Starts at 3, decremented on failure
-  resendCount: number;       // How many times this flow has been resent
-  verifiedAt: Date | null;   // Set on successful verification
-  createdAt: Date;
-  idempotencyKey: string;    // Prevents duplicate sends on retry
-}
-
-// Configuration constants
-const OTP_CONFIG = {
-  codeLength: 6,
-  expiryMs: 5 * 60 * 1000,        // 5 minutes
-  maxAttempts: 3,
-  maxResendsPerSession: 4,
-  resendCooldownsMs: [30_000, 60_000, 120_000, 300_000],
-  lockoutDurationsMs: [0, 30_000, 60_000, 300_000, 900_000, 3600_000],
-};
-```
-
+Some applications send a new OTP automatically when the previous one expires and the user is still on the screen. It reduces friction and increases SMS spend, and each automatic send counts toward your per-number limits. Use it only where a drop-off is costly, such as checkout verification.
 
 ## Security Tradeoffs
 
-Every configuration choice involves a tradeoff. Here is a summary to guide your decisions:
+Every setting trades security against friction. This table summarises the two directions.
 
-      <div>
-        <table>
-          <thead>
-            <tr>
-              <th>Parameter</th>
-              <th>More Restrictive</th>
-              <th>More Permissive</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>Expiry window</td>
-              <td>2 min: Higher security, more expired-OTP frustration</td>
-              <td>10 min: Lower security, fewer delivery-time issues</td>
-            </tr>
-            <tr>
-              <td>Max attempts</td>
-              <td>2: Near-zero brute force risk, more lockouts from typos</td>
-              <td>5: Slightly higher risk, accommodates more user errors</td>
-            </tr>
-            <tr>
-              <td>Resend cooldown</td>
-              <td>60s: Lower SMS cost, some users feel stuck waiting</td>
-              <td>15s: Higher SMS cost, faster recovery from delivery failures</td>
-            </tr>
-            <tr>
-              <td>Lockout duration</td>
-              <td>1 hour: Stops brute force cold, frustrates legitimate users</td>
-              <td>1 min: Minimal friction, allows persistent attackers to continue</td>
-            </tr>
-            <tr>
-              <td>OTP length</td>
-              <td>8 digits: Very secure, harder to enter on mobile keyboards</td>
-              <td>4 digits: Easy to enter, vulnerable with loose attempt limits</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+| Parameter | More restrictive | More permissive |
+|---|---|---|
+| Expiry window | 2 minutes: higher security, more expired-code frustration | 10 minutes: lower security, fewer delivery-time problems |
+| Max attempts | 2: near-zero guessing risk, more lockouts from typos | 5: slightly higher risk, forgives more user errors |
+| Resend cooldown | 60 seconds: lower SMS cost, some users feel stuck | 15 seconds: higher SMS cost, faster recovery from a failed delivery |
+| Lockout duration | 1 hour: stops guessing cold, frustrates real users | 1 minute: little friction, lets a persistent attacker continue |
+| OTP length | 8 digits: very secure, harder to type on a phone | 4 digits: easy to type, weak unless the attempt limit is strict |
 
-For most Indian SaaS applications, 
-        **5-minute expiry + 3 attempts + 6-digit codes + 30-second resend cooldown** 
-        is the recommended baseline. Adjust based on your specific security requirements and user
-        feedback.
-
+For most Indian SaaS applications, **5-minute expiry + 3 attempts + 6-digit codes + 30-second resend cooldown** is the recommended baseline. Adjust it for your own security requirements and user feedback.
 
 ## How StartMessaging Handles This
 
-[StartMessaging](/features) implements all of these design patterns in the
-        managed OTP API:
+[StartMessaging](/features) enforces expiry, attempts and single use inside the API, with fixed values. This table is from the [SMS OTP API reference](/docs/sms/send-sms).
 
+| Rule | Value | What `POST /otp/verify` returns when it is broken |
+|---|---|---|
+| Code validity | 5 minutes from the send | `410 OTP_EXPIRED` |
+| Tries per code | 3 | `400 OTP_INVALID` for a wrong code, with `error.details.attemptsLeft`; then `400 OTP_ATTEMPTS_EXCEEDED` |
+| Single use | A verified code cannot be used again | `409 OTP_ALREADY_VERIFIED` |
+| OTPs to one mobile number | 3 in 5 minutes | `400 RATE_LIMIT_EXCEEDED` on `POST /otp/send` |
 
+What that means for your integration:
 
-- **Default 5-minute expiry** on every code sent through `https://api.startmessaging.com/otp/send`.
-- **3 verification attempts** per OTP. After exhaustion, the user must request a new code.
-- **Single use.** A code that has been verified cannot be used again.
-- **Hashed storage** of every code we generate. The API never returns it.
-- **Idempotency key support** on the send endpoint, preventing duplicate sends from network retries.
-- **Built-in rate limiting** that functions as a resend cooldown at the platform level.
+- **You cannot change the values.** No request field alters the 5 minutes or the 3 tries. `variables.expiry` from older integrations is still accepted and has no effect.
+- **The API never returns the code.** Leave out `variables` and it generates a 6-digit code, sends it and checks it; you store only `data.requestId`. The send response carries `data.expiresAt` and `data.attemptsLeft`, which are what your countdown and your error message need. Verifying costs nothing.
+- **The per-number limit is a cap, not a cooldown.** It refuses a fourth OTP inside 5 minutes and does not space out the first three, so the resend timer is yours to build. A refused send answers `400`, not `429`; our runbook for [OTP rate limit errors](/blog/otp-rate-limit-error-fix) covers both statuses.
+- **Retire the old code yourself.** The reference describes each request on its own terms and does not say that a new send cancels an earlier one. Keep one `requestId` per pending login, overwrite it on every send and verify only against it.
+- **Count wrong codes across requests.** Every new OTP starts with 3 tries, which is the 2,592-a-day arithmetic above. The progressive lockout stays on your side.
 
+`sendOtp` below takes an [idempotency key](/blog/idempotency-keys-otp) from its caller. The caller keeps the key with the pending login and passes the same one again after a timeout, so the retry cannot send twice. `verifyOtp` maps each documented error to what the user should do next.
 
-      
-```typescript
-// Send an OTP (expires after the default 5-minute window)
-const response = await fetch('https://api.startmessaging.com/otp/send', {
-  method: 'POST',
-  headers: {
-    'Content-Type': 'application/json',
-    'X-API-Key': 'sm_live_your_api_key_here',
-    'Idempotency-Key': crypto.randomUUID(),
-  },
-  body: JSON.stringify({
-    phoneNumber: '+919876543210',
-    templateId: 'YOUR_TEMPLATE_ID',
-    variables: { otp: '483921', appName: 'YourApp' },
-  }),
-});
-const { data } = await response.json();
+```javascript
+// verify-with-api.js: Node.js 18 or newer, no dependencies.
+import { randomUUID } from 'node:crypto';
 
-// Verify within the expiry window (max 3 attempts)
-const verifyResponse = await fetch('https://api.startmessaging.com/otp/verify', {
-  method: 'POST',
-  headers: {
-    'Content-Type': 'application/json',
-    'X-API-Key': 'sm_live_your_api_key_here',
-  },
-  body: JSON.stringify({
-    requestId: data.otpRequestId,
-    otpCode: '483921',
-  }),
-});
+const API = 'https://api.startmessaging.com';
+const headers = {
+  'Content-Type': 'application/json',
+  'X-API-Key': process.env.STARTMESSAGING_API_KEY,
+};
+
+/**
+ * Sends one OTP. The API generates the 6-digit code and starts the 5-minute clock.
+ * To retry the same OTP, call again with the same idempotencyKey. A Resend needs a new key.
+ */
+export async function sendOtp(phoneNumber, idempotencyKey = randomUUID()) {
+  const response = await fetch(`${API}/otp/send`, {
+    method: 'POST',
+    headers: { ...headers, 'X-Idempotency-Key': idempotencyKey },
+    body: JSON.stringify({ phoneNumber }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const result = await response.json();
+  if (!response.ok) {
+    const error = new Error(result.error.code);
+    error.status = response.status; // set only when the API answered
+    throw error;
+  }
+  const { requestId, expiresAt, attemptsLeft } = result.data;
+  return { requestId, expiresAt, attemptsLeft }; // keep requestId on the server
+}
+
+// What the user should do next, for each documented verify error.
+const NEXT_STEP = {
+  OTP_INVALID: 'retry', // wrong code; error.details.attemptsLeft says how many tries remain
+  OTP_ATTEMPTS_EXCEEDED: 'resend', // all 3 tries used
+  OTP_EXPIRED: 'resend', // more than 5 minutes old
+  OTP_ALREADY_VERIFIED: 'resend', // single use
+};
+
+/** Checks the code the user typed against one request. */
+export async function verifyOtp(requestId, otpCode) {
+  // The API answers VALIDATION_ERROR for a code that is not 4 to 6 digits.
+  // That is a typing mistake, so catch it here and let the user try again.
+  if (!/^\d{4,6}$/.test(otpCode)) return { verified: false, code: 'CODE_FORMAT', next: 'retry' };
+
+  const response = await fetch(`${API}/otp/verify`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ requestId, otpCode }),
+  });
+  const result = await response.json();
+  if (response.ok) return { verified: true, phoneNumber: result.data.phoneNumber };
+
+  const { code, details } = result.error;
+  const next = NEXT_STEP[code];
+  // NOT_FOUND, a 429, or VALIDATION_ERROR for a requestId that is not a UUID: a bug or a burst.
+  if (!next) throw new Error(code);
+  return { verified: false, code, next, attemptsLeft: details?.attemptsLeft };
+}
 ```
 
+The caller creates the key once and reuses it only for a retry of the same OTP:
 
-At [Rs 0.25 per OTP](/pricing), you get these security configurations
-        without building the expiry, attempt tracking, and invalidation logic yourself. For the
-        broader security picture, see our 
-        [OTP security best practices guide](/blog/otp-security-best-practices) and 
-        [rate limiting guide](/blog/otp-rate-limiting-guide).
+```javascript
+// login.js
+import { randomUUID } from 'node:crypto';
+import { sendOtp, verifyOtp } from './verify-with-api.js';
 
+// One key per OTP, kept with the pending login so that a retry can reuse it.
+const idempotencyKey = randomUUID();
+let otp;
+try {
+  otp = await sendOtp('+919876543210', idempotencyKey);
+} catch (error) {
+  if (error.status) throw error; // the API answered: handle the code, do not resend blindly
+  // Timeout or dropped connection: the SMS may have gone. Same key, so it cannot go twice.
+  otp = await sendOtp('+919876543210', idempotencyKey);
+}
+
+// Later, with the code the user typed:
+console.log(await verifyOtp(otp.requestId, '482913'));
+```
+
+All the code samples in this post pass `node --check`. `login.js` was run against a local stub whose first answer never arrives: it made two requests with one key, and the stub sent one SMS. Nothing was run against the live API. If you need a different expiry or attempt limit, send your own 4 to 6 digit code as `variables.otp` and check it yourself with rules like the module near the top.
+
+At [₹0.25 per delivered OTP](/pricing), with no charge for verifying, you get these rules without building the expiry, attempt tracking and single-use logic yourself. For the wider picture, see our [OTP security best practices guide](/blog/otp-security-best-practices) and the [complete OTP verification flow](/blog/otp-verification-flow).
+
+## Frequently Asked Questions
+
+**Q: How long should an OTP be valid?**
+
+A: Five minutes is the usual choice for SMS. It leaves time for a slow message and for the user to read and type the code, and it is well inside the 10-minute maximum that NIST SP 800-63B and OWASP ASVS set for codes sent out of band. Use 2 minutes only where the transaction justifies more expired codes.
+
+**Q: How many attempts should an OTP allow?**
+
+A: Three per code. Against a 6-digit code that is a 0.0003% chance of a lucky guess, and it still forgives a typo or two. After the third wrong try the code is dead and the user needs a new one. Count wrong codes across requests too, so that asking for a new code does not reset the limit.
+
+**Q: Can I change the OTP expiry time or attempt limit on StartMessaging?**
+
+A: No. Every code sent with `POST /otp/send` is valid for 5 minutes, allows 3 tries and works once, and no request field changes that. If you need other values, send your own code as `variables.otp` and verify it with your own logic.
+
+**Q: Should the old OTP still work after a resend?**
+
+A: No. Only one code should be active for a phone number and purpose. Retire the earlier code when you issue a new one, and tell the user so, because typing the old code spends one of the new code's tries.
+
+**Q: What should happen after too many wrong OTP attempts?**
+
+A: The code stops working and the user requests a new one. Lengthen the wait each time a code in a row runs out of tries, for example 30 seconds, 60 seconds, 5 minutes, 15 minutes and then an hour, and show how long is left. Clear the count only after a successful verification.
+
+---
+
+Pick 5 minutes, 3 attempts and 6 digits unless you have a specific reason not to, then put a progressive lockout and a resend timer around them. To see the limits enforced for you, [create a StartMessaging account](https://app.startmessaging.com/register) and call `POST /otp/verify`.

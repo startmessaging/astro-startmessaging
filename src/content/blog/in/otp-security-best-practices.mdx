@@ -1,441 +1,265 @@
 ---
-title: "OTP Security Best Practices for Developers"
-description: "How to secure OTP systems end to end: bcrypt hashing, rate limiting, expiry windows, attempt limits, HTTPS, idempotency keys and logs that never store codes."
+title: "OTP Security Best Practices for Developers: Checklist and Code"
+description: "OTP security best practices with numbers and sources: keyed hashing, 5-minute expiry, 3 attempts, send limits, idempotent retries and what our API enforces."
 publishedAt: "2026-01-20"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "OTP security"
-  - "OTP best practices"
-  - "bcrypt OTP hashing"
-  - "rate limiting OTP"
-  - "OTP expiry"
-  - "secure OTP API"
-  - "OTP fraud prevention"
-  - "India OTP security"
+  - "otp security"
+  - "otp best practices"
+  - "hmac otp hashing"
+  - "rate limiting otp"
+  - "otp expiry"
+  - "secure otp api"
+  - "otp fraud prevention"
+  - "india otp security"
 relatedSlugs:
   - "otp-rate-limiting-guide"
   - "prevent-otp-fraud"
+  - "should-you-hash-otp-in-database"
+  - "sim-swap-otp-protection-india"
 featured: false
+summary: "Secure an OTP flow with six controls: a keyed hash in storage, a 5-minute expiry, 3 tries, single use, send limits per number and per IP, and codes and API keys kept out of browsers and logs. The StartMessaging API enforces the expiry, the tries and single use itself; resend timers, lockouts and bot checks stay with you."
 ---
 
+OTP security rests on six controls: store each code only as a keyed hash, expire it within 5 minutes, allow 3 tries, accept it once, limit sends per number and per IP, and keep codes and API keys out of browsers and logs. A 6-digit code has only 1,000,000 values, so the limits do most of the work.
 
-One-time passwords are the backbone of user verification in modern applications. From login
-        flows to payment confirmations, OTPs protect millions of transactions daily across India.
-        Yet many development teams treat OTP implementation as a simple "generate and send"
-        problem, overlooking critical security considerations that can expose their users to account
-        takeover, financial fraud, and data breaches.
+This is the overview for developers who build or integrate OTP verification for Indian users. Each section gives the number to use, the document it comes from (OWASP, NIST SP 800-63B) and a link to the guide that builds it. The last sections list what a managed [OTP API](/otp-api) such as StartMessaging enforces for you, what stays your job, and a checklist to audit against.
 
+## What attacks does an OTP system have to stop?
 
-This guide walks through every layer of OTP security that you should implement, from
-        cryptographic hashing to transport-layer enforcement. Whether you are building your own OTP
-        system or integrating a managed 
-        [OTP API like StartMessaging](/otp-api), these principles apply.
+Eight, and no single control stops them all. A code is a short-lived credential: whoever types it correctly gets the account, the payment or the changed phone number.
 
+| Attack | How it works | What stops it |
+|---|---|---|
+| Online guessing | A script submits codes to your verify endpoint | An attempt limit, a short expiry, single use |
+| Reading stored codes | Someone reads the table, a replica, a backup or a log while a code is live | A keyed hash, and never logging the code |
+| OTP bombing | Your send endpoint is used to flood one person's phone | Limits per number, a resend cooldown |
+| SMS pumping | A bot requests codes for thousands of numbers to run up your bill | Limits per IP and overall, a bot challenge |
+| Replay | A code that was seen or already used is submitted again | Single use, and binding the code to its request |
+| Duplicate sends | A retry after a timeout texts a second code | An idempotency key |
+| A stolen API key | The key ships in an app or a page, or travels without TLS | HTTPS, and the key on your server only |
+| SIM swap and phishing | The real code reaches the wrong person, or the user hands it over | Nothing inside the OTP code path; see the last control section |
 
-## Why OTP Security Matters
+The [OWASP Multifactor Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Multifactor_Authentication_Cheat_Sheet.html) (read on 25 December 2026) gives the floor in four lines: an OTP implementation should "Enforce a short time-to-live (TTL)", "Ensure OTPs are single use", "Apply strict attempt limits" and "Invalidate the OTP on successful verification". The sections below put numbers on each.
 
-OTP codes are short-lived credentials, but they carry significant trust. When a user
-        receives a 6-digit code and enters it correctly, your system grants them access to an
-        account, authorises a payment, or confirms an identity change. If an attacker can intercept,
-        guess, or replay that code, they inherit that trust.
+## Store codes as a keyed hash, never in plaintext
 
+Never store the code itself: store an HMAC-SHA-256 of it, computed with a 32-byte key that lives outside the database. A stored code can be read from a replica, a backup or a query log during the minutes it is valid.
 
-Common attack vectors against OTP systems include:
+The usual advice is to hash it like a password, and that falls short. The same OWASP page explains why: OTPs have "a very small keyspace", so "a database attacker can brute-force any OTP hash quickly", and hashing them is "short-term exposure protection, not long-term cryptographic secrecy". Our measurements agree. One laptop core tried all 1,000,000 six-digit codes against a salted SHA-256 in about 0.7 seconds. bcrypt at cost 10 took 80 ms a hash, which makes the whole space 1,000,000 × 0.08 = 80,000 core-seconds, and 267 cores finish that inside a 5-minute validity window. An HMAC cannot be tested at all without the key, so a copy of the table alone is useless.
 
+```javascript
+// otp-hash.mjs: Node.js 18 or newer, no packages.
+import { createHmac, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 
+// 32 random bytes, base64. From your secret manager or the environment, never the database.
+const key = Buffer.from(process.env.OTP_HMAC_KEY ?? '', 'base64');
+if (key.length !== 32) throw new Error('OTP_HMAC_KEY must be 32 bytes, base64 encoded');
 
-- **Brute force:** With a 6-digit code, there are only 1,000,000 possible combinations. Without attempt limits, an attacker can try all of them in seconds.
-- **Database exposure:** If OTP codes are stored in plaintext and the database is compromised, every pending OTP is immediately usable.
-- **SMS pumping:** Attackers trigger thousands of OTP sends to premium-rate numbers, inflating your SMS costs without any real users involved.
-- **Replay attacks:** A previously valid OTP is resubmitted after it should have been invalidated.
-- **Man-in-the-middle:** OTP codes intercepted in transit when the API connection is not encrypted.
+// The row id is part of the message, so equal codes in two rows give different hashes.
+export const hashCode = (id, code) => createHmac('sha256', key).update(`${id}:${code}`).digest();
 
+export function newOtp() {
+  const id = randomUUID();
+  const code = randomInt(0, 1_000_000).toString().padStart(6, '0'); // secure random, keeps leading zeros
+  return { id, code, codeHash: hashCode(id, code) }; // store id and codeHash; text the code
+}
 
-
-Each of the practices below addresses one or more of these vectors. Implementing them
-        together creates a defence-in-depth posture that makes your OTP system far harder to
-        compromise.
-
-
-## Hash OTP Codes with bcrypt
-
-The single most important security measure for OTP storage is **never storing the OTP
-        code in plaintext**. If your database is breached, an attacker with access to raw OTP
-        values can verify any pending request.
-
-
-Use bcrypt to hash OTP codes before writing them to the database. When a user submits their
-        code for verification, hash the submitted value and compare it against the stored hash.
-
-      
-```typescript
-import bcrypt from 'bcrypt';
-
-// When generating an OTP
-const otpCode = generateSecureRandom6Digit();
-const saltRounds = 10;
-const otpHash = await bcrypt.hash(otpCode, saltRounds);
-
-// Store otpHash in your database — never store otpCode
-await db.otpRequests.create({
-  phoneNumber: '+919876543210',
-  otpHash: otpHash,
-  expiresAt: new Date(Date.now() + 5 * 60 * 1000),
-  attemptsLeft: 3,
-});
-
-// Send the plaintext code to the user via SMS
-await sendSms(phoneNumber, \`Your verification code is \${otpCode}\`);
+// Run this inside the statement or row lock that also checks expiry, attempts and single use.
+export function codeMatches(row, submitted) {
+  return timingSafeEqual(row.codeHash, hashCode(row.id, String(submitted)));
+}
 ```
 
+Create the key once with `openssl rand -base64 32`. `newOtp()` also covers two smaller rules: the code comes from a cryptographically secure generator, never `Math.random()`, and it stays a string so that a leading zero survives. The measurements, the NIST and OWASP sources and the case where the key is stolen along with the table are in [should you hash OTPs in your database](/blog/should-you-hash-otp-in-database).
 
-When verifying:
+OWASP's list of things an implementation should not do starts with "Log OTP values". Keep the code out of application logs, error trackers and analytics events, and never pass it to the database as a query parameter.
 
-      
-```typescript
-// User submits their code
-const isValid = await bcrypt.compare(submittedCode, storedOtpHash);
-if (!isValid) {
-  // Decrement attempts remaining
-  await db.otpRequests.update(requestId, {
-    attemptsLeft: attemptsLeft - 1,
+## Limit guesses: expiry, attempts and single use
+
+Use a 5-minute expiry, 3 attempts per code and single use, and count wrong codes across requests as well. These limits are what make a 6-digit code safe, because the hash does nothing against someone guessing through your own API.
+
+| Rule | Value to use | Where it comes from |
+|---|---|---|
+| Code length | 6 digits | [NIST SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html) section 3.1.3.2: "at least six decimal digits" |
+| Expiry | 5 minutes, never more than 10 | NIST: invalid "unless completed within 10 minutes". [OWASP ASVS 5.0](https://github.com/OWASP/ASVS/blob/v5.0.0/5.0/en/0x15-V6-Authentication.md) 6.5.5 sets the same maximum |
+| Attempts per code | 3 | 3 tries at 1,000,000 values is a 0.0003% chance |
+| Attempts per account | A lockout that grows | NIST section 3.2.2 caps consecutive failures at 100 and allows a growing wait, "30 seconds up to an hour" |
+| Single use | Mark it used on success | NIST: a code is "valid only once". ASVS 6.5.1 says the same |
+| One code at a time | A resend retires the old code | OWASP: "On "resend", generate a new OTP and overwrite the old record" |
+| Bound to its request | A login code cannot confirm a password reset | ASVS 6.6.2 |
+
+NIST and ASVS were read on 24 and 25 December 2026. Two details decide whether the limits hold.
+
+First, a new code must not hand out new guesses for free. NIST's wording is "Generating a new authentication secret SHALL NOT reset the failed authentication count." If the only limits are 3 tries per code and 3 codes per number in 5 minutes, a guesser gets 9 tries every 5 minutes, which is 2,592 a day and a 0.26% chance of hitting the code. A lockout that lengthens after each exhausted code closes that.
+
+Second, the check must be atomic. Reading the record, comparing and raising the counter have to be one database statement or sit under a row lock. In the test behind our schema guide, between 13 and 42 of 50 parallel wrong guesses reached the comparison against a limit of 3 when they were separate steps.
+
+Choosing the values, the lockout schedule and the UX around them are in [OTP expiry and attempt limits](/blog/otp-expiry-attempt-limits).
+
+## Limit sends: rate limits, resend cooldowns and safe retries
+
+Count send requests on the phone number, on the caller's IP address and across your whole application, and refuse a send when any counter is full. Each layer fails alone: a limit per number never sees a bot that rotates numbers, and a limit per IP never sees one that rotates proxies.
+
+| Layer | Starting value | What it stops |
+|---|---|---|
+| Per phone number | 1 send in 30 seconds, 3 in 5 minutes, 5 an hour, 10 a day | OTP bombing of one person |
+| Per IP address | 20 sends in 10 minutes | A script working through many numbers |
+| Global ceiling | 3 to 5 times your peak, with an alert | An attack spread thin enough to pass both |
+| Bot challenge | Before the send, for anonymous callers | Automated requests of any kind |
+
+The starting values are the ones our [OTP rate limiting guide](/blog/otp-rate-limiting-guide) builds and explains; tune them to your traffic. The first row doubles as the resend timer, which belongs on the server with the button only displaying it, as the [resend cooldown](/blog/otp-resend-cooldown-implementation) tutorial shows. NIST lists a "bot detection and mitigation challenge" among its optional techniques against guessing; the same kind of check in front of the send route is what stops a script, and the guide to stopping [OTP bombing](/blog/otp-bombing-api-protection-india-developer-guide-2026) puts one in front of a real send route.
+
+Answer every caller the same way whether or not the number has an account, so the send endpoint cannot be used to find out who is registered.
+
+Retries are the other half of sending safely. A request that times out tells you nothing about whether the SMS went, and a blind retry texts a second code. An idempotency key fixes that: the same key returns the first response instead of sending again. This module shows the pattern on the StartMessaging API, with the verify call beside it.
+
+```javascript
+// otp-api.mjs: send and verify through the StartMessaging API. Node.js 18 or newer, no packages.
+import { randomUUID } from 'node:crypto';
+
+// The override lets tests point at a local stand-in for the API.
+const API = process.env.STARTMESSAGING_BASE_URL ?? 'https://api.startmessaging.com';
+
+async function post(path, body, headers = {}) {
+  const res = await fetch(`${API}${path}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-API-Key': process.env.STARTMESSAGING_API_KEY, // server-side only
+      ...headers,
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
   });
-  throw new Error('Invalid OTP code');
+  const json = await res.json().catch(() => null);
+  if (!res.ok) {
+    const err = new Error(json?.error?.code ?? `HTTP ${res.status}`);
+    throw Object.assign(err, { status: res.status, code: json?.error?.code, details: json?.error?.details });
+  }
+  return json.data;
+}
+
+/** Sends one OTP. The key is created once and reused on the retry, so a timeout cannot text twice. */
+export async function sendOtp(phoneNumber) {
+  const key = randomUUID();
+  for (let attempt = 0; ; attempt++) {
+    try {
+      // No `variables`: the platform generates the 6-digit code and never returns it.
+      const data = await post('/otp/send', { phoneNumber }, { 'X-Idempotency-Key': key });
+      return { requestId: data.requestId, messageId: data.messageId, expiresAt: data.expiresAt };
+    } catch (err) {
+      // No status means no answer at all: a timeout or a dropped connection.
+      const retryable = err.status === undefined || err.status >= 500 || err.code === 'IDEMPOTENCY_IN_PROGRESS';
+      if (attempt >= 1 || !retryable) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+    }
+  }
+}
+
+/** True for the right code. A wrong, expired, spent or used code throws with err.code set. */
+export async function verifyOtp(requestId, otpCode) {
+  const data = await post('/otp/verify', { requestId, otpCode });
+  return data.verified === true;
 }
 ```
 
+The key is created once per OTP, outside the loop, and reused on the retry. The API reference gives the rules: the same key within 24 hours returns the first response with no SMS, no charge and nothing counted toward the per-number limit; the same key with a different number answers `409 IDEMPOTENCY_CONFLICT`; a failed send frees its key. A tap on Resend is a new OTP and needs a new key. [Idempotency keys for OTP APIs](/blog/idempotency-keys-otp) covers the cases in full.
 
-Why bcrypt instead of SHA-256? bcrypt is deliberately slow, which means even if the hash
-        leaks, an attacker cannot quickly brute-force all 1,000,000 possible 6-digit codes. SHA-256
-        is fast enough that brute-forcing a 6-digit space takes milliseconds.
-        When StartMessaging generates the code for you, it keeps only a keyed hash of it.
+Both code samples on this page passed `node --check` and ran on Node.js 26.4.0 on 25 December 2026, the second against a local stand-in for the API: a `500` was retried with the same key, a bad number was not retried, a wrong code threw `OTP_INVALID` and a used code threw `OTP_ALREADY_VERIFIED`. Nothing was sent to the live API.
 
+## Protect the key, the transport and the user
 
-## Enforce Rate Limiting
+Three things sit outside the send and verify logic and decide whether it matters: where the API key lives, what travels unencrypted, and what happens when the real code reaches the wrong person.
 
-Rate limiting prevents abuse at the entry point. Without it, attackers can trigger unlimited
-        OTP sends (SMS pumping) or submit unlimited verification attempts (brute force).
+**The API key.** Anyone holding it can send OTPs at your cost. Keep it on your server and never in a website or a mobile app, where it can be read out of the bundle. A StartMessaging key starts with `sm_live_` and is shown once. The reference's `401 UNAUTHORIZED` row also covers "a request from an IP outside the key's allow list", so a key with an allow list is useless from anywhere else.
 
+**The transport.** Use HTTPS from the browser or app to your server and from your server to the API. The SMS leg is different: it crosses the phone network without end-to-end encryption, which NIST acknowledges by exempting it from its encryption rule. Do not put anything in the flow that depends on the SMS being private for longer than its 5 minutes.
 
-Implement rate limits at multiple levels:
+**The handset.** Fill the code in with the platform's own autofill, and do not ask for permission to read SMS. Our guide to [OTP autofill](/blog/otp-autofill-android-ios-sms-retriever) shows the route that needs no SMS permission.
 
+**SIM swap.** If the number has moved to another SIM, every control above works perfectly and the code still goes to the fraudster. NIST classes SMS as a "restricted" authenticator and asks services to weigh signals such as "device swap, SIM change, number porting". The OWASP page goes further: SMS codes "should not be used to protect applications that hold Personally Identifiable Information (PII) or where there is financial risk". The RBI's 2025 authentication directions (read on 25 December 2026) note that India's digital payments have "primarily adopted SMS-based One Time Password (OTP) as the additional factor", so in practice the job is to treat it as one layer: bind the account to a device, step up for risky actions and hold changes made from a new device. [SIM swap protection for OTP flows](/blog/sim-swap-otp-protection-india) builds those.
 
+**Phishing and scam calls.** A fake page or a caller can relay a real code within its lifetime, and NIST says plainly that codes typed by hand are not phishing-resistant. What helps is on the server and in the message: send codes that carry no link, say in the message what the code is for, and never ask for a code by phone. See [OTP smishing](/blog/otp-smishing-phishing-prevention) for what users should be told and [OTP flows that stop social engineering](/blog/otp-social-engineering-smishing-prevention-india-developer-2026) for the server side.
 
-- **Per phone number:** No more than 3-5 OTP requests per phone number within a 10-minute window. This prevents a single number from being flooded.
-- **Per IP address:** No more than 10-20 OTP requests per IP within a 10-minute window. This catches attackers rotating through phone numbers from a single source.
-- **Global rate limit:** Set an upper bound on total OTP sends per minute across your entire application. If this limit is hit, alert your engineering team.
+**Monitoring.** Watch four numbers against your own baseline: sends per minute, the share of sends that end in a successful verification, sends to any single number, and sends from any single IP address. A jump in the first with a fall in the second is the signature of pumping.
 
+## What StartMessaging enforces and what stays yours
 
+The API enforces the code's lifetime, its tries and single use, with fixed values, and caps sends per number. Everything about your users, their sessions and their IP addresses stays with you, because the API sees your server and not your users. This table is from the [SMS OTP API reference](/docs/sms/send-sms) and the [Auth API guide](/docs/auth-api/getting-started).
 
-A sliding window approach works well for OTP rate limiting. Rather than resetting counters on
-        fixed intervals, track the timestamp of each request and count how many fall within the
-        trailing window.
+| Control | What the API does | What stays yours |
+|---|---|---|
+| Code generation | Generates a 6-digit code when `variables` is left out | Nothing |
+| Storage | Stores the code "only as a keyed hash" and never returns it | Keep `data.requestId` on your server, against the pending login |
+| Expiry | 5 minutes, then `410 OTP_EXPIRED` | Show the countdown from `data.expiresAt` |
+| Attempts | 3 per code, then `400 OTP_ATTEMPTS_EXCEEDED` | Count wrong codes across requests and lock out |
+| Single use | A used code answers `409 OTP_ALREADY_VERIFIED` | Keep one open request per login |
+| Sends per number | 3 in 5 minutes, then `400 RATE_LIMIT_EXCEEDED` | The resend timer, and hourly and daily caps |
+| Request rate | 200 in 10 seconds on send and on verify, 1,200 a minute per IP, then `429` | Limits per user IP, a global ceiling, a bot challenge |
+| Retries | `X-Idempotency-Key`, replayed for 24 hours | Create one key per OTP and reuse it on the retry |
+| Delivery status | `GET /messages/:id`; there are no delivery webhooks | Poll it |
+| Message text | One fixed message: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." | Tell users what it looks like; it carries no app name and no link |
 
-      
-```typescript
-// Redis-based sliding window rate limiter
-async function checkRateLimit(phoneNumber: string): Promise<boolean> {
-  const key = \`otp:ratelimit:\${phoneNumber}\`;
-  const windowMs = 10 * 60 * 1000; // 10 minutes
-  const maxRequests = 5;
-  const now = Date.now();
+The 5 minutes and 3 tries cannot be changed: the reference offers no setting for them, and `variables.expiry` from older integrations is accepted and has no effect. If you need other values, send your own 4 to 6 digit code as `variables.otp` and verify it yourself with the hashing module above.
 
-  // Remove entries outside the window
-  await redis.zremrangebyscore(key, 0, now - windowMs);
+SIM-change signals, device binding, bot detection and lockouts across requests are not part of the API reference. Build them, or buy them, separately.
 
-  // Count remaining entries
-  const count = await redis.zcard(key);
-  if (count >= maxRequests) {
-    return false; // Rate limit exceeded
-  }
+An OTP costs [₹0.25](/pricing), charged when the operator confirms delivery; verifying is free. Before the first send an account needs mobile verification and a one-time KYC, usually approved in 1 to 2 business days.
 
-  // Add the current request
-  await redis.zadd(key, now, \`\${now}\`);
-  await redis.expire(key, Math.ceil(windowMs / 1000));
-  return true;
-}
-```
+## OTP security checklist
 
+Audit an OTP flow against these twelve points.
 
-For a deeper dive, read our 
-        [complete guide to OTP rate limiting](/blog/otp-rate-limiting-guide).
-        StartMessaging includes built-in per-number and per-IP rate limiting on all OTP endpoints,
-        so you get protection out of the box.
+**Storage**
 
+1. Codes are stored only as an HMAC with a key held outside the database, or not stored at all because the provider verifies them.
+2. Codes never appear in logs, error reports or analytics events.
 
-## Set Expiry Windows
+**Guessing**
 
-Every OTP code must have a time-to-live. The longer an OTP remains valid, the larger the
-        window for interception or brute-force attacks.
+3. Codes are 6 digits from a cryptographically secure generator.
+4. A code expires in 5 minutes and is accepted once.
+5. A code allows 3 tries, and wrong codes are also counted per number or account, with a growing lockout.
+6. Verification is one atomic step, and a resend retires the previous code.
 
+**Sending**
 
-The recommended expiry window is **5 to 10 minutes**. Five minutes is ideal for
-        most login and verification flows. Ten minutes can be appropriate for less time-sensitive
-        operations like email change confirmations where the user might take longer to act.
+7. Sends are limited per number, per IP address and globally, with an alert on the global limit.
+8. The resend timer is enforced on the server, and anonymous callers pass a bot challenge.
+9. Every send carries an idempotency key that is reused on the retry.
 
+**Around the flow**
 
-Best practices for expiry:
+10. The API key is on the server only, and every hop you control uses HTTPS.
+11. The send endpoint answers the same way for registered and unregistered numbers.
+12. A verified code alone is not enough for a risky action from a new device.
 
+## Frequently Asked Questions
 
+**Q: What is the most important OTP security practice?**
 
-- Store an `expiresAt` timestamp alongside the hashed OTP. Check it before comparing the hash.
-- Invalidate the OTP immediately after successful verification. Do not allow a valid code to be reused.
-- When a new OTP is generated for the same phone number and purpose, invalidate any previously active OTP for that combination.
-- Run a periodic cleanup job to delete expired OTP records from the database.
+A: The attempt limit. A 6-digit code has 1,000,000 values, and without a limit a script reaches the right one. Three tries per code is a 0.0003% chance, provided a new code does not reset the count and the check is atomic. Expiry and single use come next, then the keyed hash.
 
+**Q: Should OTP codes be hashed with bcrypt?**
 
+A: Use a keyed hash instead. OWASP's MFA cheat sheet notes that a database attacker can brute-force any OTP hash quickly, because the keyspace is so small. At the 80 ms a hash we measured for bcrypt cost 10, 267 cores try every 6-digit code inside 5 minutes. HMAC-SHA-256 with a key outside the database leaves nothing to try.
 
-For detailed guidance on choosing the right expiry window and handling edge cases, see our 
-        [OTP Expiry and Attempt Limits Design Guide](/blog/otp-expiry-attempt-limits).
+**Q: How long should an OTP be valid, and how many attempts should it allow?**
 
+A: Five minutes and three attempts for SMS. NIST SP 800-63B and OWASP ASVS 5.0 both cap a code sent out of band at 10 minutes, and NIST caps consecutive failed attempts on an account at 100. Each code should work once only.
 
-## Limit Verification Attempts
+**Q: Is SMS OTP secure enough for my app?**
 
-Even with bcrypt hashing, you should limit the number of times a user can attempt to verify
-        a given OTP. Three to five attempts is the standard range.
+A: For sign-up and everyday login, with the limits on this page, usually yes. For money and sensitive data it should not stand alone: NIST classes SMS as a restricted authenticator, and a SIM swap or a phishing call defeats it without touching your server. Add device binding and step-up checks for risky actions.
 
+**Q: Which of these does the StartMessaging API handle?**
 
-Implementation approach:
+A: It generates the code, stores it only as a keyed hash, enforces 5 minutes, 3 tries and single use, caps sends at 3 per number in 5 minutes and replays requests that carry the same `X-Idempotency-Key`. Resend timers, lockouts across requests, limits per user IP and bot checks remain your side.
 
+---
 
-
-- Store an `attemptsLeft` counter (e.g., 3) when the OTP is created.
-- On each failed verification, decrement the counter.
-- When the counter reaches zero, mark the OTP as exhausted and require the user to request a new one.
-- After multiple exhausted OTPs in sequence, apply a cooldown before allowing a new request (e.g., 30 seconds, then 60 seconds, then 5 minutes).
-
-
-      
-```typescript
-// Verify OTP with attempt limiting
-async function verifyOtp(requestId: string, code: string) {
-  const otpRequest = await db.otpRequests.findOne(requestId);
-
-  if (!otpRequest || otpRequest.expiresAt < new Date()) {
-    throw new Error('OTP expired or not found');
-  }
-
-  if (otpRequest.attemptsLeft <= 0) {
-    throw new Error('Maximum attempts exceeded. Request a new OTP.');
-  }
-
-  const isValid = await bcrypt.compare(code, otpRequest.otpHash);
-
-  if (!isValid) {
-    await db.otpRequests.update(requestId, {
-      attemptsLeft: otpRequest.attemptsLeft - 1,
-    });
-    throw new Error(
-      \`Invalid code. \${otpRequest.attemptsLeft - 1} attempts remaining.\`
-    );
-  }
-
-  // Success — invalidate the OTP
-  await db.otpRequests.update(requestId, {
-    verifiedAt: new Date(),
-    attemptsLeft: 0,
-  });
-
-  return { verified: true };
-}
-```
-
-
-## Secure Transmission with HTTPS
-
-All communication between your client application, your backend, and any OTP API must use
-        HTTPS (TLS 1.2 or higher). This is non-negotiable.
-
-
-Key points:
-
-
-
-- **API calls:** Your backend should only call OTP provider APIs over HTTPS. Reject any provider that offers HTTP-only endpoints.
-- **Client to server:** Your frontend must submit verification codes over HTTPS. Set up HSTS headers to prevent protocol downgrade attacks.
-- **API key transmission:** The API key used to authenticate with your OTP provider travels in every request header. Without HTTPS, it is visible to any network observer.
-- **Certificate pinning:** For mobile apps, consider certificate pinning to prevent man-in-the-middle attacks even on compromised networks.
-
-
-
-StartMessaging enforces HTTPS on all API endpoints. Requests to 
-        `https://api.startmessaging.com/otp/send` and 
-        `https://api.startmessaging.com/otp/verify` use TLS 1.2+ exclusively. API keys
-        are transmitted via the `X-API-Key` header and are stored as SHA-256 hashes on
-        our end.
-
-
-## Use Idempotency Keys
-
-Network failures happen. When a client does not receive a response to an OTP send request,
-        it may retry. Without idempotency protection, each retry generates and sends a new OTP code,
-        confusing the user and wasting SMS credits.
-
-
-An idempotency key is a unique identifier that the client generates and includes with each
-        request. If the server receives a second request with the same idempotency key, it returns
-        the original response without creating a new OTP.
-
-      
-```typescript
-// Client-side: generate idempotency key before sending
-const idempotencyKey = crypto.randomUUID();
-
-const response = await fetch('https://api.startmessaging.com/otp/send', {
-  method: 'POST',
-  headers: {
-    'Content-Type': 'application/json',
-    'X-API-Key': 'sm_live_your_api_key_here',
-    'Idempotency-Key': idempotencyKey,
-  },
-  body: JSON.stringify({
-    phoneNumber: '+919876543210',
-    templateId: 'YOUR_TEMPLATE_ID',
-    variables: { otp: '483921', appName: 'YourApp' },
-  }),
-});
-
-// If the request times out, retry with the SAME idempotencyKey
-// The server will return the original response
-```
-
-
-On the server side, store the idempotency key with a database unique constraint. When a
-        duplicate arrives, look up the existing record and return its response. StartMessaging
-        supports idempotency keys natively on the `/otp/send` endpoint, preventing
-        duplicate OTP sends from costing you extra.
-
-
-## Additional Hardening Techniques
-
-Beyond the core practices above, consider these additional layers of protection:
-
-
-### Use Cryptographically Secure Random Generation
-
-Never use `Math.random()` to generate OTP codes. It is not cryptographically
-        secure and can be predicted. Use `crypto.randomInt()` in Node.js or equivalent
-        secure random APIs.
-
-      
-```typescript
-import crypto from 'crypto';
-
-function generateOtp(length = 6): string {
-  const max = Math.pow(10, length);
-  const code = crypto.randomInt(0, max);
-  return code.toString().padStart(length, '0');
-}
-```
-
-
-### Avoid Leaking OTP Status Information
-
-Your API responses should not reveal whether a phone number exists in your system.
-        Whether the number is registered or not, return the same generic response:
-        "If this number is registered, an OTP has been sent." This prevents phone number
-        enumeration attacks.
-
-
-### Log and Monitor OTP Activity
-
-Track metrics like OTP send volume, failure rates, and verification success rates. Sudden
-        spikes in any of these can indicate an attack. Set up alerts for:
-
-
-
-- More than 100 OTP sends per minute (adjust to your baseline)
-- Verification success rate dropping below 50%
-- A single phone number receiving more than 10 OTPs in an hour
-- A single IP triggering more than 50 OTP requests in an hour
-
-
-
-### Implement Resend Cooldowns
-
-When users request a new OTP (resend), enforce a cooldown period of at least 30 seconds.
-        This prevents rapid-fire resend abuse and gives the original SMS time to arrive.
-
-
-## How StartMessaging Handles Security
-
-[StartMessaging](/features) is designed with these security practices built
-        into the platform, so you do not have to implement them from scratch:
-
-      <div>
-        <table>
-          <thead>
-            <tr>
-              <th>Security Layer</th>
-              <th>StartMessaging Implementation</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>OTP hashing</td>
-              <td>Codes we generate are stored only as a keyed hash.</td>
-            </tr>
-            <tr>
-              <td>Rate limiting</td>
-              <td>Per-phone and per-IP limits applied automatically on send and verify endpoints.</td>
-            </tr>
-            <tr>
-              <td>Expiry windows</td>
-              <td>Configurable expiry (default 5 minutes). Codes invalidated on successful verify.</td>
-            </tr>
-            <tr>
-              <td>Attempt limits</td>
-              <td>3 verification attempts per OTP. Exceeded attempts require a new request.</td>
-            </tr>
-            <tr>
-              <td>HTTPS</td>
-              <td>TLS 1.2+ enforced on all endpoints. No HTTP fallback.</td>
-            </tr>
-            <tr>
-              <td>Idempotency</td>
-              <td>Native idempotency key support on /otp/send to prevent duplicate sends.</td>
-            </tr>
-            <tr>
-              <td>API key security</td>
-              <td>Keys are SHA-256 hashed. Full key shown only once at creation time.</td>
-            </tr>
-            <tr>
-              <td>Fraud detection</td>
-              <td>SMS pumping detection with automatic blocking of suspicious patterns.</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-
-At [Rs 0.25 per OTP](/pricing), you get enterprise-grade security without
-        the engineering overhead of building these protections yourself.
-
-
-## Security Checklist
-
-Use this checklist when auditing your OTP implementation:
-
-
-
-- OTP codes are hashed with bcrypt (not stored in plaintext or with fast hashes)
-- Rate limiting is applied per phone number, per IP, and globally
-- OTP expiry is set between 5 and 10 minutes
-- Verification attempts are capped at 3-5 per OTP
-- All API communication uses HTTPS with TLS 1.2+
-- Idempotency keys prevent duplicate OTP sends on retries
-- OTP generation uses cryptographically secure randomness
-- API responses do not leak phone number registration status
-- Resend cooldowns of at least 30 seconds are enforced
-- Monitoring and alerting are set up for anomalous OTP activity
-- Used OTP codes are invalidated immediately after successful verification
-- Previous active OTPs are invalidated when a new one is generated
-
-
-
-If you want a managed solution that handles all of the above, 
-        [explore the StartMessaging OTP API](/otp-api). You can go from zero to
-        production-ready OTP verification in under 15 minutes.
-
+Start with the attempt limit and the atomic check, then the send limits, then the keyed hash. To have the expiry, the tries and single use enforced for you, [create a StartMessaging account](https://app.startmessaging.com/register) and call `POST /otp/verify`.

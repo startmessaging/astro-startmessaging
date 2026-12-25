@@ -1,354 +1,394 @@
 ---
-title: "SEBI 2FA Trading App India 2026: Developer API Guide"
-description: "Learn how to comply with the sebi 2fa trading app india 2026 rules. A technical guide on daily session resets, static IP binding, and secure SMS OTP fallback."
+title: "SEBI 2FA for Trading Apps in India: Developer Guide (2027)"
+description: "SEBI 2FA rules for trading apps and broker APIs in India, traced to each circular: two factors at login, static IPs, the daily API logout, and working code."
 publishedAt: "2026-07-16"
-updatedAt: "2026-07-16"
+updatedAt: "2026-12-25"
 category: "compliance"
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "sebi 2fa trading app india 2026"
+  - "sebi 2fa trading app india"
   - "sebi algo trading 2fa otp developer"
-  - "zerodha api 2fa india developer"
   - "sebi mandatory 2fa india april 2026"
   - "trading app otp india sebi"
-  - "upstox api 2fa sms otp india"
+  - "broker api static ip sebi"
   - "sebi oauth 2fa sms fallback india"
   - "algo trading login otp india"
+  - "nse two factor authentication circular"
 relatedSlugs:
   - "sebi-2fa-trading-apps-india"
   - "otp-stock-broking-apps-india"
-  - "rbi-authentication-directions-2025-developer-guide"
   - "dlt-registration-step-by-step-india"
   - "whatsapp-otp-india-developer-guide-authentication-template-sms-fallback"
 featured: false
-image: "/blog/images/sebi-2fa-otp-trading-app-developer-guide-india-2026.webp"
+summary: "SEBI's cyber security framework makes two factors mandatory at login to internet and mobile trading, and NSE wants a login OTP sent by both SMS and email. Since 1 April 2026 a broker's API also needs two-factor login, OAuth, a whitelisted static IP and a daily logout. The sources and tested Node.js code are below."
 ---
 
-Kabir sat back in his chair at 8:45 AM, staring at the telemetry dashboard for FinHedge, a Bengaluru-based copy-trading and algo-execution platform. The Indian market open was exactly 30 minutes away, but the logs were already turning amber. A series of connection failures and session expirations had locked out active users connecting to Zerodha Kite Connect, Upstox API, and Angel One SmartAPI. On April 1, 2026, the updated [SEBI](/blog/sebi-2fa-trading-apps-india) algorithmic trading guidelines officially went active, changing how developer platforms interface with broker APIs. The days of logging in once, saving a long-lived OAuth session token, and running automated orders for weeks are over. Every developer platform must implement daily session resets and multi-factor logins. For Kabir's team, a minor API configuration slip resulted in hundreds of rejected connection attempts. This guide details how to implement the sebi 2fa trading app india 2026 requirements, handling the technical architecture of daily resets, static IP whitelisting, and fallback options.
+SEBI 2FA for a trading app in India means two factors on every login to internet or mobile trading. Since 1 April 2026, SEBI's retail algo framework also makes brokers authenticate API access with two factors, allow it only through a client-specific API key on a whitelisted static IP, and log out every API session before the next trading day.
 
----
+This guide is for developers who build a broker's login or an algo platform on a broker's API. It names the circular and paragraph behind each rule, with the date we read it, and then builds the login in Node.js: a password, then an authenticator code or an OTP sent by SMS through our [OTP API](/otp-api) and by email. Rules the circulars do not contain, such as a fixed 9:00 AM logout time, are left out. This is informational content, not legal advice.
 
-## What SEBI's April 2026 2FA Mandate Requires
+## What do SEBI and the exchanges require, and where is each rule written?
 
-The regulatory backbone of this change is SEBI Circular `SEBI/HO/MIRSD/MIRSD-PoD/P/2025/0000013`, which went into effect on April 1, 2026. The regulator designed this framework to control retail participation in automated trading and secure demat accounts. Previously, developers could log in once, save a session token, and let their algo run indefinitely. Under the sebi mandatory 2fa india april 2026 rules, this is a compliance violation. The framework requires two-factor authentication (2FA) for every login session. The first factor must be a standard credential like a username and password or MPIN. The second factor must run on a distinct channel, such as an SMS OTP, [TOTP](/blog/what-is-totp) via authenticator apps, or biometric validation. OAuth-based login flows that previously bypassed multi-factor validation on active developer keys are no longer compliant.
+Five documents carry the rules: two SEBI cyber security texts, one NSE circular on login factors, SEBI's retail algo circular, and NSE's implementation standards for it. Each row below names the place to read the rule yourself.
 
-Another critical piece is the daily session reset requirement. Every active API session must be invalidated before the next trading day's pre-open session (which starts at 9:00 AM IST). Sessions cannot carry over from the previous day. This means that if a trader runs a script that executes orders at 9:15 AM, their script must trigger the [2FA](/blog/what-is-2fa) flow every single morning. For developer teams, this creates an operational challenge. You cannot hardcode a session token or rely on long-lived cookies. Instead, you must design an automated login sequence that handles the daily 2FA challenge reliably. This affects every developer building a custom algo strategy, fintech platforms running portfolio rebalancing engines, copy-trading networks, and retail brokers providing API interfaces.
+| Rule | Where it is written |
+|---|---|
+| "In case of IBTs and SWSTs, a minimum of two-factors in the authentication flow are mandatory" (internet-based and wireless trading apps) | SEBI's Cybersecurity and Cyber Resilience Framework (CSCRF), circular `SEBI/HO/ITD-1/ITD_CSC_EXT/P/CIR/2024/113` of 20 August 2024, Annexure-G, item 3 |
+| The factors, on every login session: biometric preferred, with a knowledge factor (password, PIN) or a possession factor (OTP, security token, authenticator app). Where biometric is not possible, knowledge and possession together | NSE circular `NSE/COMP/52623` of 14 June 2022 |
+| A login OTP "should be sent to clients through both email and SMS on their registered email ID and Mobile number" | The same NSE circular |
+| No open APIs. Access only through a unique API key and a static IP whitelisted by the broker. OAuth only. Two-factor authentication for API access | SEBI circular `SEBI/HO/MIRSD/MIRSD-PoD/P/CIR/2025/0000013` of 4 February 2025, paragraph 5, part I, item (d) |
+| "All API sessions shall be compulsorily logged out every day before the start of the next trading day" | NSE implementation standards, `NSE/INVG/67858` of 5 May 2025, section A, point 8 |
+| A client may change a mapped static IP at most once a calendar week | The same standards, section A, point 6 |
+| Below 10 orders per second per exchange, the client does not register an algo. Orders still carry a generic algo ID | The same standards, sections B and F |
+| A sound audit trail for all orders and trades, naming the actual user and user ID, kept at least 5 years | The same standards, section I, item (a) |
 
-| SEBI Rule Requirement | What It Means for Algo Trading App Developers |
-| :--- | :--- |
-| **Mandatory 2FA** | Every login session must verify two distinct factors. Single-factor token storage is forbidden. |
-| **Distinct Channels** | Factor 1 (Password/MPIN) and Factor 2 (SMS OTP, TOTP, or Biometric) must be independent. |
-| **Daily Session Expiry** | Sessions must end before 9:00 AM IST next day. Refresh tokens cannot bypass this reset. |
-| **Static IP Whitelisting** | API traffic must originate from registered, static IP addresses bound to the trader's profile. |
-| **Tamper-Evident Logs** | Maintain 5 years of logs tracking IP, session duration, and 2FA authentication status. |
+The login rule is older than most trading apps in use today. SEBI's 2018 circular for stock brokers and depository participants (`SEBI/HO/MIRSD/CIR/PB/2018/147`) carried the same two-factor sentence, effective 1 April 2019, and the [CSCRF](https://www.sebi.gov.in/legal/circulars/aug-2024/cybersecurity-and-cyber-resilience-framework-cscrf-for-sebi-regulated-entities-res-_85964.html) kept it when it superseded that circular in 2024. The API rules are the new part, and they come from [SEBI's circular of 4 February 2025](https://www.sebi.gov.in/legal/circulars/feb-2025/safer-participation-of-retail-investors-in-algorithmic-trading_91614.html). For the compliance officer's reading of the same rules, see the [SEBI 2FA rules summary](/blog/sebi-2fa-trading-apps-india). Payments follow a different text, covered in the guide to [RBI's authentication directions](/blog/rbi-authentication-directions-2025-developer-guide).
 
-The transition has clean-cut boundaries. Standard client-side SDKs provided by Zerodha Kite Connect, Upstox, and Angel One have rewritten their authorization routes to enforce these daily sessions. If your backend script attempts to submit an order using a session token generated yesterday, the broker's API returns a `401 Unauthorized` or `403 Forbidden` response.
+### Timeline
 
----
+The dates moved twice before the API framework became binding on every broker.
 
-## Does SMS OTP Satisfy SEBI's 2FA Requirement?
+| Date | What happened | Source |
+|---|---|---|
+| 3 December 2018 | SEBI makes two factors mandatory for internet and wireless trading logins, from 1 April 2019 | `SEBI/HO/MIRSD/CIR/PB/2018/147`, Annexure C |
+| 14 June 2022 | NSE names the factors and wants them on every login session, by 30 September 2022 | `NSE/COMP/52623` |
+| 20 August 2024 | The CSCRF supersedes the 2018 circular and keeps the two-factor line | CSCRF, Table 1 and Annexure-G |
+| 4 February 2025 | SEBI's retail algo circular: API key, static IP, OAuth, two-factor API access, due 1 August 2025 | `SEBI/HO/MIRSD/MIRSD-PoD/P/CIR/2025/0000013` |
+| 5 May 2025 | NSE implementation standards: daily API logout, static IP rules, 10 orders per second | `NSE/INVG/67858` |
+| 30 September 2025 | SEBI recites the earlier extension to 1 October 2025 and sets a glide path, with milestones on 31 October 2025, 30 November 2025 and 3 January 2026 | `SEBI/HO/MIRSD/MIRSD-PoD/P/CIR/2025/132` |
+| 1 April 2026 | The framework applies to all stock brokers | The same circular, paragraph 8 |
+| 20 November 2026 | NSE: static IPs are only for retail investors who write their own algos, with a penalty for brokers who skip the client undertaking | `NSE/INSP/77559` |
 
-Yes, SMS OTP satisfies the mandate, but only under specific compliance conditions. SEBI requires the second factor to be from a distinct category—meaning a physical possession factor ("something the user has"). An SMS OTP sent to the client's KYC-registered mobile number qualifies because it proves possession of the registered SIM card. However, sending the OTP to a secondary phone number or an unverified email address is a compliance violation. The broker and the client application must ensure the message is dispatched strictly to the mobile number registered in the broker's KYC profile.
+The SEBI texts were read on sebi.gov.in and the NSE texts on nsearchives.nseindia.com on 24 and 25 December 2026. The [circular of 30 September 2025](https://www.sebi.gov.in/legal/circulars/sep-2025/extension-of-timeline-for-implementation-of-sebi-circular-dated-february-04-2025-on-safer-participation-of-retail-investors-in-algorithmic-trading-_96979.html) is the one that fixes 1 April 2026.
 
-This daily reset frequency alters the operational economics of using SMS OTP. In a typical consumer app, users authenticate once and stay logged in for months. But with a daily reset requirement on a trading app, each active trader generates approximately 250 SMS OTPs per year (one for each trading day). If your copy-trading platform has 1,000 active traders, your backend will send roughly 2.5 lakh SMS OTPs annually. At standard Indian SMS rates of [₹0.25 per OTP](/pricing), this amounts to a significant recurring operational cost.
+### What we could not confirm
 
-To optimize these costs and improve the user experience, Time-based One-Time Passwords (TOTP) should be positioned as the primary authentication factor for daily users, while using SMS OTP as the fallback. Authenticator apps (like Google Authenticator or Microsoft Authenticator) run offline, have zero per-verification cost, and avoid delivery latencies. The best practice is to offer TOTP as the primary route, with sebi oauth 2fa sms fallback india integration for users who lose access to their authenticator app, change their device, or fail to complete the TOTP challenge.
+We did not open BSE's parallel circulars, so every exchange reference here is NSE's. We also did not read the depositories' own login rules for demat accounts (CDSL and NSDL). The CSCRF is addressed to depositories and depository participants as well as brokers, but its mandatory two-factor sentence names trading applications. NSE's consolidated circular of 29 April 2025 (`NSE/MSD/67753`) still lists the 2022 two-factor circular among the circulars in force, although its own paragraph 5.4.6 keeps older wording that two-factor login "may be implemented". We found no later NSE text that changes the 2022 wording on OTP.
 
-```
-+-----------------------------------------------------------+
-|                  Static IP Verification                   |
-+-----------------------------------------------------------+
-                             |
-                             v
-+-----------------------------------------------------------+
-|              First Factor: Username + Password            |
-+-----------------------------------------------------------+
-                             |
-                             v
-+-----------------------------------------------------------+
-|           Is TOTP Enrolled for this account?              |
-+-----------------------------------------------------------+
-              /                               \
-             / (Yes)                           \ (No)
-            v                                   v
-+-----------------------+           +-----------------------+
-|  Request TOTP Code    |           |  Trigger SMS OTP via  |
-|  (Google/MS Auth)     |           |  StartMessaging API   |
-+-----------------------+           +-----------------------+
-            \                                   /
-             \                                 /
-              v                               v
-+-----------------------------------------------------------+
-|        Verify & Issue Session JWT (Expires 3:45 AM)       |
-+-----------------------------------------------------------+
-```
+## Does an SMS OTP count as the second factor?
 
-Integrating a multi-factor login flow requires an understanding of how DLT registration in India affects delivery. For SMS OTPs, carriers scrub messages based on approved templates registered on DLT portals. Choosing a provider that handles these DLT hurdles dynamically is critical. StartMessaging offers DLT-free OTP delivery by routing traffic through pre-approved transactional headers, removing the two-week setup bottleneck for your startup.
+Yes, with one condition. NSE's 2022 circular lists OTP as a possession factor beside security tokens and authenticator apps, and says an OTP should reach the client through both email and SMS, on the registered email ID and mobile number. A code that goes by SMS alone does not match that sentence.
 
----
+For API access the texts say less. SEBI's algo circular asks brokers to "authenticate access to API through two factor authentication" and names no factor. NSE's operational modalities (`NSE/INVG/69255` of 22 July 2025, Annexure I, paragraph 10.9) allow "OAuth (Open Authentication) / SEBI mandated 2FA based authentication only".
 
-## Implementation Architecture: 2FA Login Flow for Broker API Platforms
+Three facts about the SMS leg decide how you use it:
 
-Let's translate these compliance rules into a concrete backend architecture. We will build a Node.js/Express implementation that handles static IP binding, checks for TOTP enrollment, generates secure OTPs using `crypto.randomInt`, stores them in Redis with a 5-minute TTL, and enforces daily resets using a cron job.
+1. **The message is fixed.** Every OTP through our API goes out as one approved message: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." It does not name your brokerage or say what the code is for, and the sender name is ours. Other SMS types, and sending on your own DLT header and templates, are available on request.
+2. **You send the email leg.** The API sends SMS to Indian mobile numbers only. The email with the same code goes through your own mail server.
+3. **There is no voice call fallback, and our API docs state no delivery time.** There are no delivery webhooks either: you poll `GET /messages/:id` to see `delivered` or `failed`.
 
-Static IP binding is a separate SEBI requirement: all API requests must originate from static, whitelisted IP addresses. This check must occur before the 2FA challenge is triggered. If an incoming login request originates from an unwhitelisted IP address, the request should be rejected at the firewall or middleware layer immediately, preventing credential probing and unnecessary SMS OTP expenses.
+Cost pushes the same way. Say a broker has 1,000 clients who log in by OTP on each of 250 trading days, an assumed round figure for a year. That is 1,000 × 250 = 2,50,000 OTPs, and at [₹0.25 per delivered OTP](/pricing) it comes to at most 2,50,000 × 0.25 = ₹62,500 a year, with no GST added and nothing charged for a message the operator does not deliver. An authenticator code costs nothing per login. [TOTP](/blog/what-is-totp) or the phone's biometric is the sensible everyday factor, and the OTP covers enrolment, a new device and recovery.
 
-### 1. The Core Login and Authentication Flow
+Throughput is the second reason. Our send endpoint accepts 200 requests in 10 seconds, which is 1,200 a minute, and answers `429` with `Retry-After` above that. Say 30,000 clients ask for an OTP in the same 15 minutes before the market opens: 30,000 / 15 = 2,000 a minute, and the excess would be throttled. A broker of that size should not put an SMS in front of every morning login.
 
-Here is the Express application structure. It implements static IP checks, determines the 2FA channel, manages Redis-backed OTP challenges, and interacts with the StartMessaging API to dispatch fallback SMS messages.
+## Who has to build what?
+
+The work depends on which side of the broker's API you sit. The algo circular makes the broker the principal and the algo provider its agent, so most of the authentication duty lands on the broker.
+
+| You are building | What the texts put on you | What you build |
+|---|---|---|
+| A broker's web or mobile trading app | Two factors on every login session | Password or PIN, then biometric, an authenticator code, or an OTP by SMS and email |
+| A broker's client API | API key and whitelisted static IP, OAuth only, two-factor access, daily logout, 5-year order audit trail | The login below behind your OAuth consent screen, the API gate, the daily cutoff |
+| An algo platform on broker APIs | Empanelment with the exchange. You act as the broker's agent. Strategies run on the broker's servers | The broker's OAuth flow, and a client journey that survives a fresh login every trading day |
+| Your own algo as a retail investor | Your own static IP mapped at the broker. No algo registration below 10 orders per second | A server with a fixed address, and a re-login step each trading day |
+
+Two details matter for platforms. SEBI's circular describes OAuth as a way to grant access "without requiring users to share their login credentials", so a platform should never collect a client's broker password or OTP. And NSE's circular of 20 November 2026 says trading members and algo providers must not give static IP access to retail clients who are not "tech-savvy" investors developing their own algos. A broker that skips the client undertaking faces ₹5,000 per client, up to ₹1 lakh, on the first instance, and an algo provider can have its empanelment suspended or revoked. The hosting rule comes from NSE's operational modalities (Annexure I, paragraph 14), which that circular quotes: "all the strategies shall be run on the brokers servers". NSE's retail algo FAQ (file dated 3 November 2025) adds that for a vendor's platform hosted on the trading member's infrastructure, the static IP is that of the trading member's server.
+
+The same second-factor question comes up in other regulated apps, with different texts: see the notes on [IRDAI rules for insurance apps](/blog/irdai-otp-rules-insurance-india), on [PCI-DSS for payment apps](/blog/pci-dss-otp-india) and on [OTP in stock broking apps](/blog/otp-stock-broking-apps-india).
+
+## Build the second factor: an authenticator code or an OTP on two channels
+
+The second factor needs two small functions: one that checks an authenticator code, and one that sends a single code by SMS and email and checks it later. Because the same code goes to two channels, this file generates the code itself, sends it to our API as `variables.otp`, and verifies it locally against a keyed hash.
+
+Set the variables first. The service refuses to start if either of the first two is missing.
+
+| Variable | Required | What it holds |
+|---|---|---|
+| `STARTMESSAGING_API_KEY` | Yes | Your `sm_live_...` key |
+| `OTP_PEPPER` | Yes | A long random secret used to hash codes before they are stored, for example the output of `openssl rand -hex 32` |
+| `SMTP_URL` and `MAIL_FROM` | For real email | Your mail server and sender address. Without `SMTP_URL` no email is sent |
+| `SESSION_CUTOFF_IST` | No | The daily logout time in IST. The default is `06:00` |
+| `PORT` | No | The default is 3000 |
+
+Put them in a `.env` file and start the service with `node --env-file=.env server.js` once both files below are saved.
 
 ```javascript
-// server.js
+// factors.js: the two second factors. Node.js 20 or later, "type": "module" in package.json.
+import crypto from 'node:crypto';
+import nodemailer from 'nodemailer';
+
+// Fail at start-up, not at the first login, when a required variable is missing.
+for (const name of ['STARTMESSAGING_API_KEY', 'OTP_PEPPER']) {
+  if (!process.env[name]) throw new Error(`${name} is not set. Set it before you start the service.`);
+}
+
+const BASE_URL = process.env.STARTMESSAGING_BASE_URL || 'https://api.startmessaging.com';
+// With no SMTP_URL set, the JSON transport builds the mail and sends nothing, which suits a local run.
+const mailer = nodemailer.createTransport(process.env.SMTP_URL || { jsonTransport: true });
+const otps = new Map(); // userId -> { hash, expiresAt, triesLeft }. Use Redis or your database beyond one process.
+
+const hash = (code) => crypto.createHmac('sha256', process.env.OTP_PEPPER).update(String(code)).digest();
+const same = (a, b) => a.length === b.length && crypto.timingSafeEqual(a, b);
+
+// One code on two channels: SMS through the OTP API, email through your own mail server.
+export async function sendLoginOtp(user) {
+  const code = String(crypto.randomInt(100000, 1000000));
+  otps.set(user.id, { hash: hash(code), expiresAt: Date.now() + 5 * 60_000, triesLeft: 3 });
+  const idempotencyKey = crypto.randomUUID(); // reuse this key if you retry this same OTP
+
+  const [sms, email] = await Promise.allSettled([
+    fetch(`${BASE_URL}/otp/send`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': process.env.STARTMESSAGING_API_KEY,
+        'X-Idempotency-Key': idempotencyKey,
+      },
+      body: JSON.stringify({ phoneNumber: user.mobile, variables: { otp: code } }),
+    }).then(async (response) => {
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error.code);
+      return result.data.messageId; // poll GET /messages/:id with this to see delivery
+    }),
+    mailer.sendMail({
+      from: process.env.MAIL_FROM || 'login@example.com',
+      to: user.email,
+      subject: 'Your login code',
+      text: `Your login code is ${code}. It is valid for 5 minutes. Do not share it with anyone.`,
+    }),
+  ]);
+
+  if (sms.status === 'rejected' && email.status === 'rejected') {
+    otps.delete(user.id);
+    throw new Error('OTP_NOT_SENT');
+  }
+  return {
+    smsMessageId: sms.status === 'fulfilled' ? sms.value : null,
+    smsError: sms.status === 'rejected' ? sms.reason.message : null,
+    emailSent: email.status === 'fulfilled',
+  };
+}
+
+export function checkLoginOtp(userId, code) {
+  const otp = otps.get(userId);
+  if (!otp || Date.now() > otp.expiresAt) return 'OTP_EXPIRED';
+  if (otp.triesLeft === 0) return 'OTP_ATTEMPTS_EXCEEDED';
+  otp.triesLeft -= 1;
+  if (!same(otp.hash, hash(code))) return 'OTP_INVALID';
+  otps.delete(userId); // a code works once
+  return 'OK';
+}
+
+// RFC 6238 TOTP as authenticator apps generate it by default: HMAC-SHA1, 30-second step, 6 digits.
+export function totpAt(secret, step) {
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(step));
+  const mac = crypto.createHmac('sha1', secret).update(counter).digest();
+  const offset = mac[mac.length - 1] & 0x0f;
+  return String((mac.readUInt32BE(offset) & 0x7fffffff) % 1_000_000).padStart(6, '0');
+}
+
+const lastStep = new Map(); // userId -> last accepted step, so one code cannot be used twice
+
+export function checkTotp(user, code, now = Date.now()) {
+  const current = Math.floor(now / 30_000);
+  for (const step of [current - 1, current, current + 1]) {
+    const fresh = step > (lastStep.get(user.id) ?? 0);
+    if (fresh && same(Buffer.from(totpAt(user.totpSecret, step)), Buffer.from(String(code)))) {
+      lastStep.set(user.id, step);
+      return 'OK';
+    }
+  }
+  return 'TOTP_INVALID';
+}
+```
+
+The send uses `Promise.allSettled` so that one failed channel does not block a client at the login screen: if the SMS is refused, for example with `INSUFFICIENT_BALANCE`, the email still carries the code and the reason is returned for your log. The 5 minutes, 3 tries and single use mirror what our API applies to its own codes. If a flow needs SMS only, such as a step-up check before a sensitive action, leave out `variables`, let the API generate the code and check it with `POST /otp/verify`, which is free. The [SMS OTP API reference](/docs/sms/send-sms) lists every field and error code, and the [Node.js OTP tutorial](/blog/send-otp-nodejs) has the retry loop that reuses the idempotency key.
+
+## Log every API session out before the next trading day
+
+A session token should carry its own end time, set to the next daily cutoff, so that the logout does not depend on a cleanup job running. NSE's standard gives no clock time, only "before the start of the next trading day", so the cutoff below is a setting. Pick a time after your end-of-day jobs and well before your exchange's first session.
+
+```javascript
+// server.js: password, then a second factor, then a session that ends before the next trading day.
 import express from 'express';
 import crypto from 'node:crypto';
-import { createClient } from 'redis';
-import speakeasy from 'speakeasy';
+import { sendLoginOtp, checkLoginOtp, checkTotp } from './factors.js';
 
 const app = express();
 app.use(express.json());
+app.set('trust proxy', 1); // exactly one proxy of yours in front. With none, remove this line, or a caller can type its own IP
 
-const redisClient = createClient({ url: process.env.REDIS_URL || 'redis://localhost:6379' });
-await redisClient.connect();
+// Stand-ins for a local run. Replace them with your client database and your API key table.
+const salt = crypto.randomBytes(16);
+const users = new Map([
+  ['AB1234', {
+    id: 'AB1234',
+    passwordHash: crypto.scryptSync('correct horse battery', salt, 32),
+    mobile: '+919876543210',
+    email: 'client@example.com',
+    totpSecret: null, // a Buffer once the client enrols an authenticator app
+  }],
+]);
+const apiKeys = new Map([['key_demo_1', { userId: 'AB1234', staticIps: ['127.0.0.1', '::1', '::ffff:127.0.0.1'] }]]);
+const passwordMatches = (user, password) =>
+  crypto.timingSafeEqual(user.passwordHash, crypto.scryptSync(String(password), salt, 32));
 
-const OTP_TTL_SECONDS = 300;
-const IP_WHITELIST = new Set(['203.0.113.50', '127.0.0.1']);
+const pending = new Map(); // loginId -> { userId, method, expiresAt }
+const sessions = new Map(); // token -> { userId, expiresAt }
 
-function enforceStaticIP(req, res, next) {
-  const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
-  if (!IP_WHITELIST.has(clientIp)) {
-    return res.status(403).json({ success: false, error: 'Access Denied: Unwhitelisted IP.' });
-  }
-  next();
+// One line per event. Never the code itself.
+const audit = (req, userId, method, outcome, extra = {}) =>
+  console.log(JSON.stringify({ at: new Date().toISOString(), userId, ip: req.ip, method, outcome, ...extra }));
+
+// "Before the start of the next trading day": the standard names no clock time, so choose yours, in IST.
+export function nextCutoff(now = new Date(), cutoffIst = process.env.SESSION_CUTOFF_IST || '06:00') {
+  const IST = 330 * 60_000;
+  const [hours, minutes] = cutoffIst.split(':').map(Number);
+  const ist = new Date(now.getTime() + IST); // the UTC getters now read the IST wall clock
+  let cutoff = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate(), hours, minutes);
+  if (cutoff <= ist.getTime()) cutoff += 24 * 60 * 60_000;
+  return new Date(cutoff - IST);
 }
 
-app.post('/api/auth/login', enforceStaticIP, async (req, res) => {
-  const { username, password } = req.body;
-  const user = {
-    id: 'usr_98437',
-    username: 'kabir_options',
-    phoneNumber: '+919876543210',
-    totpSecret: 'NBSWY3DPEB3W64TBNQ',
-    isTotpEnrolled: false
-  };
-
-  if (username !== user.username) {
-    return res.status(401).json({ success: false, error: 'Invalid credentials.' });
+app.post('/login', async (req, res) => {
+  const { userId, password } = req.body ?? {}; // Express 5 leaves req.body undefined when no JSON was sent
+  const user = users.get(userId);
+  if (!user || !passwordMatches(user, password)) {
+    audit(req, userId, 'PASSWORD', 'FAILED');
+    return res.status(401).json({ error: 'INVALID_CREDENTIALS' });
   }
-
-  if (user.isTotpEnrolled && user.totpSecret) {
-    return res.status(200).json({ success: true, step: '2FA_CHALLENGE', method: 'TOTP', userId: user.id });
-  }
-
-  const otpCode = crypto.randomInt(100000, 999999).toString();
-  const redisKey = `trading-2fa:${user.id}`;
-  await redisClient.hSet(redisKey, { code: otpCode, attempts: '0' });
-  await redisClient.expire(redisKey, OTP_TTL_SECONDS);
-
-  try {
-    const response = await fetch('https://api.startmessaging.com/otp/send', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-API-Key': process.env.STARTMESSAGING_API_KEY },
-      body: JSON.stringify({ phoneNumber: user.phoneNumber, variables: { otp: otpCode } })
-    });
-    const result = await response.json();
-    if (!response.ok || !result.success) throw new Error('API dispatch error');
-
-    return res.status(200).json({
-      success: true,
-      step: '2FA_CHALLENGE',
-      method: 'SMS_OTP',
-      userId: user.id,
-      otpRequestId: result.data.otpRequestId,
-      message: `OTP sent to KYC number ending in ${user.phoneNumber.slice(-4)}`
-    });
-  } catch (error) {
-    return res.status(500).json({ success: false, error: 'OTP delivery failed.' });
-  }
-});
-```
-
-### 2. OTP Verification and JWT Expiration Math
-
-Once the user inputs the 6-digit challenge value, the backend verifies it against the stored value. Upon verification, the backend issues an API session token. To satisfy SEBI's strict daily logout rules, we configure the session token's expiration to fall before the next day's pre-open window.
-
-The standard daily reset limit is set to **3:45 AM IST** of the following day, which falls after the post-market wrap-up and before the next morning's pre-open at 9:00 AM IST.
-
-```javascript
-app.post('/api/auth/verify', enforceStaticIP, async (req, res) => {
-  const { userId, code, method } = req.body;
-  const user = { id: 'usr_98437', totpSecret: 'NBSWY3DPEB3W64TBNQ' };
-
-  if (method === 'TOTP') {
-    const verified = speakeasy.totp.verify({
-      secret: user.totpSecret,
-      encoding: 'base32',
-      token: code,
-      window: 1
-    });
-    if (!verified) return res.status(400).json({ success: false, error: 'Invalid TOTP.' });
-  } else if (method === 'SMS_OTP') {
-    const redisKey = `trading-2fa:${userId}`;
-    const storedState = await redisClient.hGetAll(redisKey);
-    if (!storedState || !storedState.code) {
-      return res.status(400).json({ success: false, error: 'OTP expired.' });
+  const loginId = crypto.randomUUID();
+  const method = user.totpSecret ? 'TOTP' : 'OTP_SMS_EMAIL';
+  pending.set(loginId, { userId: user.id, method, expiresAt: Date.now() + 5 * 60_000 });
+  if (method === 'OTP_SMS_EMAIL') {
+    try {
+      audit(req, user.id, method, 'SENT', await sendLoginOtp(user));
+    } catch (error) {
+      audit(req, user.id, method, 'SEND_FAILED');
+      return res.status(503).json({ error: error.message });
     }
-
-    const attempts = parseInt(storedState.attempts, 10);
-    if (attempts >= 3) {
-      await redisClient.del(redisKey);
-      return res.status(403).json({ success: false, error: 'Account locked.' });
-    }
-
-    if (storedState.code !== code) {
-      await redisClient.hIncrBy(redisKey, 'attempts', 1);
-      return res.status(400).json({ success: false, error: 'Invalid OTP.' });
-    }
-    await redisClient.del(redisKey);
   }
-
-  const sessionToken = crypto.randomUUID();
-  const sessionExpiry = getNextResetTimestamp();
-  const sessionKey = `active-session:${userId}`;
-
-  await redisClient.hSet(sessionKey, { token: sessionToken, expiresAt: sessionExpiry.toISOString() });
-  const secondsToExpiry = Math.max(1, Math.floor((sessionExpiry.getTime() - Date.now()) / 1000));
-  await redisClient.expire(sessionKey, secondsToExpiry);
-
-  return res.status(200).json({ success: true, sessionToken, expiresAt: sessionExpiry.toISOString() });
+  return res.json({ loginId, secondFactor: method });
 });
 
-function getNextResetTimestamp() {
-  const now = new Date();
-  const istOffset = 5.5 * 60 * 60 * 1000;
-  const nowIst = new Date(now.getTime() + istOffset);
-  const resetIst = new Date(nowIst);
-  resetIst.setUTCHours(3, 45, 0, 0);
+app.post('/login/second-factor', (req, res) => {
+  const { loginId, code } = req.body ?? {};
+  const login = pending.get(loginId);
+  if (!login || Date.now() > login.expiresAt) return res.status(401).json({ error: 'LOGIN_EXPIRED' });
+  const user = users.get(login.userId);
+  const outcome = login.method === 'TOTP' ? checkTotp(user, code) : checkLoginOtp(user.id, code);
+  audit(req, user.id, login.method, outcome === 'OK' ? 'SUCCESS' : 'FAILED');
+  if (outcome !== 'OK') return res.status(401).json({ error: outcome });
 
-  if (nowIst.getTime() >= resetIst.getTime()) {
-    resetIst.setUTCDate(resetIst.getUTCDate() + 1);
+  pending.delete(loginId);
+  const token = crypto.randomBytes(32).toString('base64url');
+  const expiresAt = nextCutoff();
+  sessions.set(token, { userId: user.id, expiresAt: expiresAt.getTime() });
+  return res.json({ token, expiresAt: expiresAt.toISOString() });
+});
+
+// API access: a live session, the client's own API key, and a source IP on that key's whitelist.
+function apiGate(req, res, next) {
+  const token = (req.get('Authorization') || '').replace('Bearer ', '');
+  const session = sessions.get(token);
+  if (!session || Date.now() >= session.expiresAt) {
+    sessions.delete(token);
+    return res.status(401).json({ error: 'SESSION_EXPIRED' });
   }
-  return new Date(resetIst.getTime() - istOffset);
+  const key = apiKeys.get(req.get('X-Client-Api-Key'));
+  if (!key || key.userId !== session.userId) return res.status(401).json({ error: 'API_KEY_INVALID' });
+  if (!key.staticIps.includes(req.ip)) return res.status(403).json({ error: 'IP_NOT_WHITELISTED' });
+  req.userId = session.userId;
+  return next();
 }
+
+app.get('/api/positions', apiGate, (req, res) => res.json({ userId: req.userId, positions: [] }));
+
+const port = Number(process.env.PORT) || 3000;
+app.listen(port, () => console.log(`Login service on http://localhost:${port}`));
 ```
 
-### 3. Automated Daily Session Resets (Cron Engine)
+The token in this sketch stands in for the OAuth access token. A broker API must put the two login routes behind an OAuth authorisation flow, because SEBI's circular allows no other authentication mechanism. The transcript below is from our run. The code came from the local stand-in's log, and your ids, token and times will differ.
 
-A scheduled background process runs to clear active sessions in the database before the market pre-open. This ensures that any stale tokens are removed from the database even if the cache keys fail to auto-expire.
+```bash
+curl -s -X POST http://localhost:3000/login -H "Content-Type: application/json" \
+  -d '{"userId": "AB1234", "password": "correct horse battery"}'
+# {"loginId":"12c8c380-bfbe-4586-b3b8-f7bc410de7d0","secondFactor":"OTP_SMS_EMAIL"}
 
-```javascript
-// sessionPruningCron.js
-import cron from 'node-cron';
-import { createClient } from 'redis';
+curl -s -X POST http://localhost:3000/login/second-factor -H "Content-Type: application/json" \
+  -d '{"loginId": "12c8c380-bfbe-4586-b3b8-f7bc410de7d0", "code": "000000"}'
+# {"error":"OTP_INVALID"}
 
-const redisClient = createClient({ url: process.env.REDIS_URL || 'redis://localhost:6379' });
-await redisClient.connect();
+curl -s -X POST http://localhost:3000/login/second-factor -H "Content-Type: application/json" \
+  -d '{"loginId": "12c8c380-bfbe-4586-b3b8-f7bc410de7d0", "code": "<code from the SMS or email>"}'
+# {"token":"avcGAupL0QQbuyJpmBm6fmcDz5q-xeBWZ7QFg6660_I","expiresAt":"2026-12-25T00:30:00.000Z"}
 
-cron.schedule('0 3 * * *', async () => {
-  try {
-    let cursor = 0;
-    do {
-      const reply = await redisClient.scan(cursor, { MATCH: 'active-session:*', COUNT: 100 });
-      cursor = reply.cursor;
-      if (reply.keys.length > 0) await redisClient.del(reply.keys);
-    } while (cursor !== 0);
-  } catch (error) {
-    console.error('Session pruning failed:', error);
-  }
-}, { scheduled: true, timezone: 'Asia/Kolkata' });
+curl -s http://localhost:3000/api/positions -H "Authorization: Bearer <token>" -H "X-Client-Api-Key: key_demo_1"
+# {"userId":"AB1234","positions":[]}
+
+curl -s http://localhost:3000/api/positions -H "Authorization: Bearer <token>" -H "X-Client-Api-Key: other"
+# {"error":"API_KEY_INVALID"}
 ```
 
----
+The login finished at 00:29 IST on 25 December, so the session ends at 06:00 IST the same morning, which is `2026-12-25T00:30:00.000Z`.
 
-## OTP Delivery for Trading: Why Speed Matters
+**What was checked.** Both files passed `node --check` and ran on Node.js 26.4.0 with Express 5.3.0 and Nodemailer 11.1.0 against a local stand-in for the OTP API, so no real SMS or email went out. `totpAt` reproduced the six SHA-1 test values in RFC 6238, Appendix B, and a used code was refused the second time. `nextCutoff` was checked at five instants either side of 06:00 IST, including a year end. A send that our stand-in refused with `INSUFFICIENT_BALANCE` still let the login continue on the email leg. Started without `OTP_PEPPER` or `STARTMESSAGING_API_KEY`, the service stopped with a message naming the variable, and a POST with no JSON body answered `401`, not a stack trace. Nothing was run against a broker or an exchange.
 
-In generic e-commerce applications, a 30-second delay in receiving an OTP is a minor usability friction. For algorithmic trading apps, a 30-second delay is a financial risk.
+Before production, add the controls this sketch leaves out:
 
-Between 9:00 AM and 9:15 AM IST, traders scramble to log into their terminals to audit open positions, adjust margins, and prepare order books before the market opens. During this 15-minute window, millions of verification requests are processed simultaneously.
+1. An account lock after repeated failures. The CSCRF says "account access lock policies after failure attempts shall be implemented for all accounts".
+2. A resend timer of 30 to 60 seconds, as in the [server-side resend cooldown](/blog/otp-resend-cooldown-implementation). Our API refuses a fourth OTP to one number within 5 minutes with `400 RATE_LIMIT_EXCEEDED`.
+3. Shared storage. Move the three `Map` objects to Redis or your database so that every instance sees the same sessions.
+4. CAPTCHA or rate limiting on the login routes, which Annexure-G of the CSCRF recommends against brute force.
 
-Under this heavy network load, standard "grey routes" (which route messages through international routing paths to cut costs) suffer from latency spikes of 30 to 60 seconds. A delay of this length can prevent a trader from entering a critical option trade during the opening minute, resulting in substantial financial losses.
+## What should you log, and for how long?
 
-This environment makes Tier-1 direct route OTP delivery—with a p50 latency of under 5 seconds—an operational requirement for trading applications.
+Keep two records, because the texts set two different periods. NSE's implementation standards want the audit trail of orders and trades, with the actual user and user ID, available for at least 5 years. The CSCRF wants records of user access to critical systems kept for not less than two years, with at least 6 months online and the rest in archive, and says login attempts, successful and failed, may be logged for a reasonable period.
 
-```
-Grey Route Latency:
-[Login Attempt] -> [International Transit] -> [Carrier Queue Spike] -> [OTP Arrives: 45s Delay]
-
-Direct Route Latency (StartMessaging):
-[Login Attempt] -> [Direct Telecom Link] -> [Instant Handset Push] -> [OTP Arrives: 3s Delay]
-```
-
-To address this time-sensitive environment, developer teams should adjust the standard login retry UX:
-- **Reduce OTP Cooldowns:** Lower the "Resend OTP" cooldown from 30 seconds to 15 seconds. Traders are time-sensitive and are likely to contact support if they are forced to wait on an unresponsive verification screen during market open.
-- **Provide Visual Feedback:** Display a countdown timer in the UI to manage user expectations.
-- **Encourage TOTP Onboarding:** Position TOTP as the primary login method for daily active traders. Since TOTP is generated locally, it operates offline, eliminating telecom network delivery delays.
-- **Implement a Reliable Fallback:** Use a direct-route SMS API as the primary fallback option to ensure delivery if the user's authenticator app is inaccessible.
-
----
-
-## Audit Trails: What SEBI Requires You to Log
-
-SEBI audits are thorough, and examiners pay close attention to authentication logs. Under SEBI's compliance guidelines, you must maintain an audit trail of every login event, session creation, and verification attempt for a minimum of 5 years. Each log entry must capture:
-- The unique user/trader ID
-- A precise timestamp in Indian Standard Time (IST)
-- The type of 2FA method used (SMS OTP, TOTP, or Biometric)
-- The status of the attempt (Success, Failure, Lockout)
-- The static IP address from which the request originated
-- The unique transaction/session token issued
-- The exact session expiration timestamp
-
-To align with the Digital Personal Data Protection (DPDP) Act, you must hash the user's phone number in the logs using a secure hashing algorithm like SHA-256 rather than storing it in plaintext. Additionally, you should never log the raw OTP value. Maintain these logs in a tamper-evident, read-only datastore. Gaps in the logs—such as trading days with active orders but no corresponding 2FA event record—will trigger compliance failures during regulatory audits.
-
-Here is an example audit log schema for PostgreSQL to capture these events:
+Neither text lists mandatory fields for a login log, and neither sets 8 years for authentication events. The table below is a design that answers the questions an auditor asks: who logged in, from where, with which factor, and until when the session ran.
 
 ```sql
-CREATE TABLE authentication_audit_logs (
-    id SERIAL PRIMARY KEY,
-    trader_id VARCHAR(64) NOT NULL,
-    hashed_phone VARCHAR(64) NOT NULL,
-    auth_timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-    auth_method VARCHAR(20) CHECK (auth_method IN ('SMS_OTP', 'TOTP', 'BIOMETRIC')),
+CREATE TABLE login_audit (
+    id BIGSERIAL PRIMARY KEY,
+    client_id VARCHAR(64) NOT NULL,
+    logged_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
     request_ip VARCHAR(45) NOT NULL,
-    status VARCHAR(20) CHECK (status IN ('SUCCESS', 'FAILED', 'LOCKOUT')),
-    session_token_uuid UUID,
-    session_expires_at TIMESTAMP WITH TIME ZONE,
-    provider_reference VARCHAR(128)
+    method VARCHAR(16) NOT NULL CHECK (method IN ('PASSWORD', 'OTP_SMS_EMAIL', 'TOTP', 'BIOMETRIC')),
+    outcome VARCHAR(16) NOT NULL CHECK (outcome IN ('SENT', 'SEND_FAILED', 'SUCCESS', 'FAILED', 'LOCKED')),
+    sms_message_id UUID,
+    email_sent BOOLEAN,
+    session_expires_at TIMESTAMP WITH TIME ZONE
 );
 
-CREATE INDEX idx_trader_auth ON authentication_audit_logs(trader_id, auth_timestamp);
-CREATE INDEX idx_provider_ref ON authentication_audit_logs(provider_reference);
+CREATE INDEX idx_login_audit_client ON login_audit (client_id, logged_at);
 ```
 
-When storing user data, keep this audit database separate from your operational user-profile database. In the event of a SEBI audit, you can export these records directly to demonstrate 2FA enforcement on all active API keys during the audit window.
-
----
+Store the `messageId` from the send response, not the code and not the full message, so that a delivery question can be answered later from `GET /messages/:id`. The statement was parsed with SQLite as a syntax check and was not run on PostgreSQL. NSE's consolidated circular of 29 April 2025 (paragraph 5.4.1) also has the broker capture the IP address behind every internet and mobile order, which is a separate record from this one.
 
 ## Frequently Asked Questions
 
-**Q: Does SEBI's 2FA requirement apply to all retail traders or only algo traders?**
+**Q: Does SEBI's two-factor rule apply to every login or only to algo trading?**
 
-A: The 2FA mandate applies to all retail trading logins and API access keys, including automated algo-trading bots. If you access a broker's API to execute orders—whether manually or through an automated script—you must complete the 2FA challenge on every login session.
+A: Both. The CSCRF makes a minimum of two factors mandatory in the login flow of internet-based and wireless trading applications, and NSE's 2022 circular applies it on every login session. SEBI's circular of 4 February 2025 separately requires two-factor authentication for API access, which has applied to all stock brokers since 1 April 2026.
 
-**Q: Does SMS OTP satisfy SEBI's two-factor authentication requirement?**
+**Q: Does an SMS OTP satisfy SEBI's two-factor requirement for a trading app?**
 
-A: Yes. An SMS OTP sent to the client's KYC-registered mobile number qualifies as a second-factor possession element. However, sending the OTP to a secondary phone number or an unverified email address is not compliant.
+A: NSE's circular `NSE/COMP/52623` names OTP as a possession factor and says it should be sent through both email and SMS to the registered email ID and mobile number. It also says biometric should preferably be one of the factors. An OTP by SMS alone, or to an unregistered number, does not match that text.
 
-**Q: How often does a trader need to complete 2FA on a broker API?**
+**Q: How often does an API user have to log in again?**
 
-A: A trader must complete the 2FA login challenge once per trading session. SEBI requires all broker session keys to be invalidated before the next trading day's pre-open session (9:00 AM IST). Sessions cannot carry over, requiring a fresh login challenge each trading day.
+A: Every trading day. NSE's implementation standards say all API sessions shall be compulsorily logged out every day before the start of the next trading day. The standard gives no clock time, so each broker sets its own cutoff. Check your broker's API documentation for the time.
 
-**Q: Can I use TOTP (Google Authenticator) instead of SMS OTP for SEBI compliance?**
+**Q: Can a trading app use TOTP instead of an SMS OTP?**
 
-A: Yes. TOTP is an approved second-factor authentication method. It is often preferred for daily active traders as it functions offline, has zero per-verification cost, and avoids SMS delivery delays.
+A: Yes. NSE's circular lists authenticator apps on smartphones as a possession factor, next to OTP and security tokens. An authenticator code has no per-login message cost and does not wait on an operator, so it suits clients who log in every trading day.
 
-**Q: What happens if a trader doesn't receive their OTP at market open?**
+**Q: How long must a broker keep login and order logs?**
 
-A: A delayed OTP can lock traders out of the market during critical trading windows. To mitigate this risk, trading platforms should implement a direct-route SMS API fallback, reduce the resend cooldown window to 15 seconds, and encourage the use of TOTP as the primary option.
-
-**Q: How long must I retain 2FA audit logs under SEBI rules?**
-
-A: You must retain authentication logs and audit trails for a minimum of 5 years (some brokers mandate 8 years). Gaps in these logs during an audit can result in compliance penalties.
+A: NSE's implementation standards require the audit trail of orders and trades to be available for at least 5 years. The CSCRF requires records of user access to critical systems for not less than two years. We found no SEBI or NSE text that sets a separate period for OTP events.
 
 ---
 
-By integrating a dual-factor architecture that supports both TOTP and SMS OTP fallback, Kabir and his team resolved the connection issues on FinHedge. They achieved a 99.8% session verification success rate, even during high-volatility market opens. If you are building automated trading tools on Zerodha, Upstox, or Angel One, reliable OTP delivery is essential for compliance. [Register for a StartMessaging account](https://app.startmessaging.com/register) to access direct-route SMS delivery in India for ₹0.25 per OTP.
+If you are building a broker login, make the authenticator app or biometric the daily factor and keep the OTP, sent by SMS and email together, for enrolment and recovery. To test the SMS leg, [create a StartMessaging account](https://app.startmessaging.com/register); a one-time KYC of 1 to 2 business days comes before live sending.

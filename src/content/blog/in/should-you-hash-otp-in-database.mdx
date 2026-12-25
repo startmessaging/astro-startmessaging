@@ -1,190 +1,232 @@
 ---
-title: "Should You Hash OTPs in Your Database?"
-description: "Should you hash OTPs in your database? Yes, with bcrypt or scrypt, not SHA-256. Why it matters even for short-lived codes, plus code patterns for Node.js."
+title: "Should You Hash OTPs in Your Database? Yes, With a Keyed Hash"
+description: "Should you hash OTPs in your database? Yes, with HMAC-SHA-256 and a secret key. The brute-force arithmetic for a 6-digit code, tested Node.js code and sources."
 publishedAt: "2026-05-19"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "hash otp"
-  - "bcrypt otp"
-  - "should i hash otp"
+  - "should you hash otp"
+  - "store otp in database"
   - "otp hashing best practice"
+  - "hmac otp"
+  - "bcrypt otp"
   - "sha256 otp"
-  - "secure database schema"
+  - "otp brute force"
 relatedSlugs:
   - "otp-database-schema-best-practices"
   - "otp-redis-vs-sql-storage"
   - "otp-security-best-practices"
 featured: false
+summary: "Hash every OTP you store, and make the hash keyed: HMAC-SHA-256 with a secret held outside the database. One laptop core tried all 1,000,000 six-digit codes against a salted SHA-256 in 0.7 seconds, and bcrypt only raises that to a few hundred cores for five minutes. If your provider verifies codes, store only its request id."
 ---
 
-When building authentication systems, developers know that passwords must be hashed before being stored in a database. However, when it comes to One-Time Passwords (OTPs), many engineering teams choose to store codes in plain text. The typical justification is: *"It is an ephemeral code that expires in five minutes, so hashing it is an unnecessary overhead."*
+Yes, hash OTP codes before they reach your database, and make it a keyed hash: HMAC-SHA-256 with a 32-byte secret kept outside the database. A 6-digit code has only 1,000,000 possible values, so a plain or salted SHA-256 is reversed in under a second, and bcrypt or scrypt only raise the price of trying them all.
 
-This is a dangerous misconception. Storing OTPs in plain text introduces significant security vulnerabilities and violates modern data protection regulations. This guide analyzes why you must hash OTPs, why standard algorithms like SHA-256 are insufficient, and how to implement a secure database storage pattern for your authentication system.
+This guide is for backend developers who generate and check codes themselves. It shows the brute-force arithmetic with timings from one laptop, what OWASP and NIST say, Node.js code that was run for this post, and the three controls that matter more than the hash: a short expiry, an attempt limit and single use. If a managed [OTP API](/otp-api) generates and verifies the code for you, there is no code to hash and you store only a `requestId`; the last section covers that case.
 
-## The Risks of Plaintext OTP Storage
+## Why can a hash of a 6-digit code be reversed?
 
-Even though an OTP is short-lived, storing it in plain text exposes your application to several security threats:
+Because there are only 1,000,000 codes to try, and anyone holding the stored hash can try them all on their own machine, where your attempt limit does not apply. A password hash works because the space of possible passwords is enormous. A 6-digit code carries about 19.93 bits, and that is the floor the standards set: [NIST SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html) (revision 4, section 3.1.3.2, read on 24 December 2026) asks for codes of "at least six decimal digits".
 
-1. **Database Replication and Backups:** Production databases are replicated to read-only instances and backed up daily. If an attacker accesses a backup file or a read replica, they can read active OTPs and hijack user accounts during the validity window.
-2. **Log Exposure:** Debugging tools and database query logging layers (like MySQL general logs or PostgreSQL slow query logs) often record SQL statements in plain text. Storing raw OTPs means these codes will leak into log aggregation services (such as Elasticsearch or Splunk) where access controls are generally weaker than the database itself.
-3. **Internal Data Access:** Database administrators, developers, and support teams often have direct access to database tables. Plaintext storage allows malicious insiders to read valid OTP codes as they are dispatched to log into user accounts.
-4. **Race Conditions:** An attacker monitoring your database queries in real time can read the active code and submit it before the legitimate user does.
-
-By hashing the code immediately, you ensure that the database only holds a cryptographic representation, protecting the credentials even in the event of a total database leak.
-
-## Why Fast Hashes (MD5, SHA-256) are Insecure for OTPs
-
-For standard passwords, developers use slow, memory-hard hashing algorithms like bcrypt or Argon2 to prevent brute-force attacks. But for OTPs, teams often default to SHA-256 because it is computationally faster. 
-
-This speed is exactly why SHA-256 is insecure for OTPs.
-
-A typical 6-digit OTP has only 1,000,000 possible combinations (000000–999999). SHA-256 is designed to be highly efficient. A single modern GPU can compute billions of SHA-256 hashes per second. If an attacker steals your database table containing SHA-256 hashed OTPs, they can pre-calculate all 1,000,000 hashes in a fraction of a second. Even if you use a unique salt for each request, generating a custom lookup table for that salt takes less than 10 milliseconds.
-
-To protect low-entropy secrets like a 6-digit code, you must use a slow, adaptive hashing algorithm that forces CPU or memory constraints.
-
-- **Bcrypt (Cost 10–12):** Bcrypt uses a key-derivation process that can be configured to take ~50 to 100 milliseconds per hash. For an individual user logging in, a 70ms delay is imperceptible. But for an attacker running a brute-force script, it reduces their processing speed to less than 15 attempts per second, making cracking attempts useless within the 5-minute validity window.
-- **Argon2 / Scrypt:** These memory-hard algorithms require a configurable amount of RAM to compute the hash, making it extremely expensive to build hardware-accelerated cracking rigs (like ASICs or GPUs) to reverse the hashes.
-
----
-
-## Secure Database Schema Configuration
-
-To support secure verification, your database schema should only store the hash of the OTP and the metadata needed to track attempts and expiry.
-
-Here is an example SQL schema for an OTP storage table:
-
-```sql
-CREATE TABLE user_otp_sessions (
-    id VARCHAR(36) PRIMARY KEY,               -- Unique UUID request ID
-    phone_number_hash VARCHAR(64) NOT NULL,   -- SHA-256 hash of the phone number
-    otp_hash VARCHAR(255) NOT NULL,           -- Bcrypt hash of the OTP code
-    attempts_remaining INT DEFAULT 3,         -- Brute-force limit counter
-    expires_at TIMESTAMP NOT NULL,            -- Exact expiry timestamp
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    INDEX idx_phone_expires (phone_number_hash, expires_at)
-);
-```
-
-Using a hash of the phone number (`phone_number_hash`) in the table instead of the raw number ensures compliance with data privacy regulations by preventing the storage of personally identifiable information (PII) in plain text.
-
----
-
-## Reference Implementation: Generating and Hashing in Node.js
-
-Below is a complete, runnable example in [Node.js](/blog/send-otp-nodejs) showing how to generate a secure random 6-digit OTP, hash it with bcrypt, and verify it later.
+The hash is read by someone who can see the table while a code is still valid: through SQL injection, a read replica, a streaming backup, an admin tool or a query log. They do not need your API again. This script plays that person against a salted SHA-256.
 
 ```javascript
-import crypto from 'crypto';
-import bcrypt from 'bcrypt';
+// crack.mjs: how long does a stolen, salted SHA-256 of a 6-digit code last?
+import { createHash, randomBytes, randomInt } from 'node:crypto';
 
-// Generate a cryptographically secure random 6-digit OTP
-function generateOtpCode() {
-  // Generates an integer between 100000 (inclusive) and 1000000 (exclusive)
-  return crypto.randomInt(100000, 1000000).toString();
+const sha = (salt, code) => createHash('sha256').update(salt + code).digest('hex');
+
+// What the table holds: a random salt and the hash. The code is not stored.
+const salt = randomBytes(16).toString('hex');
+const stored = sha(salt, randomInt(0, 1_000_000).toString().padStart(6, '0'));
+
+const started = performance.now();
+let found = null;
+for (let i = 0; i < 1_000_000; i++) {
+  const guess = i.toString().padStart(6, '0');
+  if (sha(salt, guess) === stored) found = guess; // keep going, to time the whole space
+}
+const seconds = ((performance.now() - started) / 1000).toFixed(2);
+console.log(`code ${found} recovered; all 1,000,000 values hashed in ${seconds} s`);
+```
+
+Three runs on one core of an Apple M1 Pro laptop, with Node.js 26.4.0 on 25 December 2026, printed this:
+
+```text
+code 844596 recovered; all 1,000,000 values hashed in 0.70 s
+code 562101 recovered; all 1,000,000 values hashed in 0.67 s
+code 195589 recovered; all 1,000,000 values hashed in 0.67 s
+```
+
+That is about 0.7 microseconds a guess. (Our schema guide ran a slightly different loop on the same model of laptop and measured 0.87 to 0.95 seconds; either way it is under a second.) The salt changes nothing here: it sits in the same row as the hash, so the attacker repeats the million for each row they care about. What a salt does prevent is one precomputed list of 1,000,000 hashes opening every row at once, which is what happens with an unsalted SHA-256 or MD5.
+
+Storing the plain code is worse still, since there is nothing to compute. It also puts live codes into every place the row travels: replicas, backups, support tools and any log that records query parameters.
+
+## Does bcrypt, scrypt or Argon2 fix it?
+
+No. A slow hash multiplies the cost of each guess by a fixed factor, and with only 1,000,000 guesses to make, that factor buys minutes of work on rented hardware, not safety. We timed settings that the [OWASP Password Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html) (read on 25 December 2026) lists for passwords, plus bcrypt at cost 12, on the same laptop core and did the division.
+
+| What the table stores | One guess costs | All 1,000,000 values | Cores to finish inside 5 minutes |
+|---|---|---|---|
+| The code itself | Nothing | Nothing to compute | None |
+| SHA-256, salted | 0.7 microseconds | 0.7 seconds | 1 |
+| Argon2id, 19 MiB, 2 passes | 22 ms | 22,000 core-seconds (6.1 core-hours) | 74 |
+| bcrypt, cost 10 | 80 ms | 80,000 core-seconds (22.2 core-hours) | 267 |
+| bcrypt, cost 12 | 320 ms | 320,000 core-seconds (88.9 core-hours) | 1,067 |
+| scrypt, N=2^17, r=8, p=1 | 338 ms | 338,000 core-seconds (93.9 core-hours) | 1,127 |
+| HMAC-SHA-256, key held elsewhere | Cannot be tested without the key | Not possible from the table alone | Not applicable |
+
+The method: each slow hash ran 10 to 40 times on Node.js 26.4.0 (bcrypt 6.0.0 from npm, and the built-in `crypto.scryptSync` and `crypto.argon2Sync`), and the second column is the mean. The third column is that time multiplied by 1,000,000. The fourth divides it by the 300 seconds a 5-minute code lives and rounds up.
+
+Take bcrypt at cost 10. One core manages 12.5 hashes a second, and that is where the claim came from that bcrypt makes cracking useless within the validity window. But the work splits across machines: 1,000,000 × 0.08 seconds is 80,000 core-seconds, and 80,000 ÷ 300 is 267 cores to try every value before the code expires. Half of that gives an even chance. A few hundred cores for five minutes can be rented, and these are timings from one laptop CPU, not from hardware chosen for the job. The schema guide does the same sum with a round 100 ms a hash and arrives at 334 cores.
+
+You pay the same price on your side. Every send hashes once and every verification try hashes once, so 50 tries a second at 80 ms each keep 4 cores busy doing nothing but bcrypt.
+
+A slow hash is still better than SHA-256 and far better than the plain code: it turns a one-second job into one that needs a rented cluster and a live copy of your table. It is a speed bump, not a lock. The cheat sheet's settings are tuned for passwords that people choose and keep for years, and the page does not mention one-time codes at all. It also says bcrypt "should only be used for password storage in legacy systems where Argon2 and scrypt are not available".
+
+## Which hash should you use for an OTP?
+
+Use HMAC-SHA-256 with a 32-byte key that lives outside the database, and put the row id into the message. Without the key a guess cannot be checked at all, so a copy of the table is useless alone, however many cores the reader rents. It cost about 12.5 microseconds a hash on the same laptop, against 80 ms for bcrypt.
+
+```javascript
+// otp-hash.mjs: Node.js 18 or newer, no packages.
+import { createHmac, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
+
+// 32 random bytes, base64. From your secret manager or the environment, never the database.
+const key = Buffer.from(process.env.OTP_HMAC_KEY ?? '', 'base64');
+if (key.length !== 32) throw new Error('OTP_HMAC_KEY must be 32 bytes, base64 encoded');
+
+// The row id is part of the message, so equal codes in two rows give different hashes.
+export const hashCode = (id, code) => createHmac('sha256', key).update(`${id}:${code}`).digest();
+
+export function newOtp() {
+  const id = randomUUID();
+  const code = randomInt(0, 1_000_000).toString().padStart(6, '0'); // keeps leading zeros
+  return { id, code, codeHash: hashCode(id, code) }; // store id and codeHash; text the code
 }
 
-// Hash the generated OTP with a bcrypt cost factor of 10
-async function createOtpSession(phoneNumber) {
-  const plainOtp = generateOtpCode();
-  
-  // Hash the plain code (bcrypt automatically generates a unique salt)
-  const saltRounds = 10;
-  const otpHash = await bcrypt.hash(plainOtp, saltRounds);
-  
-  const requestId = crypto.randomUUID();
-  const expiresAt = new Date(Date.now() + 5 * 60 * 1000); // Expires in 5 minutes
-
-  // Hash the phone number for database storage privacy
-  const phoneNumberHash = crypto.createHash('sha256').update(phoneNumber).digest('hex');
-
-  // In a real application, you would save these values to your database:
-  const session = {
-    requestId,
-    phoneNumberHash,
-    otpHash,
-    attemptsRemaining: 3,
-    expires_at: expiresAt
-  };
-
-  console.log(`[Database] Saved OTP session for request: ${requestId}`);
-  
-  // Return the plaintext code to send via SMS, and the requestId for the client
-  return {
-    requestId,
-    plainOtp
-  };
-}
-
-// Verify the user submitted code against the hashed database entry
-async function verifyOtpInput(sessionFromDb, userCodeInput) {
-  // Check if session has expired
-  if (new Date() > sessionFromDb.expires_at) {
-    throw new Error('OTP session has expired.');
-  }
-
-  // Check if attempts are exhausted
-  if (sessionFromDb.attemptsRemaining <= 0) {
-    throw new Error('Too many failed attempts. Session invalidated.');
-  }
-
-  // Use constant-time compare to check the user input against the hash
-  const isValid = await bcrypt.compare(userCodeInput, sessionFromDb.otpHash);
-
-  if (!isValid) {
-    // Decrement the attempts counter in your database
-    sessionFromDb.attemptsRemaining -= 1;
-    
-    // Invalidate session completely if attempts reach zero
-    if (sessionFromDb.attemptsRemaining <= 0) {
-      console.warn(`[Security] Session ${sessionFromDb.requestId} invalidated due to failed attempts.`);
-    }
-    
-    return false;
-  }
-
-  return true;
+// Run this inside the statement or row lock that also checks expiry, attempts and single use.
+export function codeMatches(row, submitted) {
+  return timingSafeEqual(row.codeHash, hashCode(row.id, String(submitted)));
 }
 ```
 
-The code above ensures that the plaintext code is only in memory during the generation phase and is immediately discarded. During verification, `bcrypt.compare()` compares the input directly to the hash using a constant-time algorithm to prevent timing attacks.
+Create the key once with `openssl rand -base64 32` and load it from your secret manager or the environment. The module was run on Node.js 26.4.0: the right code matched, a wrong code did not, and the same code under two row ids gave two different hashes.
 
-## Regulatory Compliance: India's DPDP Act
+Three details in it are deliberate:
 
-Under India's Digital Personal Data Protection Act ([DPDP Act](/blog/dpdp-act-sms-otp-india-developer-compliance-guide-2027)), 2023, organizations are legally classified as "Data Fiduciaries" and must protect personal data under their custody. Storing credentials (including temporary login codes) in plain text increases the risk of data breaches. 
+1. **The row id is in the message.** Otherwise equal codes give equal hashes, and someone who can read the table requests a code for their own phone and then knows the code of every row that shows the same hash.
+2. **The code stays a string.** 100,000 of the 1,000,000 codes start with a zero. Drawing codes from `randomInt(100000, 1000000)` skips them and leaves 900,000 values.
+3. **The comparison is constant-time.** `timingSafeEqual` compares two 32-byte values without stopping at the first byte that differs.
 
-If a database dump is leaked containing plaintext OTPs, it is considered a failure to implement "reasonable security safeguards," exposing the organization to significant regulatory penalties and loss of customer trust. Hashing OTPs is a primary component of "privacy by design" compliance under the DPDP framework.
+One rule sits outside the module. Reading the row, comparing the hash and raising the attempt counter must be a single SQL statement, or happen under a row lock. If they are separate steps, parallel guesses all read the same counter: in the schema guide's test, between 13 and 42 of 50 parallel wrong guesses reached the comparison against a limit of 3.
 
-## Managed Verification: The Safest Path
+The standards point the same way, though none of them spells out this exact recipe:
 
-If you do not want to manage databases, write hashing wrappers, or maintain background cron jobs to delete expired records, the safest path is to outsource storage.
+- OWASP's Multifactor Authentication Cheat Sheet (read on 25 December 2026) makes the brute-force point itself: OTPs have "a very small keyspace", so "a database attacker can brute-force any OTP hash quickly", and hashing them is "short-term exposure protection, not long-term cryptographic secrecy". It still recommends hashing, and it does not discuss a key.
+- OWASP calls a secret like this key a pepper. Its Password Storage Cheat Sheet says a pepper "prevents an attacker from being able to crack any of the hashes if they only have access to the database, for example, if they have exploited a SQL injection vulnerability or obtained a backup of the database", and that it belongs in a secrets vault or HSM, not beside the hash.
+- NIST SP 800-63B section 3.1.1.2 recommends the same extra step for passwords, a keyed hash with the key stored separately, and gives the reason: "brute-force attacks on the hashed passwords are impractical as long as the secret key value remains secret".
+- [OWASP ASVS 4.0.3](https://github.com/OWASP/ASVS/blob/v4.0.3/4.0/en/0x11-V2-Authentication.md) requirement 2.7.5 was the plainest statement on storage: "Verify that the out of band verifier retains only a hashed version of the authentication code." The authentication chapter of ASVS 5.0 no longer has that line; its storage rule (6.5.2) covers lookup secrets such as recovery codes. NIST's section on codes sent by SMS has no storage rule either: it relies on a 10-minute limit, single use and rate limiting. Both ASVS versions were read on 24 December 2026.
 
-By using StartMessaging's [OTP API](/otp-api), you delegate the entire cryptography stack:
-- Leave the code out of `POST /otp/send` and StartMessaging generates it, keeps only a keyed hash, and returns a `requestId`.
-- Your application database never stores OTP codes, hashes, or attempts.
-- You only store the `data.otpRequestId` returned by `/otp/send`, and pass it as `requestId` to `POST /otp/verify`.
-- `POST /otp/verify` checks the code your user typed, with a 5-minute expiry and a 3-try limit.
+HMAC loses when the key and the table are stolen together. The attacker is then back to a million fast hashes per row, about 12.5 seconds on one core. Someone who can read the key off your app server can usually also read codes in memory as they are generated, and no storage format prevents that. If the combined theft is in your threat model, use both layers: HMAC the code and store an Argon2id hash of the result. OWASP's cheat sheet describes a pepper applied before the slow hash and an HMAC applied after it.
 
-This architecture removes the database risk entirely, keeping your local database compliant and lightweight.
+The table, its constraints and a single `UPDATE` that verifies a code atomically are in our [OTP database schema](/blog/otp-database-schema-best-practices) guide, which uses this same function and covers key rotation.
+
+## What protects an OTP more than the hash?
+
+Expiry, an attempt limit and single use protect it more, because they decide how long a stolen hash is worth anything and how many guesses your own API hands out. The hash covers one case only: someone reading the table while the code is live.
+
+| Control | What it stops | The numbers |
+|---|---|---|
+| Short expiry | A copied table or backup being useful later | 5 minutes is common; NIST and OWASP ASVS 5.0 cap a code sent out of band at 10 minutes |
+| Attempt limit | Guessing through your own verify endpoint | 3 tries at 1,000,000 values is a 0.0003% chance |
+| Single use | Replaying a code that someone saw or that was already used | NIST: a code is "valid only once" |
+| Keyed hash | Reading live codes out of the table, a replica or a backup | Nothing to test without the key |
+| Keeping the code out of logs | Codes leaking through query logs and log tools | Hash in the application; never pass the code to the database |
+
+The attempt limit carries the most weight, and the hash does nothing for it: an attacker guessing through your API never sees the hash. The limit has to survive a resend as well. NIST's wording is "Generating a new authentication secret SHALL NOT reset the failed authentication count", so count wrong codes per phone number as well as per code. Choosing the values is covered in [OTP expiry and attempt limits](/blog/otp-expiry-attempt-limits), and longer schedules in [failed-attempt lockout strategies](/blog/otp-failed-attempt-lockout-strategies).
+
+Expiry also settles the old-backup worry. A backup taken ten minutes ago holds only dead codes, hashed or not, as long as your verify step checks the expiry time and the used flag in the database.
+
+No storage choice stops an attacker who never touches your database. A SIM swap, a phishing page or a caller who talks the user into reading the code out all get the real code from the real phone. Our post on [whether OTP is secure](/blog/is-otp-secure-strengths-weaknesses) lists what a code does and does not defend, the guide to [OTP social engineering](/blog/otp-social-engineering-smishing-prevention-india-developer-2026) covers the phishing side, and the full checklist is in [OTP security best practices](/blog/otp-security-best-practices).
+
+### Hashing the phone number does not hide it
+
+Storing `sha256(phone)` does not make the table free of personal data. A 10-digit mobile number has at most 10,000,000,000 values, and at the 0.7 microseconds a hash measured above, one laptop core tries them all in 7,000 seconds, which is under two hours. Store the number as it is and protect the table, or use HMAC with a server key where you must match numbers without keeping them.
+
+Under India's Digital Personal Data Protection Act, 2023, the phone number in an OTP row is personal data: the Act defines that as "any data about an individual who is identifiable by or in relation to such data". Section 8(5) will require a data fiduciary to protect it "by taking reasonable security safeguards to prevent personal data breach", and the Schedule sets the penalty for a breach of that duty at up to ₹250 crore. Neither applies yet: notification G.S.R. 843(E) of 13 November 2025 (read on 25 December 2026) brings sections 7 to 10 and the penalty sections 28 to 34 into force eighteen months after its publication, which is 13 May 2027. The Act names no technique. It does not mention hashing or OTPs, so whether a design is reasonable is a judgement and not a checklist item. These lines were read on 24 December 2026 in the gazette copy on the Ministry of Electronics and IT website; our [DPDP Act](/blog/dpdp-act-sms-otp-india-developer-compliance-guide-2027) guide for OTP developers goes further. This is informational content, not legal advice.
+
+## What should you store in your situation?
+
+Start from who generates the code and who checks it, because that decides whether you store anything at all.
+
+| Your situation | What to store | How to protect it |
+|---|---|---|
+| A provider generates and verifies the code | The provider's request id, against the pending login | Nothing to hash |
+| You generate and verify; a provider only delivers the SMS | Row id, phone, purpose, code hash, attempts, timestamps | HMAC-SHA-256, key outside the database |
+| The same, and you plan for the key being stolen with the database | The same row | HMAC, then Argon2id of the result |
+| Codes kept in Redis with a TTL | The hash as the value, never the code | The same HMAC; see [Redis vs SQL for OTP storage](/blog/otp-redis-vs-sql-storage) |
+| An existing column of bcrypt hashes | Nothing to migrate: every row dies within minutes | Issue new codes with HMAC |
+| Long-lived recovery or backup codes | A different case: they stay valid for months | A salted password hash such as Argon2id, which NIST section 3.1.2.2 requires for look-up secrets under 112 bits |
+| Authenticator-app (TOTP) secrets | The secret itself, because the server must read it back | Encrypted, not hashed; RFC 6238 section 5.1 recommends encrypting the keys |
+
+## When do you need no OTP table at all?
+
+When the service that sends the code also generates and checks it, there is no code on your side to hash. With StartMessaging you leave `variables` out of `POST /otp/send`; the platform generates a 6-digit code, sends it and never returns it to you. Our [Auth API guide](/docs/auth-api/getting-started) says the code is stored "only as a keyed hash", which is the design this post recommends.
+
+```bash
+curl -X POST https://api.startmessaging.com/otp/send \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -H "X-Idempotency-Key: $(uuidgen)" \
+  -d '{
+    "phoneNumber": "+919876543210"
+  }'
+```
+
+The `201` response carries `data.requestId`, `data.expiresAt` and `data.attemptsLeft`. Keep `data.requestId` on your server against the pending login, then check what the user typed.
+
+```bash
+curl -X POST https://api.startmessaging.com/otp/verify \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -d '{
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "otpCode": "482913"
+  }'
+```
+
+Each code is valid for 5 minutes, allows 3 tries and works once. A correct code answers with `data.verified` as true and `data.phoneNumber`. A wrong one answers `400 OTP_INVALID` with `error.details.attemptsLeft`, and a code that is out of tries, expired or already used answers `400 OTP_ATTEMPTS_EXCEEDED`, `410 OTP_EXPIRED` or `409 OTP_ALREADY_VERIFIED`. Verifying is free and a delivered OTP costs ₹0.25. Every field is in the [SMS OTP API reference](/docs/sms/send-sms), and the [Node.js](/blog/send-otp-nodejs) tutorial builds both calls into Express routes.
+
+Three jobs stay yours: a resend timer, a cap on sends per account, and tying the `requestId` to the session that asked for it instead of trusting an id the browser posts.
+
+This route has limits. The API sends to Indian mobile numbers only, an account needs a one-time KYC (usually approved in 1 to 2 business days) before it can send, and the 5 minutes and 3 tries are fixed. If you need other values, send your own 4 to 6 digit code as `variables.otp` and check it yourself, which brings you back to the HMAC column above.
 
 ## Frequently Asked Questions
 
-**Q: If the code is only valid for 2 minutes, is hashing still necessary?**
+**Q: Should OTPs be hashed in the database?**
 
-A: Yes. A database read replication or a query log entry is recorded in real time. If an attacker is sniffing your logs or has real-time read access to database streams, they can read the code the millisecond it is generated and log in before the user does. Hashing prevents real-time sniffing exploits.
+A: Yes. Never store the code itself: it can be read from a replica, a backup or a query log while it is still valid. Store HMAC-SHA-256 of the code under a key kept outside the database, and compare hashes at verification. If your OTP provider generates and verifies the code, store only its request id.
 
-**Q: Does using bcrypt cost 10 slow down my database login performance?**
+**Q: Is bcrypt good for hashing OTPs?**
 
-A: No. A 70ms hashing operation is a tiny fraction of the overall network round-trip time (RTT) of an HTTP request. It does not cause database bottleneck issues under normal workloads, but it prevents attackers from using automated GPU arrays to crack codes.
+A: It is better than SHA-256 and not enough alone. At the 80 ms a hash we measured for cost 10, trying all 1,000,000 six-digit codes takes 80,000 core-seconds, so 267 cores finish inside a 5-minute validity window. A keyed hash leaves nothing to try without the key and costs microseconds.
 
-**Q: Should we also hash the request ID?**
+**Q: Is SHA-256 enough to hash an OTP?**
 
-A: No. The request ID is a globally unique UUID (e.g., `36` characters) that has high entropy. It is safe to store in plain text because it cannot be brute-forced or guessed by attackers. The request ID acts as the key to look up the hashed OTP.
+A: No, with or without a salt. One laptop core hashed all 1,000,000 six-digit codes in about 0.7 seconds in our test, so anyone who can read the row can recover the code long before it expires. SHA-256 becomes safe for this job only inside HMAC, with a secret key.
 
-**Q: How do we handle cleaning up expired hashes from the database?**
+**Q: If the code is valid for only 5 minutes, is hashing still necessary?**
 
-A: If you use an SQL database, write a cron job or set up a database event scheduler to run every hour: `DELETE FROM user_otp_sessions WHERE expires_at < NOW()`. If you use Redis, simply configure the key TTL (Time To Live) to match the OTP expiry (e.g., 300 seconds), and Redis will automatically delete expired hashes for you.
+A: Yes. The risk is someone reading the table during those minutes, through SQL injection, a replica or a log, and using the code before the real user does. Short expiry makes old copies of the table worthless; the keyed hash covers the live window.
 
-To secure your authentication layer without adding database overhead, try StartMessaging's [managed OTP verification API](/otp-api). You can sign up for a [StartMessaging account](https://app.startmessaging.com/register) and begin testing in minutes.
+**Q: Do I need to store OTPs at all if my SMS provider verifies them?**
+
+A: No. When the provider generates the code and checks it, as StartMessaging does on `POST /otp/verify`, your database holds a request id and nothing an attacker can turn into a code. You still keep your own resend timer, send cap and session binding.
+
+---
+
+Use HMAC with a key outside the database, and let a 5-minute expiry, three tries and single use do the rest; the schema guide linked above has the table and the verify query. To store no code at all, [create a StartMessaging account](https://app.startmessaging.com/register) and call `POST /otp/verify`.
