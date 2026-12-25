@@ -2,7 +2,7 @@
 title: "How to Send OTP with Nuxt 3 (2026)"
 description: "Nuxt 3 OTP login tutorial using the StartMessaging API: server routes, useRuntimeConfig for secrets, signed cookies, and a two-step verification flow."
 publishedAt: "2026-05-07"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
@@ -42,6 +42,7 @@ export default defineNuxtConfig({
   runtimeConfig: {
     smApiKey: process.env.SM_API_KEY,
     smBaseUrl: 'https://api.startmessaging.com',
+    sessionSecret: process.env.SESSION_SECRET,
   },
 });
 ```
@@ -77,19 +78,45 @@ export default defineEventHandler(async (event) => {
 
       
 ```typescript
+// server/utils/session.ts
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
+const sign = (body: string, secret: string) => createHmac('sha256', secret).update(body).digest('base64url');
+
+/** The cookie value: the proven number, an expiry, and a signature nobody can make without the secret. */
+export function createSession(phone: string, secret: string, maxAge = 1800): string {
+  if (!secret || secret.length < 32) throw new Error('SESSION_SECRET must be at least 32 characters');
+  const body = `${phone}.${Math.floor(Date.now() / 1000) + maxAge}`;
+  return `${body}.${sign(body, secret)}`;
+}
+
+/** The signed-in number, or null when the cookie is missing, altered or expired. */
+export function readSession(value: string | undefined, secret: string): string | null {
+  const [phone, expires, mac] = (value ?? '').split('.');
+  if (!phone || !expires || !mac || !secret) return null;
+  const given = Buffer.from(mac);
+  const right = Buffer.from(sign(`${phone}.${expires}`, secret));
+  if (given.length !== right.length || !timingSafeEqual(given, right)) return null;
+  return Number(expires) > Date.now() / 1000 ? phone : null;
+}
+```
+
+The session cookie is signed, and it holds the number the API confirmed. A fixed value such as `verified` would let anyone type the cookie in by hand and be signed in. Check it with `readSession` on every request that needs a login, and create the secret once with `openssl rand -base64 32`.
+
+```typescript
 // server/api/auth/verify.post.ts
 export default defineEventHandler(async (event) => {
   const cfg = useRuntimeConfig();
   const { otpCode } = await readBody(event);
   const requestId = getCookie(event, 'otp_req');
   if (!requestId) throw createError({ statusCode: 400, message: 'No active OTP' });
-  await $fetch(`${cfg.smBaseUrl}/otp/verify`, {
+  const { data } = await $fetch<{ data: { phoneNumber: string } }>(`${cfg.smBaseUrl}/otp/verify`, {
     method: 'POST',
     headers: { 'X-API-Key': cfg.smApiKey, 'Content-Type': 'application/json' },
     body: { requestId, otpCode },
   });
   deleteCookie(event, 'otp_req');
-  setCookie(event, 'session', 'verified', { httpOnly: true, sameSite: 'lax', secure: true, maxAge: 1800 });
+  setCookie(event, 'session', createSession(data.phoneNumber, cfg.sessionSecret), { httpOnly: true, sameSite: 'lax', secure: true, maxAge: 1800 });
   return { verified: true };
 });
 ```

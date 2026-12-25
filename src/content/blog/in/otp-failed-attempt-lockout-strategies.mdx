@@ -2,7 +2,7 @@
 title: "OTP Failed Attempt Lockout Strategies"
 description: "How to design lockout after repeated failed OTP entries: per-request and per-account limits, backoff, unlock pathways, and balancing security with UX."
 publishedAt: "2026-05-20"
-updatedAt: "2026-11-29"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
@@ -90,15 +90,18 @@ When a user submits a code, your verification controller should follow this logi
 
 1. Check if the `phoneNumberHash` daily or hourly failure keys exist and exceed the thresholds. If yes, reject the request with a `423 Locked` status.
 2. Verify if the `requestId` is valid and active.
-3. Check if the request attempt counter exceeds 3. If yes, invalidate the request ID and reject.
-4. Increment the attempt counter for that request ID.
+3. Count this try before you look at the code, in one atomic step: run `INCR` on the request's attempt counter and use the number it returns. If that number is above 3, invalidate the request ID and reject, without comparing the code.
+4. Compare the submitted code with the stored one, in constant time.
 5. If the submitted code is incorrect:
-   - Increment the hourly and daily failure counters for the phone number.
-   - If the request attempts reach 3, delete/invalidate the request.
+   - Increment the hourly and daily failure counters for the phone number, again with `INCR`.
+   - If the number from step 3 is 3, delete/invalidate the request.
    - Return a `400 Bad Request` indicating the code is wrong and how many attempts remain.
 6. If the submitted code is correct:
+   - Invalidate the request, so the code works once.
    - Reset the hourly and daily failure counters for the phone number.
    - Authorize the session.
+
+The order of steps 3 and 4 is what makes the limit real. If you read the counter, compare the code and only then add 1, guesses sent at the same moment all read the same low number and all get compared, so a limit of 3 stops nothing.
 
 ---
 

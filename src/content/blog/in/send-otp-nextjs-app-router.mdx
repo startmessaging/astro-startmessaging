@@ -1,165 +1,802 @@
 ---
-title: "Send OTP in Next.js (App Router) — Server Actions Guide 2026"
-description: "Send and verify SMS OTPs from a Next.js App Router app with server actions and the StartMessaging API: login form, server actions, middleware and rate limits."
+title: "Send OTP in Next.js (App Router): Server Actions Guide 2027"
+description: "Send OTP in Next.js 16 with the App Router: two Server Actions, a signed httpOnly session cookie, a resend timer and an error-code map. No database for codes."
 publishedAt: "2026-04-18"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
+  - "send otp next.js"
+  - "next.js otp login"
+  - "nextjs otp verification"
   - "send otp nextjs app router"
   - "next.js otp server actions"
   - "next.js phone otp login"
   - "next.js sms otp api"
-  - "startmessaging next.js"
-  - "next.js 14 phone verification"
-  - "next.js otp login india"
+  - "next.js 16 otp authentication"
+  - "next.js otp without firebase"
   - "next.js otp without dlt"
-  - "react otp form input"
-  - "next.js auth otp tutorial"
 relatedSlugs:
   - "send-otp-nodejs"
-  - "otp-verification-flow"
-  - "otp-autofill-android-ios-sms-retriever"
+  - "send-otp-remix"
+  - "send-otp-nuxt"
+  - "send-otp-astro"
 featured: false
+summary: "Phone OTP login in Next.js 16 takes two Server Actions and no table for codes. The first posts the number to /otp/send and keeps the requestId in an httpOnly cookie. The second posts that id and the typed code to /otp/verify, then signs a session cookie. Each delivered OTP costs ₹0.25."
 ---
 
+To send an OTP in Next.js with the App Router you need two Server Actions and no database table for codes. One calls `POST /otp/send` and keeps the returned `requestId` in an httpOnly cookie; the other calls `POST /otp/verify` and sets a signed session cookie, while the platform generates, stores and checks the 6-digit code.
 
-The Next.js App Router's server actions make phone OTP login
-        almost trivial: no API routes, no client-side fetch, just a form that
-        calls a server function. This guide builds a complete OTP login flow
-        backed by the [StartMessaging OTP API](/otp-api).
+This tutorial builds that phone login for Indian mobile numbers on Next.js 16 (tested on 16.5.3) with the [StartMessaging OTP API](/otp-api) and plain `fetch`, in about 30 minutes. It needs no database for codes and no auth library, and it includes the error-code to message map, a retry that cannot send twice, and two errors a default Next.js 16 project raises on session code.
 
+You need:
 
-## Why Server Actions for OTP
+- Node.js 20.9 or later, the Next.js 16 minimum (read on 24 December 2026)
+- A StartMessaging account with mobile verification and KYC finished
+- An `sm_live_` API key and wallet balance (₹0.25 per OTP)
+- An Indian mobile number for the SMS
 
-Server actions run on the Next.js server, so your StartMessaging API
-        key never reaches the browser. They progressively enhance form
-        submissions, work without JavaScript, and let you set cookies
-        atomically with the response.
+## Setup: create the app and keep the API key on the server
 
+Create a default Next.js project and put two secrets in `.env.local`. Neither name starts with `NEXT_PUBLIC_`, so neither reaches the browser.
 
-## Environment Setup
-      
 ```bash
-# .env.local
-STARTMESSAGING_API_KEY=sm_live_xxxxxxxxxxxxxxxxxxxx
-STARTMESSAGING_BASE_URL=https://api.startmessaging.com
+npx create-next-app@latest otp-login --ts --app --cache-components --no-src-dir --import-alias "@/*" --yes
+cd otp-login
 ```
 
+The flags spell out what this post assumes, because `--yes` alone reuses any preferences you saved earlier: TypeScript, the App Router, Cache Components, no `src/` folder and the `@/*` import alias. On 24 December 2026 this installed Next.js 16.5.3 and React 19.3.1, and the generated `next.config.ts` contained `cacheComponents: true` and `partialPrefetching: true`. Check yours for those two lines, because they shape Steps 3 and 4.
 
-## Server Action to Send OTP
-      
+Add the secrets, generating the second with `openssl rand -base64 32`:
+
+```bash
+# .env.local (create-next-app already lists .env* in .gitignore)
+STARTMESSAGING_API_KEY=sm_live_your_api_key_here
+SESSION_SECRET=paste_the_openssl_output_here
+```
+
+Next.js loads this file into `process.env` on the server only. A `NEXT_PUBLIC_` variable is inlined into browser JavaScript at build time, so an API key must never carry that prefix. You will create eight files: two in `lib/`, five under `app/`, and `proxy.ts`.
+
+## Step 1: Write a server-only client for the two endpoints
+
+Put both API calls in one module that only the server can import, with an 8-second timeout and one error class, so the actions never touch `fetch` or the key directly. Create `lib/startmessaging.ts`:
+
 ```typescript
-// app/(auth)/actions.ts
-'use server';
+// lib/startmessaging.ts
+import 'server-only';
 
-import { cookies } from 'next/headers';
-import { redirect } from 'next/navigation';
-import { randomUUID, randomInt } from 'crypto';
+const BASE_URL =
+  process.env.STARTMESSAGING_BASE_URL ?? 'https://api.startmessaging.com';
+const TIMEOUT_MS = 8000;
 
-const BASE = process.env.STARTMESSAGING_BASE_URL!;
-const KEY = process.env.STARTMESSAGING_API_KEY!;
+export type SendOtpData = {
+  requestId: string;
+  expiresAt: string;
+  attemptsLeft: number;
+  messageId: string;
+  status: string;
+  phoneNumber: string;
+  createdAt: string;
+};
 
-export async function sendOtpAction(formData: FormData) {
-  const phone = String(formData.get('phone') ?? '').trim();
-  if (!/^\\+91\\d{10}$/.test(phone)) {
-    return { error: 'Enter a valid Indian mobile number' };
+export type VerifyOtpData = {
+  verified: boolean;
+  requestId: string;
+  phoneNumber: string;
+  verifiedAt: string;
+};
+
+type ApiBody<T> = {
+  data?: T;
+  error?: {
+    code?: string;
+    message?: string;
+    details?: { attemptsLeft?: number };
+  };
+};
+
+export class StartMessagingError extends Error {
+  readonly code: string;
+  readonly status: number;
+  readonly attemptsLeft: number | null;
+
+  constructor(
+    code: string,
+    status: number,
+    message: string,
+    attemptsLeft: number | null = null,
+  ) {
+    super(message);
+    this.name = 'StartMessagingError';
+    this.code = code;
+    this.status = status;
+    this.attemptsLeft = attemptsLeft;
+  }
+}
+
+async function post<T>(
+  path: string,
+  body: Record<string, string>,
+  extraHeaders: Record<string, string> = {},
+): Promise<T> {
+  const apiKey = process.env.STARTMESSAGING_API_KEY;
+  if (!apiKey) {
+    throw new StartMessagingError(
+      'CONFIG_ERROR',
+      0,
+      'STARTMESSAGING_API_KEY is not set',
+    );
   }
 
-  const res = await fetch(`${BASE}/otp/send`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-API-Key': KEY },
-    body: JSON.stringify({
-      phoneNumber: phone,
-      // Generated on the server; StartMessaging delivers it
-      variables: { otp: String(randomInt(100000, 1000000)) },
-      idempotencyKey: randomUUID(),
-    }),
-    cache: 'no-store',
-  });
-  const json = await res.json();
-  if (!res.ok) return { error: json.error?.message ?? 'Failed to send OTP' };
+  let response: Response;
+  try {
+    response = await fetch(`${BASE_URL}${path}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': apiKey,
+        ...extraHeaders,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+  } catch (cause) {
+    const timedOut = cause instanceof Error && cause.name === 'TimeoutError';
+    throw new StartMessagingError(
+      timedOut ? 'TIMEOUT' : 'NETWORK_ERROR',
+      0,
+      timedOut ? `No response in ${TIMEOUT_MS} ms` : 'Request failed',
+    );
+  }
 
-  // json.data = { otpRequestId, messageId, status }
-  cookies().set('otp_request_id', json.data.otpRequestId, {
-    httpOnly: true, secure: true, sameSite: 'lax', maxAge: 600,
-  });
-  redirect('/login/verify');
+  const json = (await response.json().catch(() => null)) as ApiBody<T> | null;
+  if (!response.ok || !json?.data) {
+    throw new StartMessagingError(
+      json?.error?.code ?? 'UNEXPECTED_RESPONSE',
+      response.status,
+      json?.error?.message ?? `HTTP ${response.status}`,
+      json?.error?.details?.attemptsLeft ?? null,
+    );
+  }
+  return json.data;
+}
+
+const SAFE_TO_REPEAT = new Set([
+  'TIMEOUT',
+  'NETWORK_ERROR',
+  'IDEMPOTENCY_IN_PROGRESS',
+]);
+
+/** Sends one OTP. The same key is reused on the retry, so it cannot send twice. */
+export async function sendOtp(
+  phoneNumber: string,
+  idempotencyKey: string,
+): Promise<SendOtpData> {
+  const send = () =>
+    post<SendOtpData>(
+      '/otp/send',
+      { phoneNumber },
+      { 'X-Idempotency-Key': idempotencyKey },
+    );
+
+  try {
+    return await send();
+  } catch (error) {
+    const repeat =
+      error instanceof StartMessagingError && SAFE_TO_REPEAT.has(error.code);
+    if (!repeat) throw error;
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    return send();
+  }
+}
+
+/** Checks the code the user typed. The platform compares it; we never see it. */
+export function verifyOtp(
+  requestId: string,
+  otpCode: string,
+): Promise<VerifyOtpData> {
+  return post<VerifyOtpData>('/otp/verify', { requestId, otpCode });
 }
 ```
 
+`sendOtp()` posts only `phoneNumber`. With `variables` left out, the platform generates the 6-digit code and never returns it. This is the `201 Created` body from the [SMS OTP API reference](/docs/sms/send-sms), the source for every field, limit and error code in this post:
 
-## Server Action to Verify OTP
-      
-```typescript
-export async function verifyOtpAction(formData: FormData) {
-  const code = String(formData.get('code') ?? '').trim();
-  const requestId = cookies().get('otp_request_id')?.value;
-  if (!requestId) return { error: 'Session expired. Send a new OTP.' };
-
-  const res = await fetch(`${BASE}/otp/verify`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-API-Key': KEY },
-    body: JSON.stringify({ requestId, otpCode: code }),
-    cache: 'no-store',
-  });
-  const json = await res.json();
-  if (!res.ok || !json.data?.verified) return { error: 'Wrong code' };
-
-  cookies().delete('otp_request_id');
-  cookies().set('session', 'verified', { httpOnly: true, secure: true, sameSite: 'lax' });
-  redirect('/dashboard');
+```json
+{
+  "success": true,
+  "statusCode": 201,
+  "requestId": "req_fe3d7ab51f4a40be",
+  "timestamp": "2026-12-22T10:56:59.898Z",
+  "data": {
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "expiresAt": "2026-12-22T11:01:59.894Z",
+    "attemptsLeft": 3,
+    "messageId": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+    "status": "sent",
+    "phoneNumber": "+919876543210",
+    "createdAt": "2026-12-22T10:56:59.894Z"
+  }
 }
 ```
 
+`data.requestId` is the OTP request, the one you verify with. The top-level `requestId` identifies the HTTP call, for support. Three details in the client matter:
 
-## Client Login Form
-      
+1. **`import 'server-only'`.** If a `'use client'` file imports this module, the build stops with `'server-only' cannot be imported from a Client Component module`. Next.js handles the import itself; there is no package to install.
+2. **The retry reuses the key.** After a timeout you cannot tell whether the SMS went, so `sendOtp()` waits 2 seconds and repeats once with the same `X-Idempotency-Key`. If the first attempt went through, the API replays its response with the header `Idempotent-Replayed: true`: no second SMS, no charge, no count toward the per-number limit. The worst case is 8 + 2 + 8 = 18 seconds. `TIMEOUT`, `NETWORK_ERROR`, `CONFIG_ERROR` and `UNEXPECTED_RESPONSE` are this client's own codes, not the API's.
+3. **The error keeps the HTTP status.** `RATE_LIMIT_EXCEEDED` arrives as `400` (more than 3 OTPs to one number in 5 minutes) and as `429` (more than 200 requests in 10 seconds), and each needs its own message.
+
+Every failure has this shape. Branch on `error.code`, because the wording of `message` can change:
+
+```json
+{
+  "success": false,
+  "statusCode": 400,
+  "requestId": "62d583b1-20dc-4ed7-a313-c618abb4ebea",
+  "timestamp": "2026-12-22T10:56:59.943Z",
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Phone number must be a valid Indian mobile in +91 format"
+  }
+}
+```
+
+`STARTMESSAGING_BASE_URL` is optional: point it at a local stub in tests so CI never sends a real SMS. Outside Next.js, the [Node.js OTP tutorial](/blog/send-otp-nodejs) makes the same calls from Express routes.
+
+## Step 2: Send the code from a Server Action
+
+The send action validates the number, creates one idempotency key, calls `sendOtp()` and stores the returned `requestId` in an httpOnly cookie that expires when the code does. A `'use server'` file may only export async functions, so the form state gets its own file, `app/login/state.ts`:
+
 ```typescript
-// app/(auth)/login/page.tsx
-import { sendOtpAction } from '../actions';
+// app/login/state.ts
+export type SendState = {
+  /** The number the user typed, in +91 format once a code has been sent. */
+  phone: string;
+  /** When the last code was sent, in ms. 0 means we are still on the phone step. */
+  sentAt: number;
+  error: string | null;
+};
 
-export default function LoginPage() {
+export type VerifyState = { error: string | null };
+
+export const initialSendState: SendState = {
+  phone: '',
+  sentAt: 0,
+  error: null,
+};
+export const initialVerifyState: VerifyState = { error: null };
+```
+
+Then start `app/login/actions.ts`. Its imports already cover the verify action from Step 3.
+
+```typescript
+// app/login/actions.ts
+'use server';
+
+import { randomUUID } from 'node:crypto';
+import { cookies } from 'next/headers';
+import { redirect } from 'next/navigation';
+import { createSession, deleteSession } from '@/lib/session';
+import { StartMessagingError, sendOtp, verifyOtp } from '@/lib/startmessaging';
+import type { SendState, VerifyState } from './state';
+
+const OTP_COOKIE = 'otp_request';
+
+/** Accepts 9876543210, 09876543210, 919876543210 or +91 98765 43210. */
+function toIndianMobile(input: string): string | null {
+  const match = /^(?:\+91|91|0)?([6-9]\d{9})$/.exec(
+    input.replace(/[\s-]/g, ''),
+  );
+  return match ? `+91${match[1]}` : null;
+}
+
+function sendErrorMessage(error: unknown): string {
+  if (!(error instanceof StartMessagingError)) throw error;
+
+  switch (error.code) {
+    case 'VALIDATION_ERROR':
+      return 'Enter a valid 10-digit Indian mobile number.';
+    case 'RATE_LIMIT_EXCEEDED':
+      return error.status === 429
+        ? 'We are getting a lot of requests. Try again in a few seconds.'
+        : 'Too many codes sent to this number. Wait 5 minutes and try again.';
+    case 'OTP_SEND_FAILED':
+      return 'We could not send an SMS to this number. Check it and try again.';
+    default:
+      // UNAUTHORIZED, FORBIDDEN, INSUFFICIENT_BALANCE, TIMEOUT: ours to fix.
+      console.error('[otp] send failed', error.code, error.status);
+      return 'We could not send the code right now. Try again in a minute.';
+  }
+}
+
+export async function sendOtpAction(
+  previous: SendState,
+  formData: FormData,
+): Promise<SendState> {
+  const typed = String(formData.get('phone') ?? '').trim();
+  const phone = toIndianMobile(typed);
+  if (!phone) {
+    return {
+      ...previous,
+      phone: typed,
+      error: 'Enter a valid 10-digit Indian mobile number.',
+    };
+  }
+
+  try {
+    // One key per OTP. sendOtp() reuses it on its retry. Resend gets a new key.
+    const otp = await sendOtp(phone, randomUUID());
+
+    const cookieStore = await cookies();
+    cookieStore.set(OTP_COOKIE, otp.requestId, {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === 'production',
+      sameSite: 'lax',
+      path: '/',
+      expires: new Date(otp.expiresAt),
+    });
+
+    return { phone, sentAt: Date.now(), error: null };
+  } catch (error) {
+    return { ...previous, phone: typed, error: sendErrorMessage(error) };
+  }
+}
+```
+
+What each part does:
+
+- **Validation.** `toIndianMobile()` accepts the forms people type and normalises them to `+91` plus 10 digits starting with 6 to 9. Anything the API still rejects comes back as `VALIDATION_ERROR`.
+- **One key per OTP.** `randomUUID()` runs once per action call and the client reuses it for its retry. A tap on Resend is a new call, so it gets a new key and a new OTP, as the API reference asks.
+- **The cookie.** Browser JavaScript never sees `requestId`, and `expires` is the API's own `expiresAt`, 5 minutes after the send. `cookies()` has been async since Next.js 15 ([Next.js `cookies` reference](https://nextjs.org/docs/app/api-reference/functions/cookies), read on 24 December 2026).
+- **`previous`.** On failure the action returns the earlier state plus an error, so a failed resend leaves the user on the code step, where the earlier code may still work.
+
+If a mobile app has to call this too, put the same two calls in a Route Handler under `app/api/` and return `requestId` as JSON.
+
+## Step 3: Verify the code and set a signed session cookie
+
+The verify action sends the cookie's `requestId` and the typed code to `POST /otp/verify`; when the API answers `verified`, it signs a session cookie and redirects. The session needs no library: a base64url JSON payload plus an HMAC-SHA256 signature from Node's built-in `crypto`. Create `lib/session.ts`:
+
+```typescript
+// lib/session.ts
+import 'server-only';
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { io } from 'next/cache';
+import { cookies } from 'next/headers';
+
+const COOKIE_NAME = 'session';
+const MAX_AGE_SECONDS = 60 * 60 * 24 * 7;
+
+export type Session = { phone: string; expiresAt: number };
+
+function sign(payload: string): string {
+  const secret = process.env.SESSION_SECRET;
+  if (!secret || secret.length < 32) {
+    throw new Error('SESSION_SECRET must be set to at least 32 characters');
+  }
+  return createHmac('sha256', secret).update(payload).digest('base64url');
+}
+
+/** Returns the session if the cookie value is intact and not expired. */
+export function parseSession(value: string | undefined): Session | null {
+  const [payload, signature] = (value ?? '').split('.');
+  if (!payload || !signature) return null;
+
+  const expected = Buffer.from(sign(payload));
+  const received = Buffer.from(signature);
+  if (
+    expected.length !== received.length ||
+    !timingSafeEqual(expected, received)
+  ) {
+    return null;
+  }
+
+  try {
+    const session = JSON.parse(
+      Buffer.from(payload, 'base64url').toString('utf8'),
+    ) as Session;
+    return session.expiresAt > Date.now() ? session : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function createSession(phone: string): Promise<void> {
+  const expiresAt = Date.now() + MAX_AGE_SECONDS * 1000;
+  const payload = Buffer.from(JSON.stringify({ phone, expiresAt })).toString(
+    'base64url',
+  );
+
+  const cookieStore = await cookies();
+  cookieStore.set(COOKIE_NAME, `${payload}.${sign(payload)}`, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
+    path: '/',
+    maxAge: MAX_AGE_SECONDS,
+  });
+}
+
+export async function readSession(): Promise<Session | null> {
+  const cookieStore = await cookies();
+  await io(); // parseSession() reads the clock, so keep it out of every prerender
+  return parseSession(cookieStore.get(COOKIE_NAME)?.value);
+}
+
+export async function deleteSession(): Promise<void> {
+  const cookieStore = await cookies();
+  cookieStore.delete(COOKIE_NAME);
+}
+```
+
+The cookie is `HttpOnly`, `SameSite=Lax` and `Secure` in production, and its expiry sits inside the signed payload, so editing the cookie in the browser cannot extend it. The `await io()` line is there for those two config lines: with them on, reading the clock after `cookies()` made our dev server report `Next.js encountered the unstable value Date.now() while prerendering`. `io()` from `next/cache`, added in Next.js 16.3, keeps the code after it out of every prerender, and its reference page describes this case under Partial Prefetching; on an older release `await connection()` from `next/server` does the same job.
+
+Now add the second half of `app/login/actions.ts`:
+
+```typescript
+// app/login/actions.ts (continued)
+const VERIFY_MESSAGES: Record<string, string> = {
+  OTP_INVALID: 'That code is not right. Check the SMS and try again.',
+  OTP_EXPIRED: 'That code has expired. Request a new one.',
+  OTP_ATTEMPTS_EXCEEDED: 'Too many wrong tries. Request a new code.',
+  OTP_ALREADY_VERIFIED: 'That code was already used. Request a new one.',
+  NOT_FOUND: 'We could not find that code. Request a new one.',
+  VALIDATION_ERROR: 'Enter the 6-digit code from the SMS.',
+};
+
+function verifyErrorMessage(error: unknown): string {
+  if (!(error instanceof StartMessagingError)) throw error;
+
+  if (error.code === 'OTP_INVALID' && error.attemptsLeft !== null) {
+    if (error.attemptsLeft === 0) return VERIFY_MESSAGES.OTP_ATTEMPTS_EXCEEDED;
+    const tries =
+      error.attemptsLeft === 1 ? '1 try' : `${error.attemptsLeft} tries`;
+    return `That code is not right. ${tries} left.`;
+  }
+  if (!(error.code in VERIFY_MESSAGES)) {
+    console.error('[otp] verify failed', error.code, error.status);
+  }
   return (
-    <form action={sendOtpAction} className="space-y-4">
-      <input name="phone" type="tel" placeholder="+91 98765 43210" required />
-      <button type="submit">Send OTP</button>
-    </form>
+    VERIFY_MESSAGES[error.code] ?? 'We could not check the code. Try again.'
+  );
+}
+
+export async function verifyOtpAction(
+  _previous: VerifyState,
+  formData: FormData,
+): Promise<VerifyState> {
+  const code = String(formData.get('code') ?? '').trim();
+  if (!/^\d{6}$/.test(code)) {
+    return { error: 'Enter the 6-digit code from the SMS.' };
+  }
+
+  const cookieStore = await cookies();
+  const requestId = cookieStore.get(OTP_COOKIE)?.value;
+  if (!requestId) {
+    return { error: 'That code has expired. Request a new one.' };
+  }
+
+  let phone: string;
+  try {
+    const result = await verifyOtp(requestId, code);
+    if (!result.verified) return { error: VERIFY_MESSAGES.OTP_INVALID };
+    phone = result.phoneNumber;
+  } catch (error) {
+    return { error: verifyErrorMessage(error) };
+  }
+
+  cookieStore.delete(OTP_COOKIE);
+  await createSession(phone);
+  redirect('/dashboard'); // outside try/catch: redirect() works by throwing
+}
+
+export async function logoutAction(): Promise<void> {
+  await deleteSession();
+  redirect('/login');
+}
+```
+
+A correct code returns this body, again copied from the API reference:
+
+```json
+{
+  "success": true,
+  "statusCode": 200,
+  "requestId": "req_2f0f6b0c1d2e4a55",
+  "timestamp": "2026-12-22T10:58:31.204Z",
+  "data": {
+    "verified": true,
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "phoneNumber": "+919876543210",
+    "verifiedAt": "2026-12-22T10:58:31.201Z"
+  }
+}
+```
+
+The session is built from `data.phoneNumber` in that response, not from anything the browser sent, so nobody can verify one number and log in as another. This is the full error-code to message map for the verify step:
+
+| `error.code` | HTTP | Meaning | Message shown |
+|---|---|---|---|
+| `OTP_INVALID` | 400 | Wrong code; `error.details.attemptsLeft` says how many tries remain | "That code is not right. 2 tries left." |
+| `OTP_ATTEMPTS_EXCEEDED` | 400 | All 3 tries were used | "Too many wrong tries. Request a new code." |
+| `OTP_EXPIRED` | 410 | More than 5 minutes since it was sent | "That code has expired. Request a new one." |
+| `OTP_ALREADY_VERIFIED` | 409 | This code was already used | "That code was already used. Request a new one." |
+| `NOT_FOUND` | 404 | No such request on your account | "We could not find that code. Request a new one." |
+| `VALIDATION_ERROR` | 400 | `requestId` is not a UUID, or `otpCode` is not 4 to 6 digits | "Enter the 6-digit code from the SMS." |
+
+Notice what you did not build: no `otp_codes` table, no hashing, no expiry job, no attempt counter. Each code is valid for 5 minutes, allows 3 tries and works once, and the API enforces all three. There is no auth library either: the only state you hold is one cookie with a `requestId`.
+
+## Step 4: Build the two-step form with a resend timer
+
+One client component shows the phone step until `sentAt` is set and the code step after it, and `useActionState` hands it each action's result and pending flag. Create `app/login/login-form.tsx`:
+
+```tsx
+// app/login/login-form.tsx
+'use client';
+
+import { useActionState, useEffect, useState } from 'react';
+import { sendOtpAction, verifyOtpAction } from './actions';
+import { initialSendState, initialVerifyState } from './state';
+
+const RESEND_SECONDS = 30;
+
+function useCountdown(seconds: number): number {
+  const [left, setLeft] = useState(seconds);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setLeft((value) => Math.max(0, value - 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  return left;
+}
+
+export function LoginForm() {
+  // Changing the key remounts the flow, which is how "Change number" resets it.
+  const [attempt, setAttempt] = useState(0);
+  return (
+    <LoginFlow key={attempt} onChangeNumber={() => setAttempt((n) => n + 1)} />
+  );
+}
+
+function LoginFlow({ onChangeNumber }: { onChangeNumber: () => void }) {
+  const [sendState, sendAction, sending] = useActionState(
+    sendOtpAction,
+    initialSendState,
+  );
+
+  if (sendState.sentAt === 0) {
+    return (
+      <form action={sendAction}>
+        <label htmlFor="phone">Mobile number</label>
+        <input
+          id="phone"
+          name="phone"
+          type="tel"
+          inputMode="numeric"
+          autoComplete="tel-national"
+          placeholder="98765 43210"
+          defaultValue={sendState.phone}
+          required
+        />
+        {sendState.error && <p role="alert">{sendState.error}</p>}
+        <button type="submit" disabled={sending}>
+          {sending ? 'Sending...' : 'Send code'}
+        </button>
+      </form>
+    );
+  }
+
+  return (
+    <CodeStep
+      key={sendState.sentAt}
+      phone={sendState.phone}
+      resendError={sendState.error}
+      resendAction={sendAction}
+      resending={sending}
+      onChangeNumber={onChangeNumber}
+    />
+  );
+}
+
+type CodeStepProps = {
+  phone: string;
+  resendError: string | null;
+  resendAction: (formData: FormData) => void;
+  resending: boolean;
+  onChangeNumber: () => void;
+};
+
+function CodeStep(props: CodeStepProps) {
+  const [verifyState, verifyAction, verifying] = useActionState(
+    verifyOtpAction,
+    initialVerifyState,
+  );
+  const secondsLeft = useCountdown(RESEND_SECONDS);
+
+  return (
+    <>
+      <form action={verifyAction}>
+        <p>We sent a 6-digit code to {props.phone}.</p>
+        <label htmlFor="code">Code</label>
+        <input
+          id="code"
+          name="code"
+          type="text"
+          inputMode="numeric"
+          autoComplete="one-time-code"
+          pattern="[0-9]{6}"
+          maxLength={6}
+          autoFocus
+          required
+        />
+        {verifyState.error && <p role="alert">{verifyState.error}</p>}
+        <button type="submit" disabled={verifying}>
+          {verifying ? 'Checking...' : 'Verify'}
+        </button>
+      </form>
+
+      <form action={props.resendAction}>
+        <input type="hidden" name="phone" value={props.phone} />
+        {props.resendError && <p role="alert">{props.resendError}</p>}
+        <button type="submit" disabled={secondsLeft > 0 || props.resending}>
+          {secondsLeft > 0 ? `Resend code in ${secondsLeft}s` : 'Resend code'}
+        </button>
+      </form>
+
+      <button type="button" onClick={props.onChangeNumber}>
+        Change number
+      </button>
+    </>
   );
 }
 ```
 
+Four things make this form behave:
 
-## Middleware to Protect Routes
-      
-```typescript
-// middleware.ts
-import { NextResponse, type NextRequest } from 'next/server';
+- **`key={sendState.sentAt}`.** Every successful send remounts `CodeStep`, which restarts the timer at 30 seconds, clears the last error and focuses the field. The API reference suggests a 30 to 60 second timer, because the fourth OTP to one number within 5 minutes is refused.
+- **Resend is a second form.** It posts the hidden number to the same `sendOtpAction`, so it gets validation, a new idempotency key and a new cookie.
+- **`defaultValue`.** React resets uncontrolled fields after an action, so the typed number comes back in state and survives a validation error.
+- **`autoComplete="one-time-code"`.** React renders it as `autocomplete="one-time-code"`. MDN's WebOTP page says Safari offers to fill such a field when a correctly formatted SMS arrives (read on 24 December 2026); we have not confirmed that the fixed message qualifies, so test on a real iPhone. The WebOTP API itself is out: it needs a last line such as `@example.com #123456`, and the message text cannot be changed.
 
-export function middleware(req: NextRequest) {
-  if (req.nextUrl.pathname.startsWith('/dashboard')) {
-    if (req.cookies.get('session')?.value !== 'verified') {
-      return NextResponse.redirect(new URL('/login', req.url));
-    }
-  }
-  return NextResponse.next();
+`app/login/page.tsx` only renders the form:
+
+```tsx
+// app/login/page.tsx
+import type { Metadata } from 'next';
+import { LoginForm } from './login-form';
+
+export const metadata: Metadata = { title: 'Log in' };
+
+export default function LoginPage() {
+  return (
+    <main>
+      <h1>Log in with your mobile number</h1>
+      <LoginForm />
+    </main>
+  );
 }
 ```
 
+`app/dashboard/page.tsx` is the protected page, and it reads the session inside `<Suspense>`:
 
-## Best Practices
+```tsx
+// app/dashboard/page.tsx
+import { Suspense } from 'react';
+import { redirect } from 'next/navigation';
+import { logoutAction } from '@/app/login/actions';
+import { readSession } from '@/lib/session';
 
+export default function DashboardPage() {
+  return (
+    <main>
+      <h1>Dashboard</h1>
+      <Suspense fallback={<p>Loading your account...</p>}>
+        <Account />
+      </Suspense>
+    </main>
+  );
+}
 
-- **Use the Web OTP API** on the verify page so Chrome on Android can autofill the code. See our guide on  [OTP autofill on Android & iOS](/blog/otp-autofill-android-ios-sms-retriever) .
-- **Rate-limit the send action** by phone and IP using Vercel KV.
-- **Encrypt the session cookie** with iron-session or jose.
-- **Show resend timer** in the UI to prevent users from spamming send.
+async function Account() {
+  const session = await readSession();
+  if (!session) redirect('/login');
 
+  return (
+    <>
+      <p>Signed in as {session.phone}</p>
+      <form action={logoutAction}>
+        <button type="submit">Log out</button>
+      </form>
+    </>
+  );
+}
+```
 
+The boundary is not decoration. In a default Next.js 16 project, a page that awaits `cookies()` outside `<Suspense>` fails `next build` with `Next.js encountered uncached or runtime data during prerendering`.
 
-## FAQ
+## Run it and check the result
 
-Curious about pricing? [It's Rs 0.25 per OTP](/pricing) 
-        with no DLT registration required.
+Start the dev server and log in with your own number; you are checking the SMS, the two cookies and the redirect.
 
+```bash
+npm run dev
+```
+
+Then work through this list:
+
+1. Open `http://localhost:3000/login`, enter your number and press Send code. The page says "We sent a 6-digit code to +919876543210." and the button reads "Resend code in 30s". The SMS is the one fixed message, `Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.`, with your code in place of the asterisks. That fixed text is what lets you send without your own DLT registration.
+2. In the Network tab, the POST to `/login` carries `Set-Cookie: otp_request=...; Path=/; Expires=...; HttpOnly; SameSite=lax`, and `document.cookie` in the console returns an empty string.
+3. Enter a wrong code. The form says "That code is not right. 2 tries left."
+4. Enter the right code. You land on `/dashboard`, which says "Signed in as +919876543210".
+5. Press Log out, then open `/dashboard` again: you are sent back to `/login`.
+
+What we ran for this post, on 24 December 2026 with Next.js 16.5.3, React 19.3.1 and TypeScript 5.9.3: `tsc --noEmit`, ESLint and `next build` passed, and we drove every step above in Chrome against a local stub that returns the response shapes from the API reference. The messages and headers quoted come from that run. It did not call the live API, so no SMS was sent; step 1 is where you confirm delivery on your own number.
+
+### Problems you will hit
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `401 UNAUTHORIZED` on every send | Missing or invalid key, or a request from an IP outside the key's allow list | Check the variable name, keep `.env.local` in the project root (not in `src/`), set it on your host, and check the key's allow list |
+| `403 FORBIDDEN` | Mobile verification or KYC is not finished | Finish both in the StartMessaging dashboard, then send again |
+| `400 RATE_LIMIT_EXCEEDED` on the fourth send | More than 3 OTPs to one number in 5 minutes, usually your own testing | Wait 5 minutes or test with a second number |
+| `429 RATE_LIMIT_EXCEEDED` | More than 200 requests in 10 seconds on send or on verify, or 1,200 a minute from one IP across all endpoints | Wait for the `Retry-After` header and add the per-IP limit below |
+| `Cookies can only be modified in a Server Action or Route Handler` | `.set()` or `.delete()` ran while a Server Component was rendering | Move the write into the action; a page or layout may only read cookies |
+| `Property 'set' does not exist on type 'Promise<ReadonlyRequestCookies>'` | Code written for Next.js 14, where `cookies()` was synchronous | `const cookieStore = await cookies()` |
+| `sm_live_` appears in `.next/static` | The key got a `NEXT_PUBLIC_` name and was read in client code, so the build inlined it | Remove the prefix, rotate the key, rebuild, and check that `grep -r "sm_live_" .next/static` prints nothing |
+| `The "middleware" file convention is deprecated` | A `middleware.ts` copied from an older tutorial | Rename the file to `proxy.ts` and the function to `proxy` |
+
+## Going to production
+
+Five things separate this from a production login: a rate limit of your own, the CSRF model, an early redirect, what you log, and what each OTP costs.
+
+**Rate-limit by IP before you call the API.** A Server Action is a public POST endpoint that anyone can call without your form. The API refuses the fourth OTP to one number in 5 minutes, but a script that walks through different numbers still spends ₹0.25 of your wallet per delivered SMS. Count sends per IP at the top of `sendOtpAction`, for example 5 in 10 minutes, in a shared store such as Redis, because an in-memory counter is separate on every server instance.
+
+**CSRF and Server Actions.** Server Actions accept only POST, and Next.js compares the `Origin` header with `Host` (or `X-Forwarded-Host`) and rejects a mismatch ([Next.js data security guide](https://nextjs.org/docs/app/guides/data-security), read on 24 December 2026). Behind a reverse proxy with a different hostname, list it in `experimental.serverActions.allowedOrigins`. The `SameSite=Lax` session cookie is the second layer.
+
+**Redirect early with `proxy.ts`.** Without it, a signed-out visit to `/dashboard` answers `200` and redirects with a meta refresh tag, because the redirect fires inside a streamed `<Suspense>` boundary. Since Next.js 16.0 `middleware.ts` is named `proxy.ts` and runs on the Node.js runtime, so `parseSession()` works in it ([Next.js `proxy` reference](https://nextjs.org/docs/app/api-reference/file-conventions/proxy), read on 24 December 2026). Create it in the project root:
+
+```typescript
+// proxy.ts
+import { NextResponse, type NextRequest } from 'next/server';
+import { parseSession } from '@/lib/session';
+
+export function proxy(request: NextRequest) {
+  const session = parseSession(request.cookies.get('session')?.value);
+  if (!session) {
+    return NextResponse.redirect(new URL('/login', request.url));
+  }
+  return NextResponse.next();
+}
+
+export const config = { matcher: ['/dashboard/:path*'] };
+```
+
+Now the same visit answers `307` before anything renders. Treat it as a fast redirect, not as the check: the same reference says to verify the session inside each Server Function, which is why the dashboard page still calls `readSession()`.
+
+**Log the outcome, never the code.** Log `error.code`, the HTTP status, `data.requestId` and `messageId`; never log `otpCode` or the form body, and mask the phone number. When a user says the SMS never came, `GET /messages/:id` with that `messageId` tells you whether it was `delivered` or `failed`; the SMS API has no delivery webhooks, so poll. One thing from our run: `next dev` prints every Server Action call with its arguments, so the phone number in the previous state showed up in the terminal. That is a dev-server feature, and `logging.serverFunctions: false` in `next.config.ts` turns it off.
+
+**Know the cost.** An OTP costs ₹0.25, charged when the operator confirms delivery. A failed message is not charged, verifying is free, and a replayed idempotency key sends nothing. Say an app has 10,000 logins a month and 15% of users tap Resend once: that is 11,500 OTPs, and 11,500 × ₹0.25 = ₹2,875 if every message is delivered. The wallet is prepaid and an empty one answers `400 INSUFFICIENT_BALANCE`, so alert on `otpsRemaining` from `GET /wallet/balance`. The [pricing page](/pricing) has the current rate.
+
+## Frequently Asked Questions
+
+**Q: How do I send an OTP in Next.js without Firebase or Twilio?**
+
+A: Call an OTP API from a Server Action with `fetch`. One action posts the number to `POST /otp/send` and stores the returned `requestId` in an httpOnly cookie; a second posts that id with the typed code to `POST /otp/verify`. The API key stays in a server-only module, so nothing secret reaches the browser.
+
+**Q: Do I need a database to verify an OTP in Next.js?**
+
+A: Not for the codes. Leave `variables` out of the send request and the platform generates the 6-digit code, keeps it for 5 minutes, allows 3 tries and accepts it once, so your app stores only a `requestId` in a cookie. You still need a users table once a phone number has to map to an account.
+
+**Q: Should I send the OTP from a Server Action or a Route Handler?**
+
+A: Use a Server Action when the form lives in the same Next.js app: it can set cookies, it accepts only POST, and Next.js compares the `Origin` and `Host` headers for you. Use a Route Handler when a mobile app or another service calls the endpoint, and add your own origin or token check there.
+
+**Q: Why does cookies().set() fail in my Next.js page?**
+
+A: Two causes cover most cases. Since Next.js 15 `cookies()` returns a promise, so it must be awaited, and Next.js lets you write a cookie only inside a Server Action or a Route Handler, never while a Server Component renders. Move the write into the action that handles the form.
+
+---
+
+Next, put the per-IP limit in front of `sendOtpAction`, and once you have a users table, store your own user id in the session in place of the phone number: the cookie is signed, not encrypted. The same two-endpoint client fits [Nuxt server routes](/blog/send-otp-nuxt), [Remix actions](/blog/send-otp-remix), [SvelteKit form actions](/blog/send-otp-sveltekit) and [Astro](/blog/send-otp-astro); to try this one, [create an account](https://app.startmessaging.com/register) and send your first OTP.

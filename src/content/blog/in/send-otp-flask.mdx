@@ -2,7 +2,7 @@
 title: "How to Send OTP in Flask (Python) — 2026 Tutorial"
 description: "Send and verify SMS OTPs from a Flask application using the StartMessaging API: app factory, blueprint routes, sessions, rate limiting and error handling."
 publishedAt: "2026-04-20"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
@@ -98,7 +98,8 @@ def verify_otp(request_id, code):
         json={"requestId": request_id, "otpCode": code},
         headers=HEAD, timeout=10,
     )
-    return res.ok and res.json()["data"]["verified"]
+    # The number the code was sent to, or None. Sign in this one, never a number the client sends.
+    return res.json()["data"]["phoneNumber"] if res.ok else None
 ```
 
 
@@ -126,12 +127,14 @@ def send():
 @bp.post("/verify-otp")
 def verify():
     code = request.json.get("code", "")
-    rid = session.pop("otp_request_id", None)
+    rid = session.get("otp_request_id")
     if not rid:
         return jsonify(error="session expired"), 400
-    if not verify_otp(rid, code):
+    phone = verify_otp(rid, code)
+    if not phone:
         return jsonify(verified=False), 401
-    session["user_phone"] = request.json.get("phone")
+    session.pop("otp_request_id")
+    session["user_phone"] = phone
     return jsonify(verified=True)
 ```
 

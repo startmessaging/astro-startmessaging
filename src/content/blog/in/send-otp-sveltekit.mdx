@@ -2,7 +2,7 @@
 title: "How to Send OTP with SvelteKit (2026)"
 description: "SvelteKit OTP tutorial using StartMessaging: form actions, server-only modules, hooks for the session, Zod validation, and a production-ready end-to-end flow."
 publishedAt: "2026-04-27"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
@@ -83,7 +83,7 @@ export const sm = {
       idempotencyKey: randomUUID(),
     }),
   verify: (requestId: string, otpCode: string) =>
-    smPost<{ verified: true }>('/otp/verify', { requestId, otpCode }),
+    smPost<{ verified: true; phoneNumber: string }>('/otp/verify', { requestId, otpCode }),
 };
 ```
 
@@ -91,10 +91,38 @@ export const sm = {
 ## Send OTP — Form Action
       
 ```typescript
+// src/lib/server/session.ts
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
+const sign = (body: string, secret: string) => createHmac('sha256', secret).update(body).digest('base64url');
+
+/** The cookie value: the proven number, an expiry, and a signature nobody can make without the secret. */
+export function createSession(phone: string, secret: string, maxAge = 1800): string {
+  if (!secret || secret.length < 32) throw new Error('SESSION_SECRET must be at least 32 characters');
+  const body = `${phone}.${Math.floor(Date.now() / 1000) + maxAge}`;
+  return `${body}.${sign(body, secret)}`;
+}
+
+/** The signed-in number, or null when the cookie is missing, altered or expired. */
+export function readSession(value: string | undefined, secret: string): string | null {
+  const [phone, expires, mac] = (value ?? '').split('.');
+  if (!phone || !expires || !mac || !secret) return null;
+  const given = Buffer.from(mac);
+  const right = Buffer.from(sign(`${phone}.${expires}`, secret));
+  if (given.length !== right.length || !timingSafeEqual(given, right)) return null;
+  return Number(expires) > Date.now() / 1000 ? phone : null;
+}
+```
+
+The session cookie is signed, and it holds the number the API confirmed. A fixed value such as `verified` would let anyone type the cookie in by hand and be signed in. Check it with `readSession` on every request that needs a login, and create the secret once with `openssl rand -base64 32`.
+
+```typescript
 // src/routes/login/+page.server.ts
 import { fail, redirect } from '@sveltejs/kit';
 import { z } from 'zod';
 import type { Actions } from './$types';
+import { SESSION_SECRET } from '$env/static/private';
+import { createSession } from '$lib/server/session';
 import { sm } from '$lib/server/sm';
 
 const PhoneSchema = z.object({ phoneNumber: z.string().regex(/^\\+91\\d{10}$/) });
@@ -130,9 +158,9 @@ export const actions: Actions = {
     if (!requestId) return fail(400, { error: 'No active OTP request' });
 
     try {
-      await sm.verify(requestId, parsed.data.otpCode);
+      const { phoneNumber } = await sm.verify(requestId, parsed.data.otpCode);
       cookies.delete('otp_req', { path: '/' });
-      cookies.set('session', 'verified-user', {
+      cookies.set('session', createSession(phoneNumber, SESSION_SECRET), {
         httpOnly: true,
         secure: true,
         sameSite: 'lax',
