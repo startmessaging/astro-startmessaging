@@ -1,512 +1,470 @@
 ---
-title: "SMS OTP + Email Fallback: Redundant 99.9% Verification Architecture"
-description: "Build a redundant SMS OTP and email fallback verification architecture in Node.js. Master retry timers, fallback queues, and 99.9% delivery SLAs in India."
+title: "SMS OTP Email Fallback Architecture: Design and Node.js Code"
+description: "SMS OTP email fallback architecture for your own backend: when to switch to email, one active code, shared attempt limits, delivery polling and tested Node.js."
 publishedAt: "2026-08-26"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: "guides"
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "sms otp email fallback architecture"
-  - "multi channel otp verification india"
-  - "redundant otp delivery architecture"
+  - "otp email fallback"
   - "sms failover to email otp"
-  - "otp retry logic and fallback queue"
-  - "high availability auth architecture india"
-  - "dlt delay email fallback strategy"
-  - "99 9 percent otp deliverability india"
+  - "multi channel otp verification india"
+  - "otp fallback when sms not delivered"
+  - "email otp nodejs"
+  - "otp delivery status polling"
+  - "otp retry and fallback logic"
 relatedSlugs:
   - "circuit-breaker-pattern-otp-services"
   - "otp-sms-delivery-failure-india-debugging-guide-2026"
   - "queue-based-otp-delivery-bullmq-redis-india"
   - "direct-route-vs-grey-route-sms-india-otp-delivery"
-image: "/blog/images/sms-otp-email-fallback-architecture.webp"
 featured: false
+summary: "Send the code by SMS first. Switch to email at once when the API refuses the send or the delivery status is failed, and offer email as a button after 30 seconds with no delivery. Keep one valid code, one attempt counter and one send limit across both channels, and never let an emailed code prove a phone number."
 ---
 
-At 7:45 PM on a festive payday evening, Vikram, lead backend architect at PayVault—a fast-growing Mumbai fintech platform handling bill payments and micro-investments—watched his real-time authentication dashboard turn crimson. User login conversion rates had plummeted from 94% to 61% within 20 minutes. His engineering team verified that their server clusters were healthy, API response times sat comfortably under 45 milliseconds, and their database connections were nowhere near capacity. Yet, thousands of users across India were stranded on the login screen, tapping "Resend OTP" in frustration. The root cause was an acute congestion spike across major Indian telecom operator SMSCs (Short Message Service Centers), coupled with Distributed Ledger Technology (DLT) scrubbing queues during peak traffic hours. Because PayVault relied exclusively on single-channel SMS delivery, any network latency on Bharti Airtel or Reliance Jio meant immediate login failure.
+An SMS OTP email fallback architecture sends the code by SMS first and switches to email in three cases: the API refuses the send, the delivery status is `failed`, or about 30 seconds pass with no delivery and the user asks. One code is valid at a time, and both channels share one attempt counter and one send limit.
 
-To solve this single point of failure, Vikram redesigned PayVault’s authentication infrastructure around an automated **sms otp email fallback architecture**. By pairing primary SMS verification with an intelligent, queue-backed email failover route, his team eliminated single-carrier bottlenecks and elevated authentication deliverability to 99.94%. This guide breaks down the core architectural patterns, state machine design, timing thresholds, security considerations, and production Node.js code required to build a resilient multi-channel OTP verification engine for Indian applications.
+This guide is for backend developers whose users sometimes wait on an SMS that does not come. It gives the fallback rule as a table and a Node.js backend on the StartMessaging [OTP API](/otp-api) that applies it. Email is the weaker channel, and an emailed code proves nothing about a phone number, so the design is for signing in existing accounts that already have a verified email address. The code was run against a local stand-in for the API and a local mail server; the check section lists every case.
 
----
+## When should a login fall back from SMS to email?
 
-## Why Single-Channel SMS OTP Fails During Peak Traffic in India
+Fall back when the SMS will not arrive or has visibly not arrived, and never before the user has had a fair chance to receive it. Your backend can tell the cases apart from two things the API gives it: the answer to `POST /otp/send`, and the status from `GET /messages/:id`. The SMS API has no delivery webhooks, so the status is something you ask for.
 
-Relying on a single communication channel for mission-critical authentication exposes your application to systemic risks outside your code's control. While primary SMS delivery in India usually achieves 97% to 99% success under normal operating conditions, deliverability drops sharply during high-concurrency windows such as flash sales, festive sales, salary credit dates, or nationwide telecom maintenance events.
+| What your backend sees | What it means | What to do |
+|---|---|---|
+| The send answers `400 OTP_SEND_FAILED`, a `5xx`, a `429`, or nothing after one retry | The SMS could not be sent, or the API cannot be reached | Email a code at once |
+| The send answers `INSUFFICIENT_BALANCE`, `401 UNAUTHORIZED` or `403 FORBIDDEN` | Your account cannot send right now | Email a code at once, and alert whoever owns the account |
+| The status is `failed` | The message was not delivered; `failureReason` says why. You are not charged | Email a code at once |
+| The status is still `sent` after your wait | Handed to the operator, not yet confirmed on the phone | Show an "Email me a code" button; send only if the user taps it |
+| The status is `delivered` and the user still has nothing | The problem is on the handset | The same button, after the same wait |
+| The send answers `400 VALIDATION_ERROR` | Not an Indian mobile number in +91 format | No fallback: fix the number |
+| The send answers `400 RATE_LIMIT_EXCEEDED` | 3 OTPs went to this number in 5 minutes | No fallback: email must not be a way around a limit |
 
-The Indian SMS delivery pipeline passes through multiple regulatory and infrastructure layers before an authentication code reaches a user's mobile screen. Understanding where bottlenecks occur helps explain why simply retrying an SMS via the same carrier line fails to resolve outages.
+The wait is 30 seconds in the code below. That is a starting value, not a measurement. Set it from your own traffic: `GET /messages/:id` returns `createdAt` and `deliveredAt`, so log the gap for every delivered OTP and put the wait near the slow end of what you see. On a timer alone, only offer the button. An email nobody asked for is a second code in a second place, and it lands just as the late SMS does.
 
+Three rules keep the second channel from weakening the first:
+
+1. **One code is valid at a time.** When the email code goes out, the SMS code stops being accepted. This is the rule for any resend, covered in [OTP expiry and attempt limits](/blog/otp-expiry-attempt-limits).
+2. **One attempt counter.** Wrong codes count per login, not per code. [NIST SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html) (revision 4, section 3.1.3.2, read on 24 December 2026) says: "Generating a new authentication secret SHALL NOT reset the failed authentication count."
+3. **One send limit.** SMS and email draw on the same allowance, 3 codes per account in 15 minutes here, so the fallback cannot be used to flood a user.
+
+There are also places where this fallback does not belong:
+
+- **Verifying a phone number.** A code read from a mailbox says nothing about who holds the SIM. Never mark a number as verified on the email path.
+- **High-assurance logins.** The same NIST document says "Email SHALL NOT be used for out-of-band authentication", because a mailbox may be opened with a password alone and mail can be intercepted or rerouted. With the fallback on, a login is as strong as the user's mailbox. Our comparison of [SMS OTP, email magic links and TOTP](/blog/sms-otp-vs-email-magic-link-vs-totp) goes through the trade.
+- **Payment authentication.** The RBI's [Authentication mechanisms for digital payment transactions Directions, 2025](https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=12898) (read on 25 December 2026) list "SMS based OTP" among their example factors and do not name email. Ask your compliance team before an emailed code authorises a payment. This is informational content, not legal advice.
+
+## Setup: what the fallback needs
+
+You need the SMS API, a mail provider of your own and a place to keep one small record per pending login. The SMS OTP API sends SMS only, with no email or voice channel, so the email leg runs on your own SMTP account.
+
+- **Node.js 22 or newer.** The run for this post used Node.js 26.4.0, Express 5.3.0 and nodemailer 11.1.0.
+- **A StartMessaging API key** on an account with KYC approved and wallet balance. An OTP costs ₹0.25, charged when the operator confirms delivery; a failed message is not charged.
+- **An SMTP account for transactional mail** with your sending domain authenticated. Google's [email sender guidelines](https://support.google.com/a/answer/81126) (read on 25 December 2026) require SPF or DKIM from every sender to Gmail, and SPF, DKIM and DMARC from anyone sending more than 5,000 messages a day.
+- **A verified email address on each account.** The fallback sends to the address you already hold, never to one typed during this login.
+
+Install the two packages and write the environment file:
+
+```bash
+mkdir otp-fallback && cd otp-fallback
+npm init -y && npm pkg set type=module
+npm install express nodemailer
 ```
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                              Indian SMS Delivery Pipeline                              │
-├─────────────────┬──────────────────┬──────────────────┬────────────────┬───────────────┤
-│ 1. API Gateway  │ 2. DLT Scrubbing │ 3. Carrier SMSC  │ 4. Tower Switch│ 5. Handset OS │
-│ App submits SMS │ Template & PE-ID │ Queue processing │ Cell tower     │ Spam filter   │
-│ payload         │ verification     │ & routing        │ handoff        │ check         │
-└─────────────────┴──────────────────┴──────────────────┴────────────────┴───────────────┘
-```
-
-### The Invisible Delivery Choke Points
-
-When your backend sends an SMS API request, your provider returns an HTTP `200 OK` acknowledgment almost instantly. However, the message must subsequently traverse downstream hurdles enforced by [TRAI](https://trai.gov.in) regulations and telecom infrastructure:
-
-* **DLT Scrubbing Queue Latency:** Under the Telecom Commercial Communications Customer Preference Regulations (TCCCPR), every transactional message is validated against registered Principal Entity IDs (PE-IDs) and approved DLT template headers. During peak national traffic, carrier scrubbing engines accumulate processing backlogs, adding 15 to 45 seconds of invisible delivery latency.
-* **Carrier SMSC Buffer Overflows:** When high-volume promotional blasts coincide with transactional traffic, carrier Short Message Service Centers queue low-priority packets. If buffer limits are breached, carriers drop packets without returning negative delivery receipts (DLRs) to your provider.
-* **SIM Dual-Standby & Handset Radio Shifts:** On modern dual-SIM smartphones in India (such as a Jio 5G data SIM paired with an Airtel voice SIM), active cellular data sessions on one network can cause transient paging delays on the secondary network, delaying SMS reception by up to 60 seconds.
-* **Local Handset Spam Filters:** OEM custom skins (such as Xiaomi MIUI or Samsung One UI) apply local heuristic filtering that silently routes incoming alphanumeric sender headers into spam folders.
-
-Retrying an SMS request over the exact same carrier pipeline during an active network bottleneck is ineffective. It amplifies queue pressure and exhausts user resend limits while leaving the user stranded. A non-SMS fallback channel—specifically email—bypasses carrier switches, DLT scrubbing, and cellular towers entirely.
-
-### Comparing Verification Channels in India
-
-| Architecture Metric | Primary SMS OTP | Secondary Email Fallback | Dual-Channel Hybrid |
-|---|---|---|---|
-| **Average Delivery SLA** | 2–8 seconds (normal traffic) | 1–4 seconds (SMTP transactional) | 99.9%+ guaranteed under 30s |
-| **Carrier / DLT Dependency** | High (TRAI DLT, SMSC queues) | None (Bypasses telecom switches) | Redundant (Isolated failure domains) |
-| **Unit Cost (India)** | ₹0.25 per SMS (via StartMessaging) | ~₹0.015 per email dispatch | Blended ₹0.25–₹0.26 per user |
-| **User Reach** | 100% of mobile device users | ~92% of smartphone/web app users | Comprehensive coverage |
-| **Failure Mode** | Silent carrier packet drops | Spam folder placement | Failover covers individual channel drops |
-
----
-
-## Core Design Patterns of an SMS OTP + Email Fallback Engine
-
-Designing a high-availability authentication pipeline requires treating SMS and Email not as isolated features, but as coordinated execution paths within a unified state machine. The goal is to maximize primary SMS delivery speed while providing a seamless, automated email transition whenever SMS delivery stutters.
-
-```
-[User Initiates Login] ──> [Generate 6-Digit OTP & Store Hash in Redis]
-                                       │
-                                       ▼
-                       [Dispatch SMS via StartMessaging API]
-                                       │
-                        ┌──────────────┴──────────────┐
-                        │ Set 30s Fallback Timer /    │
-                        │ Poll GET /messages/:id      │
-                        └──────────────┬──────────────┘
-                                       │
-                  ┌────────────────────┴────────────────────┐
-                  ▼                                         ▼
-         [SMS Delivered < 30s]                    [SMS Delivery Timeout / Failed]
-                  │                                         │
-                  ▼                                         ▼
-         (User Enters Code)                       [Trigger Email Fallback Dispatch]
-                  │                                         │
-                  ▼                                         ▼
-       [Atomic State Validation]                 (User Receives Email & Verifies)
-```
-
-### 1. Unified State & Token Single-Source-of-Truth
-
-A common pitfall when building multi-channel authentication is issuing separate OTP codes for SMS and Email. Generating two distinct codes creates confusion if both messages eventually arrive, leading to invalid attempt errors when a user enters the first code received.
-
-Instead, your architecture should maintain a single 6-digit OTP token (or cryptographic hash) stored in a central, high-speed memory cache like Redis. The token remains identical regardless of whether it is delivered via SMS, Email, or both.
-
-### 2. Dual Fallback Trigger Strategies: Passive vs. Active
-
-Your application can trigger the email fallback through two complementary mechanisms:
-
-* **Status-Driven Failover (Active):** StartMessaging exposes delivery status by polling rather than webhooks. Store the `data.messageId` returned by `/otp/send`, poll `GET /messages/:id`, and when `data.status` comes back `failed` (the `error` field says why, e.g. an invalid number), your backend immediately triggers the email dispatch queue without waiting for user action.
-* **Time-Based SLA Expiry (Passive):** Because many Indian carrier drops occur silently without ever reaching a `failed` status, your state machine registers a 25 to 30-second fallback timer. If the user has not completed verification within 30 seconds, the client UI automatically prompts an email fallback option, or the server dispatches the email asynchronously.
-
-### 3. Idempotency & Rate Limit Consolidation
-
-Exposing dual delivery routes introduces potential security vectors if not properly rate-limited. An attacker could exploit the dual channels to trigger 3 SMS messages and 3 Email messages simultaneously, burning API credits and spamming end-users.
-
-Your state machine must enforce a consolidated rate limit across all channels per user ID and IP address. A user should be restricted to a maximum of 3 total verification requests across both SMS and Email within any 15-minute window.
-
----
-
-## Step-by-Step Implementation: Node.js, Express & Redis Fallback Engine
-
-Let's build a production-ready verification backend using Node.js, Express, and Redis (`ioredis`). This implementation uses the [StartMessaging OTP API](/otp-api) for primary SMS delivery at ₹0.25/OTP and `nodemailer` for transactional email dispatch.
-
-### Step 1: Environment Configuration
-
-Store your credentials securely in your environment configuration file:
 
 ```bash
 # .env
-PORT=3000
-REDIS_URL=redis://127.0.0.1:6379
-STARTMESSAGING_API_KEY=sm_live_xxxxxxxxxxxxxxxxxxxx
-STARTMESSAGING_BASE_URL=https://api.startmessaging.com
-
-# Transactional Email (SMTP) Settings
-SMTP_HOST=smtp.sendgrid.net
-SMTP_PORT=587
-SMTP_USER=apikey
-SMTP_PASS=SG.xxxxxxxxxxxxxxxxxxxx
-SMTP_FROM=auth@yourdomain.in
+STARTMESSAGING_API_KEY=sm_live_your_api_key_here
+OTP_HMAC_KEY=paste_the_output_of_openssl_rand_base64_32
+SMTP_URL=smtp://user:password@smtp.example.com:587
+MAIL_FROM=login@example.com
 ```
 
-### Step 2: Redis State Machine and Verification Service
+The pending login is one record, and every rule above is a field in it:
 
-Create `auth-service.ts` to manage OTP lifecycle, hashing, primary SMS dispatch, and secondary email failover:
+| Field | Purpose |
+|---|---|
+| `id` | The handle kept in an `httpOnly` cookie. The browser never sees the API's `requestId` |
+| `account` | The user being signed in, with the phone number and the verified email |
+| `channel` | `sms` or `email`: which code is valid now |
+| `requestId`, `messageId` | From the send response: the first verifies the SMS code, the second reads its delivery status |
+| `smsStatus`, `smsSentAt` | The last status seen, and when the SMS was sent, for the wait |
+| `emailHash`, `emailExpiresAt` | A keyed hash of the email code and its 10-minute expiry |
+| `attempts` | Wrong codes so far, on either channel |
 
-```typescript
-import crypto from 'crypto';
-import Redis from 'ioredis';
+The SMS code is generated and checked by the API, so there is nothing to store for it. The email code is yours, and it is stored as an HMAC and never in plain form, for the reasons in [should you hash OTPs in your database](/blog/should-you-hash-otp-in-database).
+
+## Step 1: build the login engine with one valid code
+
+At the end of this step one module can start a login, report where the SMS is, switch to email and verify a code. Save it as `otp-login.mjs`.
+
+```javascript
+// otp-login.mjs: SMS OTP first, email as the fallback. Node.js 22 or newer.
+import { createHmac, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import nodemailer from 'nodemailer';
 
-const redis = new Redis(process.env.REDIS_URL || 'redis://127.0.0.1:6379');
-const API_KEY = process.env.STARTMESSAGING_API_KEY!;
-const BASE_URL = process.env.STARTMESSAGING_BASE_URL || 'https://api.startmessaging.com';
+const API = process.env.STARTMESSAGING_BASE_URL ?? 'https://api.startmessaging.com';
+const API_KEY = process.env.STARTMESSAGING_API_KEY;
+const hmacKey = Buffer.from(process.env.OTP_HMAC_KEY ?? '', 'base64'); // 32 random bytes, base64
+if (!API_KEY || hmacKey.length !== 32) {
+  throw new Error('Set STARTMESSAGING_API_KEY and a 32-byte, base64 OTP_HMAC_KEY');
+}
+const mailer = nodemailer.createTransport(process.env.SMTP_URL); // smtp://user:pass@host:587
 
-// Configure SMTP Transporter for Email Fallback
-const mailTransporter = nodemailer.createTransport({
-  host: process.env.SMTP_HOST,
-  port: parseInt(process.env.SMTP_PORT || '587'),
-  secure: false,
-  auth: {
-    user: process.env.SMTP_USER,
-    pass: process.env.SMTP_PASS,
-  },
-});
+// How long to wait for the SMS before the user may ask for email. Tune it from your own data.
+const EMAIL_AFTER_MS = Number(process.env.EMAIL_AFTER_MS ?? 30_000);
+const EMAIL_CODE_TTL_MS = 10 * 60_000;
+const MAX_ATTEMPTS = 3; // wrong codes per login, across both channels
+const MAX_SENDS = 3; // SMS and email together, per account
+const SEND_WINDOW_MS = 15 * 60_000;
 
-interface OtpState {
-  phoneNumber: string;
-  email: string;
-  otpHash: string;
-  attemptsLeft: number;
-  smsDispatchedAt: number;
-  smsMessageId?: string; // data.messageId from /otp/send, for GET /messages/:id polling
-  emailDispatchedAt?: number;
+// Both maps live in this one process. Use Redis keys with a TTL when you run more than one.
+const logins = new Map(); // login id -> pending login
+const sendTimes = new Map(); // account id -> times of recent sends
+
+export class LoginError extends Error {
+  constructor(code, extra = {}) {
+    super(code);
+    this.code = code;
+    this.extra = extra;
+  }
 }
 
-export class OtpFallbackEngine {
-  /**
-   * Helper to compute SHA-256 hash of plain OTP
-   */
-  private static hashOtp(otp: string): string {
-    return crypto.createHash('sha256').update(otp).digest('hex');
+class ApiError extends Error {
+  constructor(status, body) {
+    super(body?.error?.code ?? `HTTP ${status}`);
+    this.status = status;
+    this.code = body?.error?.code ?? 'UNKNOWN'; // branch on the code, never on the message
+  }
+}
+
+async function api(method, path, body, headers = {}) {
+  const res = await fetch(`${API}${path}`, {
+    method,
+    headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY, ...headers },
+    body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(10_000),
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok) throw new ApiError(res.status, json);
+  return json.data;
+}
+
+// One idempotency key per OTP, reused on the retry: a timeout can never text the user twice.
+async function sendSms(phoneNumber) {
+  const key = randomUUID();
+  for (let attempt = 0; ; attempt++) {
+    try {
+      // No `variables`: the platform generates the code and checks it on /otp/verify.
+      return await api('POST', '/otp/send', { phoneNumber }, { 'X-Idempotency-Key': key });
+    } catch (err) {
+      const retryable = !(err instanceof ApiError) || err.status >= 500 || err.code === 'IDEMPOTENCY_IN_PROGRESS';
+      if (attempt >= 1 || !retryable) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+    }
+  }
+}
+
+// SMS cannot go out right now and email can help. Not here: a bad number (VALIDATION_ERROR)
+// and the per-number cap (400 RATE_LIMIT_EXCEEDED), which email must not be a way around.
+const ACCOUNT_PROBLEMS = ['INSUFFICIENT_BALANCE', 'UNAUTHORIZED', 'FORBIDDEN'];
+function canFallBack(err) {
+  if (!(err instanceof ApiError)) return true; // timeout or network error, after the retry
+  return err.status >= 500 || err.status === 429 || err.code === 'OTP_SEND_FAILED' || ACCOUNT_PROBLEMS.includes(err.code);
+}
+
+// Claim a send slot before any await, so two requests at once cannot both pass the check.
+function claimSend(accountId) {
+  const recent = (sendTimes.get(accountId) ?? []).filter((t) => Date.now() - t < SEND_WINDOW_MS);
+  if (recent.length >= MAX_SENDS) throw new LoginError('TOO_MANY_CODES');
+  sendTimes.set(accountId, [...recent, Date.now()]);
+}
+const releaseSend = (accountId) => sendTimes.get(accountId)?.pop();
+
+const hashCode = (loginId, code) => createHmac('sha256', hmacKey).update(`${loginId}:${code}`).digest();
+
+async function sendEmailCode(login, slotClaimed = false) {
+  if (!slotClaimed) claimSend(login.account.id);
+  const code = randomInt(0, 1_000_000).toString().padStart(6, '0'); // keeps leading zeros
+  await mailer.sendMail({
+    from: process.env.MAIL_FROM,
+    to: login.account.email,
+    subject: 'Your sign-in code',
+    text: `Your sign-in code is ${code}. It is valid for 10 minutes and replaces any code sent by SMS. Do not share it with anyone.`,
+  });
+  // Only now does the login switch: from here on the SMS code is no longer accepted.
+  login.channel = 'email';
+  login.emailHash = hashCode(login.id, code);
+  login.emailExpiresAt = Date.now() + EMAIL_CODE_TTL_MS;
+}
+
+function getLogin(loginId) {
+  const login = logins.get(loginId);
+  if (!login || Date.now() - login.smsSentAt > SEND_WINDOW_MS) {
+    logins.delete(loginId);
+    throw new LoginError('NO_PENDING_LOGIN');
+  }
+  return login;
+}
+
+/** account: { id, phoneNumber, email }, where email was verified earlier. */
+export async function startLogin(account) {
+  claimSend(account.id);
+  const login = { id: randomUUID(), account, channel: 'sms', attempts: 0, smsStatus: null, smsSentAt: Date.now() };
+  try {
+    const data = await sendSms(account.phoneNumber);
+    Object.assign(login, { requestId: data.requestId, messageId: data.messageId, smsStatus: data.status });
+  } catch (err) {
+    if (!canFallBack(err)) {
+      // 409 on the retry too: the first request is still running and may yet send, so keep the slot.
+      if (err.code === 'IDEMPOTENCY_IN_PROGRESS') throw new LoginError('TRY_AGAIN');
+      releaseSend(account.id); // nothing was sent
+      throw new LoginError(err.code === 'RATE_LIMIT_EXCEEDED' ? 'TOO_MANY_CODES' : 'INVALID_PHONE');
+    }
+    // Log it: an empty wallet or a bad key is yours to fix, and email is hiding it from users.
+    console.error('SMS route unavailable, using email:', err.code ?? err.name);
+    await sendEmailCode(login, true); // the email uses the slot the SMS claimed
+  }
+  logins.set(login.id, login);
+  return { loginId: login.id, channel: login.channel };
+}
+
+/** Called while the code screen is open. Asks the API where the SMS is, at most until it is final. */
+export async function loginStatus(loginId) {
+  const login = getLogin(loginId);
+  if (login.channel === 'sms' && !['delivered', 'failed'].includes(login.smsStatus)) {
+    // A poll that fails is not an SMS that failed: keep the last known status.
+    const message = await api('GET', `/messages/${login.messageId}`).catch(() => null);
+    if (message) login.smsStatus = message.status;
+    if (message?.status === 'failed') {
+      console.warn('SMS failed:', login.messageId, message.failureReason);
+      await sendEmailCode(login); // the operator said no: switch without asking the user
+    }
+  }
+  const waited = Date.now() - login.smsSentAt >= EMAIL_AFTER_MS;
+  return { channel: login.channel, smsStatus: login.smsStatus, canEmail: login.channel === 'sms' && waited };
+}
+
+/** The user tapped "Email me a code". Also resends the email code, within the send limit. */
+export async function switchToEmail(loginId) {
+  const login = getLogin(loginId);
+  const waited = Date.now() - login.smsSentAt >= EMAIL_AFTER_MS;
+  if (login.channel === 'sms' && !waited) throw new LoginError('TOO_EARLY');
+  await sendEmailCode(login);
+  return { channel: login.channel };
+}
+
+export async function verifyLogin(loginId, code) {
+  const login = getLogin(loginId);
+  if (login.attempts >= MAX_ATTEMPTS) throw new LoginError('OTP_ATTEMPTS_EXCEEDED');
+
+  let verified = false;
+  if (login.channel === 'email') {
+    if (Date.now() > login.emailExpiresAt) throw new LoginError('OTP_EXPIRED');
+    verified = timingSafeEqual(login.emailHash, hashCode(login.id, code));
+  } else {
+    try {
+      const data = await api('POST', '/otp/verify', { requestId: login.requestId, otpCode: code });
+      verified = data.verified === true && data.phoneNumber === login.account.phoneNumber;
+    } catch (err) {
+      // OTP_EXPIRED, OTP_ATTEMPTS_EXCEEDED and OTP_ALREADY_VERIFIED pass through; the rest is ours.
+      if (!(err instanceof ApiError)) throw new LoginError('OTP_UNAVAILABLE');
+      if (err.code !== 'OTP_INVALID') throw new LoginError(err.code.startsWith('OTP_') ? err.code : 'OTP_UNAVAILABLE');
+    }
   }
 
-  /**
-   * Helper to generate a cryptographically secure 6-digit numeric OTP
-   */
-  private static generateNumericOtp(): string {
-    return crypto.randomInt(100000, 1000000).toString();
+  if (!verified) {
+    login.attempts += 1; // one counter for both channels: a new code does not reset it
+    throw new LoginError('OTP_INVALID', { attemptsLeft: MAX_ATTEMPTS - login.attempts });
   }
-
-  /**
-   * Initiates primary SMS OTP dispatch via StartMessaging
-   */
-  static async requestOtp(userId: string, phoneNumber: string, email: string) {
-    const rateLimitKey = `rate:${userId}`;
-    const requestsCount = await redis.incr(rateLimitKey);
-    
-    if (requestsCount === 1) {
-      await redis.expire(rateLimitKey, 900); // 15-minute rate limit window
-    }
-    
-    if (requestsCount > 3) {
-      throw new Error('TOO_MANY_REQUESTS: Exceeded maximum verification limit of 3 attempts per 15 minutes.');
-    }
-
-    const plainOtp = this.generateNumericOtp();
-    const otpHash = this.hashOtp(plainOtp);
-    const requestId = `req_${crypto.randomBytes(12).toString('hex')}`;
-
-    // Store state in Redis with a 10-minute TTL (600 seconds)
-    const state: OtpState = {
-      phoneNumber,
-      email,
-      otpHash,
-      attemptsLeft: 3,
-      smsDispatchedAt: Date.now(),
-    };
-
-    await redis.setex(`otp:${requestId}`, 600, JSON.stringify(state));
-
-    // Dispatch primary SMS using StartMessaging DLT-free OTP API
-    const smsResponse = await fetch(`${BASE_URL}/otp/send`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': API_KEY,
-      },
-      body: JSON.stringify({
-        phoneNumber,
-        variables: { otp: plainOtp },
-      }),
-    });
-
-    if (!smsResponse.ok) {
-      // If primary SMS gateway fails synchronously, trigger email immediately
-      console.warn(`[SMS Gateway Error] Primary SMS dispatch failed for ${userId}. Triggering instant email fallback.`);
-      await this.dispatchEmailFallback(requestId, state, plainOtp);
-      return { requestId, primaryChannel: 'email_fallback', fallbackTriggered: true };
-    }
-
-    // 201: { data: { otpRequestId, messageId, status: 'queued' } }
-    // We verify locally (one code across both channels), so keep messageId for status polling.
-    const smsResult = await smsResponse.json();
-    state.smsMessageId = smsResult.data.messageId;
-    await redis.setex(`otp:${requestId}`, 600, JSON.stringify(state));
-
-    return { requestId, primaryChannel: 'sms', fallbackTriggered: false };
-  }
-
-  /**
-   * Triggers Secondary Email Fallback using the existing active OTP token
-   */
-  static async triggerEmailFallback(requestId: string, plainOtpForTesting?: string) {
-    const rawState = await redis.get(`otp:${requestId}`);
-    if (!rawState) {
-      throw new Error('INVALID_REQUEST: OTP request expired or non-existent.');
-    }
-
-    const state: OtpState = JSON.parse(rawState);
-
-    // Prevent duplicate email dispatches within 30 seconds
-    if (state.emailDispatchedAt && Date.now() - state.emailDispatchedAt < 30000) {
-      return { success: true, message: 'Email fallback already dispatched recently.' };
-    }
-
-    // In production, fetch or recover plain OTP securely, or dispatch pre-computed template
-    // For architectural demonstration, we construct the failover dispatch payload
-    await mailTransporter.sendMail({
-      from: `"PayVault Security" <${process.env.SMTP_FROM}>`,
-      to: state.email,
-      subject: `Your PayVault Verification Code (Email Fallback)`,
-      html: `
-        <div style="font-family: Arial, sans-serif; padding: 20px; color: #333;">
-          <h2>Security Verification Code</h2>
-          <p>You requested a login verification code for PayVault. Due to temporary SMS network latency, we delivered your code via email.</p>
-          <div style="background: #f4f6f8; padding: 16px; border-radius: 8px; font-size: 28px; font-weight: bold; letter-spacing: 4px; text-align: center; color: #0052cc;">
-            ${plainOtpForTesting || '******'}
-          </div>
-          <p style="margin-top: 16px; font-size: 13px; color: #666;">This code is valid for 10 minutes. Do not share this code with anyone.</p>
-        </div>
-      `,
-    });
-
-    state.emailDispatchedAt = Date.now();
-    const ttl = await redis.ttl(`otp:${requestId}`);
-    await redis.setex(`otp:${requestId}`, Math.max(ttl, 60), JSON.stringify(state));
-
-    return { success: true, channel: 'email' };
-  }
-
-  /**
-   * Internal helper for direct fallback dispatch
-   */
-  private static async dispatchEmailFallback(requestId: string, state: OtpState, plainOtp: string) {
-    await mailTransporter.sendMail({
-      from: `"PayVault Security" <${process.env.SMTP_FROM}>`,
-      to: state.email,
-      subject: `Your PayVault Verification Code`,
-      html: `<p>Your verification code is: <strong>${plainOtp}</strong></p>`,
-    });
-
-    state.emailDispatchedAt = Date.now();
-    await redis.setex(`otp:${requestId}`, 600, JSON.stringify(state));
-  }
-
-  /**
-   * Verifies the user-submitted OTP atomically
-   */
-  static async verifyOtp(requestId: string, inputOtp: string): Promise<boolean> {
-    const redisKey = `otp:${requestId}`;
-    const rawState = await redis.get(redisKey);
-
-    if (!rawState) {
-      throw new Error('EXPIRED_OTP: Verification session has expired.');
-    }
-
-    const state: OtpState = JSON.parse(rawState);
-
-    if (state.attemptsLeft <= 0) {
-      await redis.del(redisKey);
-      throw new Error('MAX_ATTEMPTS_EXCEEDED: Session terminated due to multiple invalid entries.');
-    }
-
-    const inputHash = this.hashOtp(inputOtp);
-    const isMatch = crypto.timingSafeEqual(Buffer.from(inputHash), Buffer.from(state.otpHash));
-
-    if (!isMatch) {
-      state.attemptsLeft -= 1;
-      if (state.attemptsLeft <= 0) {
-        await redis.del(redisKey);
-        throw new Error('MAX_ATTEMPTS_EXCEEDED: Verification failed.');
-      } else {
-        const ttl = await redis.ttl(redisKey);
-        await redis.setex(redisKey, Math.max(ttl, 10), JSON.stringify(state));
-        throw new Error(`INVALID_OTP: Incorrect code. ${state.attemptsLeft} attempt(s) remaining.`);
-      }
-    }
-
-    // Success: Delete OTP state to prevent token reuse attacks
-    await redis.del(redisKey);
-    return true;
-  }
+  logins.delete(loginId); // single use
+  return login.account;
 }
 ```
 
-### Step 3: Express API Route Controllers
+The parts that carry the rules:
 
-Now expose the endpoints for dispatching, fallback triggering, and verification:
+- **`canFallBack()` is the first two rows of the table.** A refused or unreachable send moves to email. A bad number and the per-number cap do not, and `startLogin()` gives the send slot back because nothing was sent.
+- **`sendEmailCode()` switches the channel only after the mail server has accepted the message.** If SMTP is down, the login stays on SMS and the caller gets an error.
+- **`loginStatus()` polls only while the answer can still change.** Once the status is `delivered` or `failed`, or the login is on email, it makes no API call. On `failed` it reads `failureReason` for your log and sends the email without asking.
+- **`verifyLogin()` runs one check, chosen by `channel`.** On SMS it calls `POST /otp/verify` and compares `data.phoneNumber` with the account's number. On email it compares HMACs with `timingSafeEqual`. Either way a wrong code raises the same counter.
+- **The SMS send carries one `X-Idempotency-Key`, reused on the retry,** so a timeout cannot text the user twice. No `variables` are sent, which is what makes the platform generate the code.
 
-```typescript
-import express, { Request, Response } from 'express';
-import { OtpFallbackEngine } from './auth-service';
+Every field and error code used here is in the [SMS OTP API reference](/docs/sms/send-sms).
+
+## Step 2: expose four routes
+
+The routes are thin: they find the account, keep the login id in a cookie and turn errors into status codes. Save this as `server.mjs`.
+
+```javascript
+// server.mjs: the four routes. Start with: node --env-file=.env server.mjs
+import express from 'express';
+import { LoginError, loginStatus, startLogin, switchToEmail, verifyLogin } from './otp-login.mjs';
+
+// Stand-in for your user table: accounts that already have a verified email address.
+const accounts = new Map([
+  ['+919876543210', { id: 'u_1', phoneNumber: '+919876543210', email: 'user@example.com' }],
+]);
+// Tests add more accounts through DEMO_ACCOUNTS, a JSON array of the same shape.
+for (const a of JSON.parse(process.env.DEMO_ACCOUNTS ?? '[]')) accounts.set(a.phoneNumber, a);
+
+const STATUS = {
+  INVALID_PHONE: 400, UNKNOWN_ACCOUNT: 400, INVALID_INPUT: 400, NO_PENDING_LOGIN: 400,
+  OTP_INVALID: 400, OTP_ATTEMPTS_EXCEEDED: 400, OTP_ALREADY_VERIFIED: 409, OTP_EXPIRED: 410,
+  TOO_EARLY: 425, TOO_MANY_CODES: 429, TRY_AGAIN: 503,
+};
+
+const sessionOf = (req) => /(?:^|;\s*)login_sid=([0-9a-f-]{36})/.exec(req.headers.cookie ?? '')?.[1] ?? '';
+const maskEmail = (email) => email.replace(/^(.).*(@.*)$/, '$1***$2');
 
 const app = express();
 app.use(express.json());
 
-// 1. Primary Request Endpoint (Dispatches SMS)
-app.post('/api/auth/send-otp', async (req: Request, res: Response) => {
-  try {
-    const { userId, phoneNumber, email } = req.body;
-    if (!phoneNumber || !email) {
-      return res.status(400).json({ error: 'Phone number and email are required.' });
-    }
+app.post('/auth/otp/start', async (req, res) => {
+  const phoneNumber = `+91${String(req.body?.phone ?? '')}`;
+  if (!/^\+91[6-9]\d{9}$/.test(phoneNumber)) throw new LoginError('INVALID_PHONE');
+  const account = accounts.get(phoneNumber);
+  if (!account) throw new LoginError('UNKNOWN_ACCOUNT');
 
-    const result = await OtpFallbackEngine.requestOtp(userId || phoneNumber, phoneNumber, email);
-    return res.status(200).json({
-      success: true,
-      requestId: result.requestId,
-      primaryChannel: result.primaryChannel,
-      fallbackTriggered: result.fallbackTriggered,
-      message: result.fallbackTriggered 
-        ? 'SMS route unavailable; OTP sent via email.' 
-        : 'SMS OTP dispatched successfully.',
-    });
-  } catch (error: any) {
-    return res.status(429).json({ error: error.message });
-  }
+  const { loginId, channel } = await startLogin(account);
+  res.cookie('login_sid', loginId, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: process.env.NODE_ENV === 'production',
+    maxAge: 15 * 60_000,
+  });
+  res.json({ channel, email: channel === 'email' ? maskEmail(account.email) : undefined });
 });
 
-// 2. Fallback Trigger Endpoint (Dispatches Email if SMS Delayed)
-app.post('/api/auth/trigger-fallback', async (req: Request, res: Response) => {
-  try {
-    const { requestId, plainOtp } = req.body; // plainOtp passed in development testing
-    if (!requestId) {
-      return res.status(400).json({ error: 'Request ID is required.' });
-    }
-
-    const result = await OtpFallbackEngine.triggerEmailFallback(requestId, plainOtp);
-    return res.status(200).json(result);
-  } catch (error: any) {
-    return res.status(400).json({ error: error.message });
-  }
+app.get('/auth/otp/status', async (req, res) => {
+  res.json(await loginStatus(sessionOf(req)));
 });
 
-// 3. Single Verification Endpoint
-app.post('/api/auth/verify-otp', async (req: Request, res: Response) => {
-  try {
-    const { requestId, otp } = req.body;
-    if (!requestId || !otp) {
-      return res.status(400).json({ error: 'Request ID and OTP code are required.' });
-    }
-
-    const isValid = await OtpFallbackEngine.verifyOtp(requestId, otp);
-    return res.status(200).json({ success: true, verified: isValid, message: 'Authentication successful.' });
-  } catch (error: any) {
-    return res.status(400).json({ success: false, error: error.message });
-  }
+app.post('/auth/otp/email', async (req, res) => {
+  res.json(await switchToEmail(sessionOf(req)));
 });
 
-app.listen(3000, () => console.log('Authentication Fallback Engine listening on port 3000'));
+app.post('/auth/otp/verify', async (req, res) => {
+  const code = String(req.body?.code ?? '');
+  if (!/^\d{6}$/.test(code)) throw new LoginError('INVALID_INPUT');
+  const account = await verifyLogin(sessionOf(req), code);
+  // The login is proven. Create your real session for account.id here.
+  res.json({ verified: true });
+});
+
+// Express 5 passes a rejected async handler to this error handler.
+app.use((err, req, res, next) => {
+  if (err instanceof LoginError) {
+    return res.status(STATUS[err.code] ?? 503).json({ error: err.code, ...err.extra });
+  }
+  console.error(err); // SMTP down, a bug: never show the detail to the user
+  return res.status(503).json({ error: 'OTP_UNAVAILABLE' });
+});
+
+const port = Number(process.env.PORT ?? 3002);
+app.listen(port, () => console.log(`OTP login on http://localhost:${port}`));
 ```
 
----
+The client's part is small. After `start` it shows the code field. While that screen is open it calls `GET /auth/otp/status` every 5 seconds, and stops when `channel` becomes `email`, when `smsStatus` is `delivered`, or after 60 seconds. When `canEmail` is true it shows the "Email me a code" button, which posts to `/auth/otp/email`. When `channel` is `email` it says so, with the masked address from `start`, and tells the user that the SMS code no longer works.
 
-## Preventing Channel Gaming, Bot Attacks & Security Traps
+Polling has a budget. All endpoints together allow 1,200 requests a minute per IP. A waiting user who is polled every 5 seconds costs 12 requests a minute, so 100 users waiting at once would use the whole allowance: 100 × 12 = 1,200. Stopping at the first final status is what keeps the real number far below that. [Polling vs webhooks for OTP delivery status](/blog/otp-delivery-status-polling-vs-webhooks) has the fuller arithmetic.
 
-Expanding your verification surface to include two distinct delivery channels increases operational resilience, but it also creates potential attack vectors if security controls are not strictly enforced.
+`UNKNOWN_ACCOUNT` tells a caller whether a number is registered. That keeps the sample short; decide whether your product should answer the same way for known and unknown numbers.
 
-```
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                              Security Control Layers                                   │
-├───────────────────┬───────────────────┬───────────────────┬────────────────────────────┤
-│ Cross-Channel     │ Constant-Time     │ Token Hashing     │ Sender Domain Alignment    │
-│ Rate Limiter      │ Comparison        │ Storage           │ SPF / DKIM / DMARC         │
-│ Prevents API spam │ Prevents timing   │ Prevents memory   │ Prevents email phishing    │
-│ across SMS & Mail │ side-channel leaks│ dump exposure     │ and spoofing               │
-└───────────────────┴───────────────────┴───────────────────┴────────────────────────────┘
-```
+## Run it and check the result
 
-### 1. Cross-Channel Rate Limiting
+Start the server with `node --env-file=.env server.mjs`, then walk through one login with `curl`. The `-c` and `-b` flags keep the cookie between calls.
 
-Attackers automated script bots frequently attempt to trigger high volumes of SMS and Email dispatches to inflate API costs (SMS pumping fraud) or harass target users.
+```bash
+curl -s -c jar -X POST http://localhost:3002/auth/otp/start \
+  -H "Content-Type: application/json" -d '{"phone": "9876543210"}'
+# {"channel":"sms"}
 
-Enforce a unified rate limit across both channels using a single Redis counter keyed to the user ID and client IP address. Restrict total combined dispatch requests to 3 per 15-minute window. If a user triggers 1 SMS and 1 Email fallback, they have consumed 2 of their 3 allotted slots.
+curl -s -b jar http://localhost:3002/auth/otp/status
+# {"channel":"sms","smsStatus":"delivered","canEmail":false}
 
-### 2. Hash Storage and Constant-Time Comparison
-
-Never store plain 6-digit OTPs in Redis or application logs. If your cache instance is compromised or logged to stdout, plaintext tokens allow attackers to bypass login screens.
-
-Always store SHA-256 hashes generated with an application salt. When validating submitted tokens, use Node.js's native `crypto.timingSafeEqual()` function instead of standard equality operators (`===`). Standard string comparisons exit early on the first mismatched character, exposing your system to microsecond-level timing side-channel attacks.
-
-### 3. Email Authentication & Deliverability Protection
-
-Email fallback is only effective if messages land reliably in the user's primary inbox rather than their spam folder. When setting up your fallback SMTP provider:
-
-* **SPF (Sender Policy Framework):** Ensure your DNS includes your transactional email provider's include mechanisms (e.g., `v=spf1 include:sendgrid.net ~all`).
-* **DKIM (DomainKeys Identified Mail):** Sign outgoing email headers using 2048-bit DKIM keys tied to your root domain.
-* **DMARC Alignment:** Maintain a valid DMARC policy (`p=quarantine` or `p=reject`) to prevent bad actors from spoofing your transactional security alerts.
-
-### 4. Compliance with RBI & DPDP Act Standards
-
-For financial applications operating in India, the [Reserve Bank of India (RBI)](https://rbi.org.in) enforces strict Additional Factor of Authentication (AFA) guidelines for electronic transactions. Ensure that your email fallback template explicitly specifies the transaction context (e.g., "Verification code for logging into PayVault") and timestamp.
-
-Under India's Digital Personal Data Protection (DPDP) Act, authentication logs must maintain anonymized audit trails. Log event timestamps, request IDs, and delivery channel statuses without storing raw phone numbers, email addresses, or unhashed OTP values in plain text.
-
----
-
-## Cost & Performance Trade-Offs: SMS vs. Email Fallback
-
-A common concern among CTOs and engineering leads is whether maintaining a secondary email fallback pipeline increases monthly infrastructure costs. In practice, because email dispatches incur negligible unit costs (~₹0.015 per email via enterprise SMTP) compared to SMS (~₹0.25 per SMS via [StartMessaging pricing](/pricing)), adding email fallback actually reduces overall authentication overhead by preventing wasted SMS resend loops.
-
-### Monthly Financial Comparison for 100,000 Active Verifications
-
-Let's compare the operational costs of a single-channel SMS architecture vs. a multi-channel SMS + Email fallback architecture for an Indian application processing 100,000 monthly verification flows:
-
-| Scenario Model | Primary SMS Dispatches | Secondary Email Dispatches | Wasted SMS Resends | Estimated Monthly Spend |
-|---|---|---|---|---|
-| **Single-Channel SMS Only** (5% network drop rate leads to 3x resend attempts) | 110,000 SMS | 0 Emails | 10,000 extra SMS | **₹27,500** |
-| **Multi-Channel SMS + Email Fallback** (5% network drop triggers cheap email) | 100,000 SMS | 5,000 Emails | 0 extra SMS | **₹25,075** |
-| **Net Operational Difference** | **-9.1% SMS volume** | **+5,000 Emails** | **Zero wasted resends** | **Saves ₹2,425 / month** |
-
-### Fallback Timer Matrix: Finding the SLA Sweet Spot
-
-Selecting the correct fallback delay window is critical. Setting the timer too short triggers unnecessary email dispatches while the SMS is still in flight; setting it too long causes user drop-off.
-
-```
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                              Fallback Timer SLA Matrix                                 │
-├───────────────────┬──────────────────┬──────────────────────┬──────────────────────────┤
-│ Timer Delay       │ User Experience  │ Unnecessary Emails   │ Recommended Use Case     │
-├───────────────────┼──────────────────┼──────────────────────┼──────────────────────────┤
-│ 15 Seconds        │ Very fast        │ High (~18% overlap)  │ High-tier Fintech / COD  │
-│ 30 Seconds (Ideal)│ Optimal balance  │ Low (~2% overlap)    │ General SaaS, E-Commerce │
-│ 60 Seconds        │ Sluggish         │ Zero overlap         │ Low-priority updates     │
-└───────────────────┴──────────────────┴──────────────────────┴──────────────────────────┘
+curl -s -b jar -X POST http://localhost:3002/auth/otp/verify \
+  -H "Content-Type: application/json" -d '{"code": "000000"}'
+# {"error":"OTP_INVALID","attemptsLeft":2}
 ```
 
----
+Those three answers are from our run against the local stand-in described next, which reports `delivered` on the first check; with the real API the status starts at `sent` and moves to `delivered` or `failed`. For a number whose SMS failed, the same status call answered `{"channel":"email","smsStatus":"failed","canEmail":false}` and one email went out. For one stuck at `sent`, `POST /auth/otp/email` answered `{"error":"TOO_EARLY"}` before the wait and `{"channel":"email"}` after it.
+
+**What was checked.** On 25 December 2026, with Node.js 26.4.0, both files passed `node --check` and the server ran against two local stand-ins: a stub that answers in the shapes of the API reference, including `GET /messages/:id`, and an SMTP server that keeps mail in memory. A script drove these cases and compared every answer:
+
+1. A delivered SMS, a wrong code, the right code, and the same code again (refused).
+2. A send answered with `OTP_SEND_FAILED`: one email at once, the SMS code refused, the emailed code accepted.
+3. A status of `failed`: the switch happened on the next status call, and a second status call sent no second email.
+4. A message stuck at `sent`: `TOO_EARLY` before the wait, an email after it, and the late SMS code refused.
+5. Two wrong codes on SMS and one on email: the right code was then refused with `OTP_ATTEMPTS_EXCEEDED`.
+6. A fourth send inside 15 minutes: refused, from the same login and from a new one.
+7. The per-number cap and a bad number (no fallback), an empty wallet (fallback), and a `500` retried with the same idempotency key.
+
+A separate run with a shifted clock confirmed that the email code is refused after 10 minutes. The wait was set to 2 seconds for these runs through `EMAIL_AFTER_MS`. Nothing was sent to the live API or to a real mailbox. One branch was added after these runs and passed `node --check` only: a `409 IDEMPOTENCY_IN_PROGRESS` on the retry now answers `503 TRY_AGAIN` and keeps the send slot, where it used to answer `INVALID_PHONE`.
+
+### Problems you will hit
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| The SMS code still signs in after the email went out | Verification tries both channels | Let one `channel` field decide which check runs |
+| A user gets three more tries by switching channel | The counter lives with the code | Keep `attempts` on the login |
+| Users receive an email they did not ask for, then the SMS | The fallback fires on a timer alone | On a timer, only show the button; send automatically only on a refused send or a `failed` status |
+| The fallback email lands in spam | The sending domain is not authenticated | Set up SPF and DKIM, and DMARC above Gmail's 5,000-a-day line |
+| Logins work but the wallet has been empty for days | The fallback hides `INSUFFICIENT_BALANCE` from users | Alert on the "SMS route unavailable" log line and watch `GET /wallet/balance` |
+| The API answers `429` at busy times | Status polling runs for every user for ever | Poll every 5 seconds per waiting user, and stop at a final status or 60 seconds |
+| A phone number is marked verified by an emailed code | The fallback is used at sign-up | Use it for login only; a number is proven by SMS alone |
+
+When the status says `delivered` and users still report nothing, the cause is on the phone or the network, not in this code. Our guide to [debugging OTP delivery in India](/blog/otp-sms-delivery-failure-india-debugging-guide-2026) covers that side, and the post on [dual-SIM](/blog/esim-dual-sim-otp-not-delivered-india) handsets covers one common case.
+
+## What does the email fallback cost?
+
+Very little next to the SMS it replaces, because email is priced per thousand. Amazon SES lists $0.10 per 1,000 emails à la carte and $0.16 per 1,000 on its Essentials plan (`aws.amazon.com/ses/pricing`, read on 25 December 2026). At ₹92.8311 per US dollar, the FBIL reference rate for 24 December 2026, that is ₹0.009 to ₹0.015 an email.
+
+Say an app has 1,00,000 logins a month and 5% of them end on the email path. Both numbers are assumptions for the arithmetic.
+
+| Item | Arithmetic | Monthly cost |
+|---|---|---|
+| SMS OTPs, if every one is delivered | 1,00,000 × ₹0.25 | ₹25,000 |
+| Fallback emails, SES Essentials | 5,000 ÷ 1,000 × $0.16 = $0.80 | ₹74 |
+| Fallback emails, SES à la carte | 5,000 ÷ 1,000 × $0.10 = $0.50 | ₹46 |
+| The same 5,000 users sending one more SMS that is delivered | 5,000 × ₹0.25 | ₹1,250 |
+
+The SMS line is a ceiling: an OTP that fails is not charged, so the logins that fell back because of a `failed` status cost only the email. The only thing added to the ₹0.25 is Razorpay's gateway fee when you top up the wallet, as the [pricing](/pricing) page sets out. The real cost of the fallback is the mail domain you have to keep in good standing and the weaker channel you have accepted.
+
+## Going to production
+
+Before launch, move the state out of process memory and decide what an email login is allowed to do.
+
+- **Use Redis with a TTL for the two maps,** and make the read, compare and increment in `verifyLogin()` one atomic step, such as a Lua script. In one Node.js process the email check has no `await` between the read and the write; across several instances it needs the lock.
+- **Send the email from a queue** if your SMTP provider is slow, so the request does not wait on it. [Queue-based OTP delivery with BullMQ](/blog/queue-based-otp-delivery-bullmq-redis-india) shows the pattern.
+- **Record which channel proved each login.** A session that began with an emailed code can be asked for an SMS code again before a sensitive action. [OTP session management](/blog/otp-session-management-best-practices) covers what to issue after verification.
+- **Keep the email plain.** State the code, its 10-minute life and that it replaces the SMS code. Put no links in it, so a user learns that your sign-in mail never asks for a click.
+- **Plan for the API being unreachable from one region.** The retry and the email path cover a short outage; [multi-region failover](/blog/multi-region-failover-otp-api) is the next layer.
+- **Fit it into the whole flow.** The sessions, resend timer and lockouts around these calls are in our guide to a complete [OTP verification flow](/blog/otp-verification-flow), and the [Node.js](/blog/send-otp-nodejs) tutorial has the SMS-only version of this backend.
 
 ## Frequently Asked Questions
 
-**Q: Should the fallback email send the same 6-digit OTP code or generate a fresh OTP?**
+**Q: Should the fallback email carry the same code as the SMS or a new one?**
 
-A: Send the exact same 6-digit OTP code. Generating a second, distinct OTP code creates a race condition where users who receive both messages enter the first code and get an "Invalid OTP" error if the second code overwrote the Redis session. Maintaining a single token linked to the `requestId` guarantees single-use atomic validation regardless of which delivery channel arrives first.
+A: A new one. When the API generates the SMS code your backend never sees it, so it cannot be copied into an email, and keeping your own code in readable form just to resend it defeats hashing. Issue a fresh email code and stop accepting the SMS code, so only one code is valid at a time.
 
-**Q: How long should the application wait before triggering the email OTP fallback?**
+**Q: How long should I wait before offering the email fallback?**
 
-A: A 25 to 30-second delay is the optimal window for Indian consumer applications. Telecom data indicates that 94% of successful SMS dispatches in India arrive within 8 seconds. If an SMS has not arrived within 30 seconds, it is either stuck in a DLT scrubbing queue or undergoing carrier buffer delays, making email failover necessary to prevent session abandonment.
+A: Start at 30 seconds and adjust from your own data. Log the gap between `createdAt` and `deliveredAt` from `GET /messages/:id` and set the wait near the slow end of it. Switch without waiting only when the send is refused or the status is `failed`.
 
-**Q: How does TRAI DLT scrubbing affect multi-channel fallback timing in India?**
+**Q: Is an emailed OTP as secure as an SMS OTP?**
 
-A: TRAI DLT scrubbing applies strictly to telecommunication SMS channels, verifying Principal Entity IDs and registered template headers before transmission across carrier networks. Email dispatches bypass DLT scrubbing entirely. Because email delivery relies on standard SMTP pipelines rather than telecom ledgers, email fallback delivers near-instantaneous verification even when DLT scrubbing engines experience national peak congestion.
+A: No. NIST SP 800-63B says email "SHALL NOT be used for out-of-band authentication", because a mailbox can often be opened with a password alone and mail can be intercepted or rerouted. An emailed code also proves nothing about a phone number. Use it to keep existing users signing in, not as an equal second channel.
 
-**Q: Is email OTP compliant with RBI authentication guidelines for financial transactions in India?**
+**Q: Does StartMessaging send the fallback email or a voice call?**
 
-A: Yes. The Reserve Bank of India (RBI) mandates Additional Factor of Authentication (AFA) for digital payments and account logins, specifying dynamic, time-bound authentication factors. Email-delivered OTPs satisfy RBI AFA requirements provided the email template clearly states the merchant name, transaction amount (if applicable), and validity window, and the delivery infrastructure uses encrypted TLS connections.
+A: No. The SMS OTP API sends OTPs by SMS to Indian mobile numbers and reports delivery through `GET /messages/:id`; it has no delivery webhooks, no email and no voice calls. The email in this design goes through your own mail provider, and the decision to switch is made in your backend.
+
+**Q: Does the email fallback reset the three verification attempts?**
+
+A: It should not. Count wrong codes on the pending login, not on each code, so two wrong tries on the SMS code leave one try for the email code. NIST words the rule as: generating a new secret "SHALL NOT reset the failed authentication count".
 
 ---
 
-After migrating PayVault to this multi-channel SMS and email fallback architecture, Vikram watched his authentication deliverability jump to 99.94%. During the next peak festive sale, while competitor apps struggled with carrier queue congestion, PayVault’s automated failover smoothly routed delayed verifications via email within 30 seconds—keeping signup conversion rates high and support tickets at zero.
-
-Ready to build zero-downtime authentication for your app? [Sign up for StartMessaging](https://app.startmessaging.com/register) to access instant, DLT-free SMS OTP delivery at ₹0.25/OTP, or explore our [OTP API documentation](/otp-api) to integrate multi-channel failover in under 10 minutes.
+Start with the two automatic switches, a refused send and a `failed` status, then add the button once you know your own delivery times. To run it against the real API, [create a StartMessaging account](https://app.startmessaging.com/register).

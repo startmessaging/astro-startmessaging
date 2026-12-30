@@ -79,11 +79,13 @@ Always follow the translation hierarchy in the codebase:
 
 ## 6. Publishing, Scheduling and Deploys
 
-- **Every push to `main` deploys production** through Vercel's Git integration.
+- **Every push to `main` of `start-messaging/astro-startmessaging` deploys production** (since 2026-12-22). Cloudflare Workers Builds runs `npm run build:cloudflare` and deploys the `startmessaging-site` Worker (`wrangler.jsonc`), about 3 minutes in all; the result shows as a check on the commit. The old public repo, `startmessaging/astro-startmessaging`, still deploys to Vercel, but the domain no longer points there, so a push to it does not reach the site.
+- **The domain is attached in Cloudflare, not in the repo:** Workers routes send `startmessaging.com/*` to `startmessaging-site` and `www.startmessaging.com/*` to `startmessaging-www` (`cloudflare/www`). A redirect rule sends http to https.
+- **Rollback to Vercel:** in Cloudflare DNS, set the `startmessaging.com` A record (216.198.79.1) to "DNS only".
 - **`publishedAt` is the schedule.** A post dated in the future is left out of the build. It gets no page, no index or category card, and no feed, sitemap or `llms.txt` entry, and links to it from other posts render as plain text. Pages must load posts with `getPublishedPosts()` (`src/lib/blog.ts`), never `getCollection('blog')`. The logic lives in `src/lib/scheduled.mjs`.
 - **A post goes live at 09:00 IST on its date.** `isLive()` is evaluated when the build runs, so any build at or after that time includes the post.
-- **Daily rebuild:** Vercel Cron (`crons` in `vercel.json`) calls `/api/cron/publish` at 03:30 and 04:30 UTC (09:00 and 10:00 IST). The route (`src/pages/api/cron/publish.ts`) triggers a production build only when a held-back post has come due. It needs `CRON_SECRET` and `VERCEL_DEPLOY_HOOK` in the Vercel project environment.
-- **Backup:** `.github/workflows/publish-scheduled-posts.yml` checks every post that came due in the last 14 days and POSTs to the `VERCEL_DEPLOY_HOOK` repository secret if one still returns 404 on the live site. GitHub starts scheduled runs hours late, so it is not the primary trigger.
+- **Daily rebuild:** the cron in `cloudflare/worker.mjs` runs at 03:31, 04:31 and 06:31 UTC (09:01, 10:01 and 12:01 IST). It starts a build only when a held-back post has come due, through the deploy hook stored as the Worker secret `DEPLOY_HOOK_URL`. A failed run shows in the Worker's logs.
+- **Backup:** `.github/workflows/publish-scheduled-posts.yml` checks every post that came due in the last 14 days and, if one still returns 404 on the live site, pushes an empty commit to `main`, which starts a build. It needs no secret. GitHub starts scheduled runs hours late, so it is not the primary trigger.
 - **Manual deploy:** Actions → "Publish scheduled blog posts" → Run workflow with **force** ticked. This rebuilds even when every due post is already live.
 - **Set `updatedAt` equal to `publishedAt`** on a new post so IndexNow submits the URL on publish day.
 - **Previewing scheduled posts:** `astro dev` shows them. `SHOW_SCHEDULED=1 npm run build` includes them in a local build.

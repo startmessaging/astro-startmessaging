@@ -1,14 +1,14 @@
 ---
-title: "Voice OTP vs SMS OTP in India: When Each Makes Sense"
-description: "Voice OTP vs SMS OTP in India compared honestly. Covers accessibility, cost, TRAI routing, IVR UX, carrier fallback, and when each channel fits your stack."
+title: "Voice OTP vs SMS OTP in India (2027): When Each Makes Sense"
+description: "Voice OTP vs SMS OTP in India for 2027: a decision table, voice prices read on four vendors' own pages, what TRAI's rules ask of an OTP call, and what we sell."
 publishedAt: "2026-04-13"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: use-cases
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "voice otp india"
   - "voice otp vs sms otp india"
+  - "voice otp india"
   - "ivr otp verification india"
   - "otp phone call india"
   - "accessibility otp blind users india"
@@ -23,178 +23,166 @@ relatedSlugs:
   - "sms-otp-vs-email-magic-link-vs-totp"
   - "cnap-caller-name-display-voice-otp-india"
 featured: false
+summary: "For an Indian app, SMS is the first channel and voice OTP is a call the user asks for when no text arrives, it cannot be read, or the number is a landline. Printed voice prices run from ₹0.22 a call to about ₹4.60 a minute; an SMS OTP on our API is ₹0.25. We sell SMS OTP, not voice."
 ---
 
-You have already compared [SMS OTP to WhatsApp OTP](/blog/sms-otp-vs-whatsapp-otp) and [SMS to email magic links and authenticator apps](/blog/sms-otp-vs-email-magic-link-vs-totp). Voice OTP is the third axis in the Indian verification landscape: an automated call reads the OTP code aloud to the user. The user listens, types the code into your app, and verification completes. No SMS, no app installation, no data connection required — just a phone that can receive calls.
+In the voice OTP vs SMS OTP India decision, send the first code by SMS and add voice only as a call the user asks for: when no text arrives, when they cannot read it, or on a landline. A voice OTP costs ₹0.22 to ₹1.50 a call on rupee price pages; an SMS OTP on our API costs ₹0.25.
 
-Voice OTP solves different problems than WhatsApp or RCS. It reaches users without data packs or smartphone apps, it provides an accessibility path for users who cannot read SMS text, and it serves as a fallback when SMS delivery fails on specific carriers. But it also has real downsides: higher per-verification cost, IVR UX that many users find awkward, and abuse surface area that requires different rate-limiting strategies. This guide covers when voice OTP adds genuine value in India and when SMS OTP remains the better default.
+StartMessaging sells SMS OTP through the [OTP API](/otp-api) and no voice OTP or voice fallback, so the voice column below describes other vendors. This page has one job: the choice between the two channels. The definition is in [what voice OTP is](/blog/what-is-voice-otp), and TRAI's text clause by clause, the monthly cost arithmetic and the Node.js code are in the [voice OTP build guide](/blog/voice-otp-india-developer-guide-when-to-use-build-2026).
 
-## How Voice OTP Works Technically
+## Voice OTP vs SMS OTP at a Glance
 
-Voice OTP uses IVR (Interactive Voice Response) infrastructure to deliver the verification code. The flow is straightforward but involves more infrastructure components than SMS delivery.
+SMS wins on waiting for the user, on autofill and usually on price; voice wins on reaching people and lines that a text cannot serve.
 
-### The Verification Flow
+| | Voice OTP, from another vendor | SMS OTP on the StartMessaging API |
+|---|---|---|
+| How the code arrives | A call reads it aloud | A text message |
+| What the user does | Answers, listens, types | Reads and types, or taps once on Android with the SMS User Consent API |
+| Waits for the user | No: the call must be answered when it rings | Yes: the text stays in the inbox |
+| Reaches | Any phone that takes a call, landlines included | Indian mobile numbers |
+| Printed price | ₹0.22 to ₹1.50 a call at rupee-priced vendors; $0.0496 a minute at Twilio | ₹0.25 per delivered OTP, flat |
+| Charged when | The call connects, at the vendors that say so | The operator confirms delivery |
+| TRAI category of a login code | Service call | Service message |
+| What you register | An advance declaration of automated calls to the operator | Nothing: one fixed message on our registered header, after a one-time KYC |
+| Status | The vendor's call status | Poll `GET /messages/:id`; there are no delivery webhooks |
+| Checking the code | Your backend | `POST /otp/verify`: 5 minutes, 3 tries, single use, free |
+| What the user sees | A calling number, with a name if the operator's record carries one | Our sender and a fixed text with no brand name |
+| Does StartMessaging sell it | No | Yes |
 
-1. **User triggers OTP request** in your app (login, signup, payment confirmation).
-2. **Your backend generates the OTP code** and stores it with an expiry — identical to SMS OTP generation.
-3. **Your backend calls the voice OTP API**, passing the phone number and the OTP code.
-4. **The voice provider places an outbound call** to the user's phone number. The call is placed through PSTN (Public Switched Telephone Network), not VoIP.
-5. **When the user answers**, an automated voice reads the code aloud. Typically: "Your verification code is 4-7-2-8-5-1. I repeat, your verification code is 4-7-2-8-5-1."
-6. **The user types the code** into your app and submits it for verification.
-7. **Your backend validates the code** against the stored value — identical to SMS OTP verification.
+## How This Comparison Was Done
 
-The key difference from SMS is step 5: the user must answer the call, listen to the entire message, and remember or transcribe the code. This is a manual, synchronous process — unlike SMS, where the code arrives asynchronously and can be read (or autofilled) at the user's pace.
+Voice prices were read on each vendor's own price page on 25 December 2026, TRAI's rules in TRAI's own documents on 24 December 2026, and the SMS column in our API documentation. Dollar prices are converted at ₹92.8311 per US dollar, the FBIL reference rate shown on rbi.org.in for 24 December 2026.
 
-### Call Completion vs SMS Delivery
+We do not place voice calls, so this post carries no answer rate, delivery rate or user-preference figure.
 
-Voice OTP delivery depends on call completion — the user must answer the phone. If the call goes to voicemail, is declined, or rings without answer, the OTP is not delivered. SMS delivery depends on the carrier's message centre accepting the message, which happens regardless of whether the user is actively looking at their phone. Caller name display (CNAP) narrows the answer-rate gap from November 2026; details in the [CNAP guide](/blog/cnap-caller-name-display-voice-otp-india).
+## Voice OTP: Best For, Price, Strengths and Weaknesses
 
-This distinction matters for your architecture. With SMS OTP, you get a delivery receipt confirming the carrier accepted the message. With voice OTP, you get call status — answered, not answered, busy, or failed. Only the "answered" status means the user potentially heard the code. "Not answered" or "busy" requires a retry or fallback to SMS.
+Voice OTP is best as the second channel, for the logins a text cannot complete. The same [one-time password](/blog/what-is-otp) is read out by a recorded or text-to-speech voice when the user answers.
 
-## When Voice OTP Adds Real Value in India
+**Best for:** a user who says the SMS did not arrive, a user who cannot read a text, and a landline number.
 
-Voice OTP is not a replacement for SMS OTP — it is a complement that solves specific problems SMS cannot address. In India, these scenarios justify adding voice OTP to your verification stack.
+**Price.** One code on each vendor's printed price, set against a ₹0.25 SMS OTP:
 
-### Accessibility for Visually Impaired Users
-
-India has approximately 8 million visually impaired users who may struggle to read SMS text on small screens, even with accessibility features enabled. Voice OTP provides an audio delivery channel that does not depend on screen reading capability. For products that serve diverse user demographics — government services, banking applications, healthcare platforms — voice OTP is an accessibility requirement, not an optional feature.
-
-However, voice OTP accessibility is not perfect. The IVR voice quality varies by provider, the speech rate may be too fast for some users, and background noise can make codes difficult to hear. If accessibility is your primary motivation, test the voice OTP experience with actual visually impaired users — do not assume that "code read aloud" automatically means "accessible."
-
-### SMS Delivery Failures on Specific Carriers
-
-Some Indian carriers have consistently lower SMS delivery rates in specific circles. BSNL in particular shows 85–93% SMS delivery rates compared to 95–98% on Jio and Airtel (see our [OTP delivery rate benchmarks](/blog/otp-delivery-rates-india)). For users on carriers with poor SMS delivery, voice OTP provides an alternative delivery channel that uses PSTN infrastructure instead of the SMS gateway.
-
-The pattern works well as an automatic fallback: attempt SMS delivery first, and if the delivery callback shows failure or the user explicitly taps "Didn't receive SMS? Call me instead," trigger a voice OTP to the same number with the same code. This two-channel approach improves your overall verification success rate without changing the user's default experience.
-
-### Feature Phone Users Without Data
-
-India still has roughly 15% of mobile users on feature phones. These devices can receive SMS and phone calls but cannot install apps or use data-based verification channels. For products targeting tier-3 cities, rural markets, or government inclusion programmes, voice OTP reaches a segment that WhatsApp OTP and RCS cannot serve.
-
-Feature phones also have smaller screens that make reading SMS text challenging for older users. A phone call with a clearly spoken code is often a better experience for this demographic than a tiny SMS on a basic phone screen.
-
-### Regulatory Requirements in Specific Industries
-
-Some Indian regulatory frameworks expect voice confirmation for specific high-risk transactions. While RBI does not mandate voice OTP specifically, certain banking and insurance workflows use IVR-based verification as an additional authentication factor. If your compliance team requires a voice-based verification option, voice OTP fulfils that requirement without building custom IVR infrastructure.
-
-## Voice OTP Downsides: The Honest Assessment
-
-Voice OTP has genuine limitations that make it unsuitable as a primary verification channel for most Indian applications.
-
-### Cost: 3x to 8x More Expensive Than SMS
-
-Voice OTP costs ₹0.30–0.80 per call, depending on call duration, provider, and whether the call connects. Compare this to SMS OTP at ₹0.12–0.25 per message. At scale, the cost difference is significant:
-
-| Monthly volume | SMS OTP cost (₹0.25/msg) | Voice OTP cost (₹0.50/call) | Difference |
+| Channel and vendor | Printed price | One code, as billed | Against ₹0.25 |
 |---|---|---|---|
-| 10,000 verifications | ₹2,500 | ₹5,000 | 2x more expensive |
-| 50,000 verifications | ₹12,500 | ₹25,000 | 2x more expensive |
-| 1,00,000 verifications | ₹25,000 | ₹50,000 | 2x more expensive |
+| SMS OTP, StartMessaging | ₹0.25 per delivered OTP | ₹0.25 | 1× |
+| Voice OTP, 2Factor | ₹0.35, ₹0.28 or ₹0.22 a call by plan; connected calls only; 18% GST extra | ₹0.413 on Starter, ₹0.2596 on Enterprise | 1.65× and 1.04× |
+| Voice call, Plivo | ₹0.38 a minute; "Pulse is 30 seconds"; number rental ₹200 a month | ₹0.38 for two pulses, ₹0.19 for one | 1.52× and 0.76× |
+| Voice OTP, Edesy | ₹1.50 per answered minute; one-minute minimum; 18% GST extra | ₹1.77 | 7.08× |
+| Voice call, Twilio | $0.0496 a minute to Indian mobiles | ₹4.6044 for one minute | 18.4× |
+| Voice through Twilio Verify | The call plus $0.05 per successful verification | ₹9.2460 | 37× |
 
-These numbers assume every call connects and the user enters the code correctly. In practice, voice OTP has lower first-attempt success rates than SMS OTP (users mishear codes, calls go unanswered, IVR timing issues), which means you need more attempts per successful verification — further increasing the cost gap.
+The pages are `https://2factor.in/v4/pricing.html`, `https://www.plivo.com/voice/pricing/in/`, `https://www.edesy.in/voice-otp/pricing`, `https://www.twilio.com/en-us/voice/pricing/in` and `https://www.twilio.com/en-us/verify/pricing`. Plivo's page does not say whether tax is added, and the ₹0.19 is our reading of its 30-second pulse.
 
-### User Experience: IVR Is Not Natural
+Two rows cut against the usual claim that voice always costs several times an SMS. A short call at Plivo's rate, or 2Factor's Enterprise price, lands near or below ₹0.25. And at Twilio the order flips: its SMS to India lists at $0.0832 a segment (`https://www.twilio.com/en-us/sms/pricing/in`, read on 24 December 2026), which is ₹7.72 and more than a minute of its voice. On 2Factor's page, the one that lists both channels side by side, an OTP SMS is ₹0.17, ₹0.14 or ₹0.12 and a voice OTP about twice that.
 
-Most Indian users under 35 have grown up with text-based OTP. Being called by an automated voice and asked to listen and transcribe a 6-digit code feels awkward and outdated. User research consistently shows that SMS OTP is perceived as faster and more convenient than voice OTP, even when the actual delivery time is similar.
+**Strengths:**
 
-Specific IVR UX problems:
+- It works on any phone that can take a call, with no data and no reading.
+- It travels over the voice network, so a delayed text does not hold it up.
+- At the vendors that say so, an unanswered call is not charged.
 
-- **Digit confusion.** The number "15" spoken as "one-five" can be heard as "five" if the first digit is clipped. Repeating the code twice (standard practice) helps but adds call duration.
-- **Background noise.** Users in noisy environments (commute, office, street) may not hear the code clearly. SMS has no ambient noise dependency.
-- **Call anxiety.** Some users do not answer calls from unknown numbers, particularly after the rise of spam calling in India. Your voice OTP call may be declined before the IVR can speak.
-- **No autofill.** SMS Retriever API on Android enables zero-touch OTP autofill. Voice OTP has no equivalent — the user must always manually listen and type.
+**Weaknesses:**
 
-### Abuse Surface: Different Attack Vector
+- The user must answer at that moment. A missed call delivers nothing.
+- Nothing can autofill a spoken code, and digits are easy to mishear in a noisy place.
+- A ringing phone is easy to abuse, so call limits have to be stricter than SMS limits.
+- A forwarded call reads the code to another phone.
 
-Attackers can target voice OTP flows differently than SMS. A common attack is "OTP bombing" — triggering thousands of voice OTP calls to a target number to harass the user or overwhelm their phone. Voice calls are more disruptive than SMS because the phone rings audibly. Rate limits and fraud detection must cover the voice channel independently of SMS.
+### What TRAI's rules ask of an OTP call
 
-Never expose an unlimited "Call me instead" button. Implement strict rate limits: maximum 2–3 voice OTP attempts per phone number per hour, with escalating cooldowns. After the voice OTP limit is reached, force the user to wait or contact support.
+> This is informational content, not legal advice. Consult a lawyer for your specific situation.
 
-## Architecture: SMS Primary, Voice Fallback
+TRAI's commercial communication regulations cover calls as well as texts. Three points decide what a voice vendor must do for you:
 
-The most cost-effective and user-friendly architecture uses SMS as the primary OTP channel and voice as an explicit fallback that the user can request.
+- **A login code by call is a service call.** Regulation 2(bh)(i), as substituted by the [Third Amendment](https://www.trai.gov.in/sites/default/files/2026-09/Regulation_18092026.pdf) of 18 September 2026, includes "OTPs for authentication, such as app login, password reset, two-factor authentication" in service messages and service calls, which "do not require Explicit Consent". A subscriber's `BLOCK PROMO` preference blocks promotional communication only.
+- **An automated call is declared in advance.** Regulation 4 has every sender declare application-to-person calls to the originating operator beforehand, with the calling-number ranges; a call made without the declaration "shall be treated as Unsolicited commercial communication". On our count from the notification date it applies from about 17 November 2026.
+- **The per-minute charge has no start date.** Regulation 35A would let operators charge each other up to ₹0.05 per minute on such calls, but the [Fourth Amendment](https://www.trai.gov.in/sites/default/files/2026-11/Regulation_TCCCPR_04112026.pdf) of 4 November 2026 left its start to a date TRAI has yet to appoint.
 
-```javascript
-async function sendOtpWithVoiceFallback(phoneNumber, otpCode, attempt = 1) {
-  if (attempt <= 2) {
-    // Primary: SMS OTP via StartMessaging
-    const smsResult = await fetch('https://api.startmessaging.com/otp/send', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': process.env.STARTMESSAGING_API_KEY,
-      },
-      body: JSON.stringify({
-        phoneNumber,
-        templateId: 'YOUR_TEMPLATE_ID',
-        variables: { otp: otpCode, appName: 'YourApp' },
-      }),
-    });
+Older versions of this post said a voice OTP sits outside DLT. The regulation text does not say that: the declaration above is recorded on the DLT platform. The build guide has the full reading, and what caller name display changes is in [CNAP and voice OTP](/blog/cnap-caller-name-display-voice-otp-india).
 
-    if (smsResult.ok) {
-      return { channel: 'sms', attempt, status: 'sent' };
-    }
-  }
+## SMS OTP: Best For, Price, Strengths and Weaknesses
 
-  // Fallback: Voice OTP after 2 failed SMS attempts.
-  // StartMessaging does not offer voice OTP: sendVoiceOtp wraps a separate voice provider.
-  if (attempt <= 4) {
-    const voiceResult = await sendVoiceOtp({
-      to: phoneNumber,
-      code: otpCode,
-      language: 'en-IN', // or 'hi-IN' for Hindi
-      repeatCount: 2,
-    });
+SMS OTP is best as the default channel, because every mobile phone receives a text and the text waits until the user looks. On our API it is one request, `POST /otp/send`, and one fixed approved message.
 
-    return { channel: 'voice', attempt, status: voiceResult.status };
-  }
+**Best for:** the first attempt for every user on an Indian mobile number, and the only channel for most apps.
 
-  return { channel: 'none', attempt, status: 'max_attempts_reached' };
-}
-```
+**Price:** ₹0.25 per OTP, charged when the operator confirms delivery; a failed message is not charged. The only thing added is Razorpay's gateway fee when you top up: 2% plus GST on that fee.
 
-The fallback order matters: SMS first (cheaper, faster, user-preferred), voice second (more expensive but reaches users who did not receive SMS). Keep the same OTP code and expiry across both channels. Do not generate a new code when switching from SMS to voice — the user should enter the same code regardless of delivery channel.
+**Strengths:**
 
-### Language Considerations
+- The user reads it when ready, within the code's 5 minutes.
+- On Android the SMS User Consent API fills the code with one tap; the [OTP autofill guide](/blog/otp-autofill-android-ios-sms-retriever) covers iOS and the web.
+- `POST /otp/verify` checks the code for you, free, with 3 tries.
+- No DLT registration on your side: the header and the message are ours.
 
-Voice OTP in India should support at least English and Hindi IVR prompts. For products serving specific regions, consider adding regional language support (Tamil, Telugu, Bengali, Marathi, Gujarati). The language selection should match the user's app language preference, not be hardcoded to English. IVR in the user's preferred language measurably improves code comprehension and first-attempt success rates.
+**Weaknesses:**
 
-## Cost Optimisation: When Voice OTP Is Worth the Premium
+- The user has to be able to read it.
+- The text and sender are fixed, with no app or brand name.
+- Delivery depends on the operator; you learn the outcome by polling `GET /messages/:id`.
+- Indian mobile numbers only, and 3 OTPs to one number in 5 minutes.
 
-Voice OTP at ₹0.50 per call is 2x the cost of SMS OTP at ₹0.25 per message. This premium is justified only when the alternative is losing the user entirely.
+## Which Channel for Which Situation
 
-### Voice OTP Justifies Its Cost When
+Choose by what the user can do at that moment, not by a blanket rule for the app.
 
-- **The SMS delivery rate to a specific carrier or circle is below 85%.** If 15% of your SMS OTPs to BSNL users fail, those users cannot log in. A voice fallback at ₹0.50 per call is cheaper than losing 15% of your BSNL user base.
-- **Accessibility compliance is legally required.** Government services, banking applications, and healthcare platforms may need to demonstrate accessible verification options. The cost of non-compliance (legal penalties, audit failures) exceeds the cost of voice OTP calls.
-- **The user has high lifetime value.** For banking, insurance, or investment platforms where each verified user generates ₹500+ in annual revenue, a ₹0.50 voice OTP fallback is negligible compared to the cost of losing the user at verification.
+| Situation | Channel |
+|---|---|
+| First attempt, any user on a mobile number | SMS |
+| The message status is `failed`, or the user says nothing arrived after 30 seconds | Offer a voice call |
+| The user cannot read a text | Offer the call on the first screen |
+| The number is a landline | Voice only |
+| The user is in an app on a smartphone with WhatsApp | A WhatsApp authentication template is the other second channel; see [SMS OTP vs WhatsApp OTP](/blog/sms-otp-vs-whatsapp-otp) |
+| Frequent low-value checks | SMS only |
+| An Android app weighing a call that hangs up without speaking | That is flash call: see [flash call vs SMS OTP](/blog/flash-call-verification-india-vs-sms-otp-developer-review) |
 
-### Stick With SMS-Only When
+For choices beyond phone channels, see [SMS OTP vs email magic link vs TOTP](/blog/sms-otp-vs-email-magic-link-vs-totp).
 
-- **Your user base is urban, smartphone-heavy, under 35.** These users expect SMS OTP, tolerate it, and find voice calls annoying.
-- **Your verification volume exceeds 1,00,000 per month.** At high volumes, the 2x cost premium of voice OTP adds up quickly. Optimise SMS delivery first (better templates, multi-carrier routing) before adding voice as a channel.
-- **You do not have IVR infrastructure.** Building or integrating voice OTP requires a telephony provider, IVR scripting, call routing, and audio quality monitoring — infrastructure that SMS APIs do not need.
+## Where SMS OTP on Our API Loses
 
-For the SMS layer, [StartMessaging's OTP API](/otp-api) provides ₹0.25-per-message delivery with [no DLT registration required](/dlt-free-otp), built-in rate limiting, fraud detection, and multi-carrier failover. It is the reliable primary channel that your voice OTP fallback layers on top of. StartMessaging does not offer voice OTP, so the voice layer comes from a separate voice provider. [Sign up free](https://app.startmessaging.com/register) and test SMS delivery on your own numbers before deciding whether voice adds enough value for your user base.
+Our SMS OTP loses wherever a text is the wrong medium, and we have no second channel of our own to cover it.
+
+- **No voice.** We do not offer voice OTP, flash call or an automatic fallback. A call has to come from another vendor that your backend calls.
+- **Accessibility.** A user who cannot read the text, and has no screen reader to read it out, gets nothing from an SMS. A spoken code serves that user; test it with real users before you call it accessible.
+- **Landlines.** The SMS API accepts Indian mobile numbers only.
+- **Price at the edges.** A short call at Plivo's printed rate costs less than ₹0.25, and DLT-route SMS vendors print lower SMS prices than ours at volume.
+- **No brand in the message.** The approved text is the same for every customer.
+
+## How to Add a Voice Call Behind SMS
+
+Keep one code for both channels and let the user ask for the call. The order of work:
+
+1. Generate the code on your backend and send it to our API as `variables.otp`, so the voice vendor can be given the same digits.
+2. Show "Call me instead" after 30 seconds, or sooner when `GET /messages/:id` returns `failed`.
+3. Limit calls per code and per number, separately from SMS.
+4. Ask the voice vendor whether your calls are declared to the operator and which number series they leave from.
+5. Measure cost per verified login for each channel.
+
+The complete Node.js version of these steps, with the limits in Redis, is in the build guide linked above. If your users are inside a smartphone app, an authentication template on our [WhatsApp API](/whatsapp) is the alternative second channel: it runs on your own WhatsApp Business Account and Meta bills that message to you directly.
 
 ## Frequently Asked Questions
 
-**Q: Is voice OTP subject to TRAI DLT registration in India?**
+**Q: Is voice OTP more expensive than SMS OTP in India?**
 
-A: No. TRAI's DLT framework governs commercial SMS — messages sent through telecom operators' SMS infrastructure. Voice OTP is a telephone call, not an SMS message. It falls under a different regulatory domain (telephony) and does not require DLT entity registration, header registration, or template registration. This is one advantage of voice OTP over SMS — there is no template approval bottleneck.
+A: Usually, but not always. On price pages read on 25 December 2026 a voice OTP is ₹0.22 to ₹0.35 a connected call at 2Factor, ₹0.38 a minute at Plivo and ₹1.50 an answered minute at Edesy, before GST where the page says so. A delivered SMS OTP on the StartMessaging API is ₹0.25.
 
-**Q: What is the delivery rate for voice OTP in India compared to SMS?**
+**Q: Does a voice OTP need DLT registration?**
 
-A: Voice OTP "delivery" depends on call completion — the user must answer the phone. Answer rates vary between 60–85% depending on the time of day, the user's phone habits, and whether they answer unknown numbers. SMS delivery rates (carrier acceptance) are typically 95–98% on major operators. However, voice OTP has higher information transfer confidence — if the user answered the call, they almost certainly heard the code. SMS delivery confirmation only means the carrier accepted the message, not that the user read it.
+A: TRAI's regulations do not exempt it. An automated call must be declared to the originating operator in advance, with its calling-number ranges, and the operator records that on the DLT platform. An undeclared call is treated as unsolicited commercial communication. Ask your voice vendor what it declares and registers on your behalf.
 
-**Q: Can voice OTP be used for payment authentication under RBI guidelines?**
+**Q: Can a voice OTP be autofilled like an SMS OTP?**
 
-A: Yes. The RBI Authentication Mechanisms Directions, 2025 require two-factor authentication for digital payments, with at least one dynamic factor. A voice OTP code is dynamic (different for each transaction) and proves possession of the registered mobile device. Voice OTP satisfies the same "something you have" requirement as SMS OTP. However, SMS OTP has stronger regulatory precedent. Consult your compliance team before replacing SMS with voice for payment flows.
+A: No. Autofill reads a text message; nothing on Android or iOS reads a spoken code into an app. The user has to listen and type every time, which is one reason voice works better as a requested fallback than as the first attempt.
 
-**Q: How much does voice OTP cost compared to SMS OTP in India?**
+**Q: Does StartMessaging offer voice OTP?**
 
-A: Voice OTP costs ₹0.30–0.80 per call, with the wide range depending on call duration, whether the call connects, and your provider's pricing tier. SMS OTP costs ₹0.12–0.25 per message. StartMessaging's SMS OTP is priced at a flat ₹0.25 per OTP with no DLT registration required. Voice OTP is typically 2–4x more expensive per verification than SMS, making it cost-effective only as a fallback channel rather than a primary delivery method.
+A: No. StartMessaging sells SMS OTP for Indian mobile numbers at ₹0.25 per delivered OTP, and WhatsApp authentication templates through its WhatsApp API. It has no voice OTP, no flash call and no automatic fallback between channels, so a voice call comes from a separate vendor.
 
-**Q: Can I send voice OTP in Hindi or regional Indian languages?**
+**Q: Should voice OTP be the default channel for an Indian app?**
 
-A: Yes, most voice OTP providers support Hindi and several regional Indian languages (Tamil, Telugu, Kannada, Bengali, Marathi, Gujarati) for the IVR prompt. The language affects both the static prompt text ("Your verification code is...") and the digit pronunciation. Using the user's preferred language improves comprehension and reduces misheard codes. Configure the language based on the user's app language setting, not a hardcoded default.
+A: No, unless your users cannot read a text or are on landlines. A call has to be answered when it rings, cannot be autofilled and interrupts the user. Send an SMS first and let the user ask for a call.
+
+---
+
+App with users on mobile numbers who can read a text: SMS OTP alone is enough. App with users a text cannot reach: SMS first, with a voice call from another vendor behind it. For the SMS side, [create an account](https://app.startmessaging.com/register) and send with [no DLT registration](/dlt-free-otp).

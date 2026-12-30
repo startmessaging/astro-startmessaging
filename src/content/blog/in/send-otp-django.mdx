@@ -1,195 +1,811 @@
 ---
-title: "How to Send OTP in Django (Python) — DRF 2026 Guide"
-description: "Send and verify SMS OTPs from Django and Django REST Framework with the StartMessaging API: a service module, DRF views, serializers, rate limiting and tests."
+title: "Send OTP in Django: Phone Login with Django REST Framework"
+description: "Send OTP in Django and verify it with Django REST Framework: a requests client, send and verify views, throttles per IP and phone, and tests with no SMS sent."
 publishedAt: "2026-04-19"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "send otp django"
-  - "django sms otp api"
+  - "django otp verification"
+  - "django phone number otp login"
   - "django rest framework otp"
-  - "django phone verification"
-  - "otp api india python django"
-  - "startmessaging django"
   - "drf otp login"
+  - "django sms otp api"
+  - "django otp throttling"
   - "django otp without dlt"
-  - "django requests otp"
-  - "django sms otp tutorial"
+  - "otp api india python django"
 relatedSlugs:
   - "send-otp-python"
   - "send-otp-flask"
-  - "otp-rate-limiting-guide"
+  - "send-otp-fastapi"
+  - "send-otp-nodejs"
 featured: false
+summary: "A Django REST Framework API can add phone OTP login with two views and no OTP table, because StartMessaging generates, sends and checks the 6-digit code over plain HTTPS. This build targets Django 6.1 and DRF 3.18, ties each code to the login that asked for it, and tests everything with the HTTP call mocked."
 ---
 
+To send OTP in Django, call `POST /otp/send` on the [StartMessaging OTP API](/otp-api) with the user's +91 number, keep the returned `requestId` in the cache for 5 minutes under that login, then pass it with the typed code to `POST /otp/verify` and issue a token. The platform generates and checks the 6-digit code, so your project needs no OTP model, table or migration.
 
-Django and DRF are still the fastest way to ship a Python API in India.
-        This guide adds phone OTP login on top of DRF using the 
-        [StartMessaging OTP API](/otp-api) — no extra packages,
-        no DLT paperwork.
+This tutorial is for developers adding phone number login to a Django REST Framework API for users in India. It targets Django 6.1 and DRF 3.18 on Python 3.12 or newer and takes about 45 minutes. You end with two endpoints, throttling per IP and per phone number, and twelve tests that run with the HTTP call mocked, so CI never sends an SMS. Each delivered OTP costs ₹0.25, and you need no DLT registration of your own.
 
+## Set up the project and the API key
 
-## Prerequisites
+Setup is one `pip install`, one new app, one settings block and one environment variable. You need:
 
+- Python 3.12 or newer and a Django project.
+- A StartMessaging account with mobile verification and the one-time KYC finished ([sign up](https://app.startmessaging.com/register)); the API answers `403` until then.
+- An API key from the **API Keys** page of the dashboard. It starts with `sm_live_` and is shown once.
+- Wallet balance for at least one OTP.
 
-- Python 3.10+, Django 4.2 / 5.x, djangorestframework.
-- A free  [StartMessaging account](https://app.startmessaging.com/register)  and an API key.
+If your backend is Node, use the [Node.js tutorial](/blog/send-otp-nodejs) instead. Install the packages, create an app and export the key.
 
-
-      
 ```bash
-# .env
-STARTMESSAGING_API_KEY=sm_live_xxxxxxxxxxxxxxxxxxxx
+python -m pip install "Django>=6.1,<6.2" "djangorestframework>=3.18,<3.19" requests
+python manage.py startapp accounts
+export STARTMESSAGING_API_KEY=sm_live_your_api_key_here
 ```
 
+Django does not read `.env` files by itself, so the key has to be in the process environment. [Django's download page](https://www.djangoproject.com/download/) lists 6.1 as the current release and 5.2 as long-term support (read on 24 December 2026). We ran the tests in step 5 on Django 6.1.4 with Python 3.15.2 and on Django 5.2.20 with Python 3.14.7, each with DRF 3.18.3. Add this block at the bottom of `settings.py`.
 
-## OTP Service Module
-      
 ```python
-# accounts/services/otp.py
+# config/settings.py (add at the bottom)
 import os
-import secrets
-import uuid
-import requests
 
-BASE_URL = "https://api.startmessaging.com"
-HEADERS = {
-    "Content-Type": "application/json",
-    "X-API-Key": os.environ["STARTMESSAGING_API_KEY"],
+INSTALLED_APPS += [
+    "rest_framework",
+    "rest_framework.authtoken",
+    "accounts",
+]
+
+REST_FRAMEWORK = {
+    "DEFAULT_AUTHENTICATION_CLASSES": [
+        "rest_framework.authentication.TokenAuthentication",
+    ],
+    "DEFAULT_THROTTLE_RATES": {
+        "otp_send": "20/hour",  # per IP, on the send view
+        "otp_verify": "60/hour",  # per IP, on the verify view
+        "otp_phone": "5/hour",  # per phone number and IP together, on the send view
+    },
 }
 
-class OtpError(Exception):
-    pass
-
-def generate_otp() -> str:
-    # Cryptographically secure 6-digit code
-    return f"{secrets.randbelow(1_000_000):06d}"
-
-def send_otp(phone_number: str) -> dict:
-    res = requests.post(
-        f"{BASE_URL}/otp/send",
-        json={
-            "phoneNumber": phone_number,
-            "variables": {"otp": generate_otp()},
-            "idempotencyKey": str(uuid.uuid4()),
-        },
-        headers=HEADERS,
-        timeout=10,
-    )
-    if res.status_code >= 400:
-        raise OtpError(res.json().get("message", "Failed to send OTP"))
-    return res.json()["data"]  # {"otpRequestId", "messageId", "status"}
-
-def verify_otp(request_id: str, code: str) -> bool:
-    res = requests.post(
-        f"{BASE_URL}/otp/verify",
-        json={"requestId": request_id, "otpCode": code},
-        headers=HEADERS,
-        timeout=10,
-    )
-    if res.status_code >= 400:
-        return False
-    return res.json()["data"]["verified"]
+# Empty in CI and on a fresh clone; the API then answers 401 and nothing is sent.
+STARTMESSAGING_API_KEY = os.environ.get("STARTMESSAGING_API_KEY", "")
 ```
 
+Run `python manage.py migrate` once for DRF's token table. That is the only migration here: the `accounts` app has no models.
 
-## Serializers
-      
-```typescript
+## Step 1: Write a client module with a timeout and a typed error
+
+One module owns every call to the API: it sets a timeout on each request and turns every refusal into a `StartMessagingError` that carries the API's `error.code`. There is no SDK to install, so the client is `requests` and about 70 lines.
+
+```python
+# accounts/startmessaging.py
+"""Thin client for the StartMessaging OTP API: plain HTTPS and JSON."""
+
+import requests
+from django.conf import settings
+
+BASE_URL = "https://api.startmessaging.com"
+TIMEOUT = (3, 10)  # seconds to connect, seconds to wait for the response
+
+
+class StartMessagingError(Exception):
+    """A refused or failed API call. Branch on .code, never on .message."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str = "",
+        status: int | None = None,
+        details: dict | None = None,
+        request_id: str | None = None,
+        retry_after: str | None = None,
+    ):
+        super().__init__(f"{code}: {message}" if message else code)
+        self.code = code
+        self.message = message
+        self.status = status  # None when no HTTP response arrived
+        self.details = details or {}
+        self.request_id = request_id  # the call's id, for support
+        self.retry_after = retry_after
+
+
+def _post(path: str, payload: dict, extra_headers: dict | None = None) -> dict:
+    headers = {"X-API-Key": settings.STARTMESSAGING_API_KEY, **(extra_headers or {})}
+    try:
+        response = requests.post(
+            f"{BASE_URL}{path}", json=payload, headers=headers, timeout=TIMEOUT
+        )
+    except requests.RequestException as exc:
+        # Timeout, DNS failure, reset: we cannot tell whether the call arrived.
+        raise StartMessagingError("NETWORK_ERROR", str(exc)) from exc
+
+    try:
+        body = response.json()
+    except ValueError:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+
+    if response.ok and body.get("success"):
+        return body["data"]
+
+    error = body.get("error") or {}
+    raise StartMessagingError(
+        code=error.get("code") or f"HTTP_{response.status_code}",
+        message=error.get("message", ""),
+        status=response.status_code,
+        details=error.get("details"),
+        request_id=body.get("requestId"),
+        retry_after=response.headers.get("Retry-After"),
+    )
+
+
+def send_otp(phone_number: str, idempotency_key: str) -> dict:
+    """Send a platform-generated 6-digit code. No `variables`, so no code of ours."""
+    return _post(
+        "/otp/send",
+        {"phoneNumber": phone_number},
+        {"X-Idempotency-Key": idempotency_key},
+    )
+
+
+def verify_otp(request_id: str, otp_code: str) -> dict:
+    """Return `data` when the code is right; raise StartMessagingError otherwise."""
+    return _post("/otp/verify", {"requestId": request_id, "otpCode": otp_code})
+```
+
+The timeout is explicit because `requests` does not time out unless you set one (its documentation, read on 24 December 2026), and one stalled connection would hold a Django worker. The exception carries the code because every error from the API has the shape below, copied from the [SMS OTP API reference](/docs/sms/send-sms), which says to branch on `error.code` since the wording of `message` can change.
+
+```json
+{
+  "success": false,
+  "statusCode": 400,
+  "requestId": "62d583b1-20dc-4ed7-a313-c618abb4ebea",
+  "timestamp": "2026-12-22T10:56:59.943Z",
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Phone number must be a valid Indian mobile in +91 format"
+  }
+}
+```
+
+A timeout or a dropped connection has no HTTP status, so the client raises `NETWORK_ERROR` with `status=None`. That is not a refusal: you cannot tell whether the SMS went out, and step 2 handles it with the idempotency key.
+
+## Step 2: Build the send view
+
+The send view validates the number, picks an idempotency key, calls `POST /otp/send` without a `variables` field, and stores the returned `data.requestId` in Django's cache for 300 seconds. The cache entry is named after the phone number and a `login_id`: a random UUID that the app makes when its login screen opens and sends with both calls. Leaving out `variables` is what makes the platform generate the 6-digit code. Start with the serializers.
+
+```python
 # accounts/serializers.py
 from rest_framework import serializers
 
-class SendOtpSerializer(serializers.Serializer):
-    phone_number = serializers.RegexField(r"^\\+91\\d{10}$")
+# [0-9], not \d: in Python \d also matches Devanagari and other Unicode digits.
+INDIAN_MOBILE = r"^\+91[6-9][0-9]{9}$"
 
-class VerifyOtpSerializer(serializers.Serializer):
-    code = serializers.RegexField(r"^\\d{4,6}$")
+
+class SendOtpSerializer(serializers.Serializer):
+    phone_number = serializers.RegexField(INDIAN_MOBILE)
+    login_id = serializers.UUIDField()  # random, made by the app for this login
+
+
+class VerifyOtpSerializer(SendOtpSerializer):
+    code = serializers.RegexField(r"^[0-9]{6}$")
+
+
+def login_key(data):
+    """Names one login in the cache. The number alone will not do: strangers know it."""
+    return f"{data['phone_number']}:{data['login_id']}"
 ```
 
+The pattern uses `[0-9]` because Python's `\d` also matches Devanagari and other Unicode digits, which would pass your check and then be refused by the API.
 
-## DRF Views
-      
+The `login_id` is what keeps strangers out. With the cache entry named after the number alone, anyone who knew a number could send three wrong codes and leave its owner with a dead one; when we tried it, the owner's right code got `410`. A stranger does not know the `login_id`, so their guesses never reach the owner's code. Now the view. Step 3 continues the same file, and the `throttles.py` it imports arrives in step 4.
+
 ```python
 # accounts/views.py
-from rest_framework.views import APIView
+import logging
+import uuid
+
+from django.contrib.auth import get_user_model
+from django.core.cache import cache
+from rest_framework.authtoken.models import Token
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
-from rest_framework import status
-from .serializers import SendOtpSerializer, VerifyOtpSerializer
-from .services.otp import send_otp, verify_otp, OtpError
+from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.views import APIView
+
+from . import startmessaging
+from .serializers import SendOtpSerializer, VerifyOtpSerializer, login_key
+from .startmessaging import StartMessagingError
+from .throttles import PhoneRateThrottle
+
+logger = logging.getLogger(__name__)
+
+OTP_TTL = 300  # seconds a code stays valid on the platform
+RESEND_WINDOW = 30  # seconds one idempotency key is reused for a login
+
+
+def problem(code, detail, status, **extra):
+    return Response({"code": code, "detail": detail, **extra}, status=status)
+
+
+def unavailable(exc):
+    """Ours to fix (key, KYC, balance, network): log the reason, tell the app little."""
+    logger.error(
+        "StartMessaging call failed: code=%s status=%s request_id=%s",
+        exc.code,
+        exc.status,
+        exc.request_id,
+    )
+    response = problem(
+        "OTP_SERVICE_UNAVAILABLE", "We could not do that just now. Try again.", 503
+    )
+    if exc.retry_after:
+        response["Retry-After"] = exc.retry_after
+    return response
+
 
 class SendOtpView(APIView):
+    authentication_classes = []  # a stale token header must not block login
+    throttle_classes = [ScopedRateThrottle, PhoneRateThrottle]
     throttle_scope = "otp_send"
 
     def post(self, request):
-        s = SendOtpSerializer(data=request.data)
-        s.is_valid(raise_exception=True)
+        serializer = SendOtpSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        phone = serializer.validated_data["phone_number"]
+        login = login_key(serializer.validated_data)
+
+        # One key per login per window: a retry or a double tap inside it
+        # replays the first response instead of sending a second SMS.
+        key = cache.get_or_set(
+            f"otp:key:{login}", lambda: str(uuid.uuid4()), RESEND_WINDOW
+        )
+        sent = {"status": "sent", "expires_in": OTP_TTL, "resend_in": RESEND_WINDOW}
+
         try:
-            data = send_otp(s.validated_data["phone_number"])
-        except OtpError as e:
-            return Response({"error": str(e)}, status=502)
-        request.session["otp_request_id"] = data["otpRequestId"]
-        return Response({"status": data["status"]})
+            data = startmessaging.send_otp(phone, key)
+        except StartMessagingError as exc:
+            if exc.code == "IDEMPOTENCY_IN_PROGRESS":
+                # The first request with this key is still running; it stores the id.
+                return Response({**sent, "status": "sending"}, status=202)
+            if exc.code == "RATE_LIMIT_EXCEEDED" and exc.status == 400:
+                return problem(
+                    "TOO_MANY_OTPS",
+                    "Too many codes sent to this number. Try again in 5 minutes.",
+                    429,
+                )
+            if exc.code == "VALIDATION_ERROR":
+                return problem(
+                    "INVALID_PHONE_NUMBER", "Enter an Indian mobile number.", 400
+                )
+            return unavailable(exc)
 
-class VerifyOtpView(APIView):
-    def post(self, request):
-        s = VerifyOtpSerializer(data=request.data)
-        s.is_valid(raise_exception=True)
-        request_id = request.session.pop("otp_request_id", None)
-        if not request_id:
-            return Response({"error": "session expired"}, status=400)
-        if not verify_otp(request_id, s.validated_data["code"]):
-            return Response({"verified": False}, status=status.HTTP_401_UNAUTHORIZED)
-        return Response({"verified": True})
+        cache.set(f"otp:request:{login}", data["requestId"], OTP_TTL)
+        logger.info("OTP sent: message_id=%s", data["messageId"])
+        return Response(sent)
 ```
 
+A successful call to the API returns `201 Created` with this body, from the API reference.
 
-## URL Routing
-      
-```bash
-# accounts/urls.py
-from django.urls import path
-from .views import SendOtpView, VerifyOtpView
-
-urlpatterns = [
-    path("auth/send-otp/", SendOtpView.as_view()),
-    path("auth/verify-otp/", VerifyOtpView.as_view()),
-]
-```
-
-
-## Rate Limiting
-
-Add a DRF throttle scope so a single phone cannot trigger 100 sends per
-        hour:
-
-      
-```
-REST_FRAMEWORK = {
-    "DEFAULT_THROTTLE_CLASSES": ["rest_framework.throttling.ScopedRateThrottle"],
-    "DEFAULT_THROTTLE_RATES": {"otp_send": "5/hour"},
+```json
+{
+  "success": true,
+  "statusCode": 201,
+  "requestId": "req_fe3d7ab51f4a40be",
+  "timestamp": "2026-12-22T10:56:59.898Z",
+  "data": {
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "expiresAt": "2026-12-22T11:01:59.894Z",
+    "attemptsLeft": 3,
+    "messageId": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+    "status": "sent",
+    "phoneNumber": "+919876543210",
+    "createdAt": "2026-12-22T10:56:59.894Z"
+  }
 }
 ```
 
+`data.requestId` is the OTP request, the id the view stores; the top-level `requestId` identifies the HTTP call, for support. The code itself is never returned, so there is no `otp` column to add and no `random.randint` call: the only state is one cache entry holding a UUID.
 
-For the full picture see our 
-        [OTP rate limiting guide](/blog/otp-rate-limiting-guide).
+The idempotency key lives in the cache for 30 seconds, not in a local variable. The API replays the first response when it sees the same key and request again: no second SMS, no charge, nothing counted toward the per-number limit. So a retry after a timeout, or a double tap, cannot send twice, and after 30 seconds "Resend" gets a new key. The key must not outlive the request it belongs to: step 3 deletes it together with the request id as soon as a code is verified, expired or out of tries. Otherwise a login, logout and login inside 30 seconds would replay the first, already used OTP and send nothing.
+
+The view translates the refusals a user can act on and hides the rest.
+
+| API answer | The app gets | Reason |
+|---|---|---|
+| `400 VALIDATION_ERROR` | `400 INVALID_PHONE_NUMBER` | The API refused the number |
+| `400 RATE_LIMIT_EXCEEDED` | `429 TOO_MANY_OTPS` | More than 3 OTPs to this number in 5 minutes |
+| `409 IDEMPOTENCY_IN_PROGRESS` | `202`, status `sending` | The first request with this key is still running |
+| Anything else, or no answer | `503 OTP_SERVICE_UNAVAILABLE` | Yours to fix: key, KYC, balance, network |
+
+`RATE_LIMIT_EXCEEDED` is one code with two statuses: `400` is the per-number limit and `429` is the limit of 200 requests in 10 seconds, so the view checks `exc.status` too. A `401` from the API never reaches the app as a `401`, which a mobile client reads as "signed out": the view logs the real code and answers 503.
+
+## Step 3: Build the verify view and map each error code
+
+The verify view looks up the stored id for this login, sends it with the typed code to `POST /otp/verify`, and turns each documented error code into one response the app can act on. Add this below the send view.
+
+```python
+# accounts/views.py (continued)
+
+# API error.code -> (HTTP status for the app, message, does the user need a new code?)
+VERIFY_REFUSALS = {
+    "OTP_INVALID": (400, "That code is not correct.", False),
+    "OTP_ATTEMPTS_EXCEEDED": (400, "Too many wrong codes. Request a new one.", True),
+    "OTP_EXPIRED": (410, "That code has expired. Request a new one.", True),
+    "OTP_ALREADY_VERIFIED": (409, "Code already used. Request a new one.", True),
+}
+NO_ACTIVE_CODE = (
+    "OTP_NOT_FOUND",
+    "No active code for this number. Request a new one.",
+    410,
+)
 
 
-## Best Practices
+def forget(login):
+    """The request is finished: drop its id and its idempotency key together,
+    so the next send is a new OTP even inside the resend window."""
+    cache.delete_many([f"otp:request:{login}", f"otp:key:{login}"])
 
 
-- Validate phone numbers with `phonenumbers` before calling the API.
-- Use idempotency keys on every send.
-- Never log OTP codes — not even in DEBUG.
-- Wrap requests in `try/except requests.Timeout`.
+class VerifyOtpView(APIView):
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "otp_verify"
+
+    def post(self, request):
+        serializer = VerifyOtpSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        login = login_key(serializer.validated_data)
+
+        # A double tap: the first request has the answer, so this one is no refusal.
+        # The mark outlives the timeouts, and a right code leaves it for late taps.
+        if not cache.add(f"otp:checking:{login}", True, 15):
+            return Response({"status": "checking"}, status=202)
+
+        request_id = cache.get(f"otp:request:{login}")
+        try:
+            if request_id is None:
+                raise StartMessagingError("NOT_FOUND")
+            data = startmessaging.verify_otp(
+                request_id, serializer.validated_data["code"]
+            )
+        except StartMessagingError as exc:
+            cache.delete(f"otp:checking:{login}")  # refused: the user may try again
+            if exc.code == "NOT_FOUND":  # nothing cached, or the API lost it
+                forget(login)
+                return problem(*NO_ACTIVE_CODE, resend=True)
+            if exc.code not in VERIFY_REFUSALS:
+                return unavailable(exc)
+            status, detail, resend = VERIFY_REFUSALS[exc.code]
+            attempts_left = exc.details.get("attemptsLeft")
+            if attempts_left == 0:
+                resend = True  # the last try is gone, so this request is finished
+            if resend:
+                forget(login)
+            extra = {"resend": resend}
+            if attempts_left is not None:
+                extra["attempts_left"] = attempts_left
+            return problem(exc.code, detail, status, **extra)
+
+        forget(login)  # a code works once
+        # The number the API verified, not the one typed into this request.
+        user, created = get_user_model().objects.get_or_create(
+            username=data["phoneNumber"]
+        )
+        if created:
+            user.set_unusable_password()
+            user.save(update_fields=["password"])
+        if not user.is_active:
+            return problem("ACCOUNT_DISABLED", "This account is disabled.", 403)
+
+        token, _ = Token.objects.get_or_create(user=user)
+        return Response({"token": token.key, "created": created})
 
 
+class MeView(APIView):
+    permission_classes = [IsAuthenticated]
 
-## FAQ
+    def get(self, request):
+        return Response({"phone_number": request.user.get_username()})
+```
 
-Compare with the 
-        [Flask version](/blog/send-otp-flask) or jump to 
-        [pricing](/pricing).
+A right code returns `200` from the API with this body, again from the reference.
 
+```json
+{
+  "success": true,
+  "statusCode": 200,
+  "requestId": "req_2f0f6b0c1d2e4a55",
+  "timestamp": "2026-12-22T10:58:31.204Z",
+  "data": {
+    "verified": true,
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "phoneNumber": "+919876543210",
+    "verifiedAt": "2026-12-22T10:58:31.201Z"
+  }
+}
+```
+
+A wrong or expired code is an error response, never a success with a false flag, so every failure arrives in the `except` branch. This is the map the view applies.
+
+| `error.code` | API status | The app gets | `resend` | Cached id and key |
+|---|---|---|---|---|
+| `OTP_INVALID` | 400 | 400 with `attempts_left` | false, true at 0 tries left | kept, deleted at 0 |
+| `OTP_ATTEMPTS_EXCEEDED` | 400 | 400 | true | deleted |
+| `OTP_EXPIRED` | 410 | 410 | true | deleted |
+| `OTP_ALREADY_VERIFIED` | 409 | 409 | true | deleted |
+| `NOT_FOUND` | 404 | 410 `OTP_NOT_FOUND` | true | deleted |
+| Any other code, or no answer | varies | 503 | absent | kept |
+| None: a second tap while the first is checked, or just after it signed in | not asked | 202, status `checking` | absent | kept |
+
+The app reads one flag: `resend` false means "type it again", true means "request a new code". `OTP_ALREADY_VERIFIED` is a refusal, not a second success: a code works once, so a replayed verify must not sign anyone in. That is also why a double tap on Verify needs its own answer. Without one, the app got a token for the first tap and "Code already used. Request a new one." for the second, and showed whichever came last. Tell the app to ignore a `202 checking`, and to disable the button while it waits. A double tap on a wrong code now costs one try, not two.
+
+Two details are easy to miss. The user is created from `data["phoneNumber"]`, the number the API verified, not from the request body. And `authentication_classes = []` sits on both views, because with `TokenAuthentication` as the default a stale token in the header gets `401 Invalid token.` before the view runs. Wire the views into URLs.
+
+```python
+# accounts/urls.py
+from django.urls import path
+
+from .views import MeView, SendOtpView, VerifyOtpView
+
+urlpatterns = [
+    path("otp/send/", SendOtpView.as_view(), name="otp-send"),
+    path("otp/verify/", VerifyOtpView.as_view(), name="otp-verify"),
+    path("me/", MeView.as_view(), name="me"),
+]
+```
+
+Then include them in the project.
+
+```python
+# config/urls.py
+from django.contrib import admin
+from django.urls import include, path
+
+urlpatterns = [
+    path("admin/", admin.site.urls),
+    path("api/auth/", include("accounts.urls")),
+]
+```
+
+Clients send the token back as `Authorization: Token <key>`. For an iOS client that calls a backend like this one, see the [Swift client](/blog/send-otp-any-framework#swift-on-ios). With this backend it sends `phone_number` and a `login_id` it made itself, and then the same two with `code`.
+
+## Step 4: Throttle by IP and by phone number
+
+Two throttles guard the send view: DRF's built-in `ScopedRateThrottle` counts requests per IP address, and a small `PhoneRateThrottle` counts new codes per phone number and address together. Without them the endpoint is a free SMS cannon: a script that gets 1,000 OTPs delivered costs you 1,000 × ₹0.25 = ₹250.
+
+```python
+# accounts/throttles.py
+from django.core.cache import cache
+from rest_framework.throttling import SimpleRateThrottle
+
+from .serializers import SendOtpSerializer, login_key
+
+
+class PhoneRateThrottle(SimpleRateThrottle):
+    """Counts new codes per phone number and IP address together. By number alone,
+    five requests from a stranger would lock the number's owner out for an hour."""
+
+    scope = "otp_phone"
+
+    def get_cache_key(self, request, view):
+        # Same serializer as the view, so the key is the number that would be sent to.
+        serializer = SendOtpSerializer(data=request.data)
+        if not serializer.is_valid():
+            return None  # the view answers 400 and nothing is sent
+        data = serializer.validated_data
+        if cache.get(f"otp:key:{login_key(data)}"):
+            return None  # a repeat inside the resend window texts nobody
+        return self.cache_format % {
+            "scope": self.scope,
+            "ident": f"{data['phone_number']}/{self.get_ident(request)}",
+        }
+```
+
+The rates from setup are 5 new codes an hour for one number from one address, and 20 requests an hour per address, looser because many mobile users share one public IP. The address belongs in the phone count: with the number alone, five requests from a stranger cost one SMS and the owner, on another address, was told to wait 3,600 seconds.
+
+Many addresses can still aim at one number. The API is what stops them: it refuses a fourth OTP to one number in 5 minutes, whoever asks, which is at most 36 an hour. While that lasts, the owner may have to wait up to 5 minutes for a code, not an hour. It also bounds guessing at 36 sends × 3 tries = 108 guesses an hour against 1,000,000 possible codes. If one number keeps reaching that limit, ask for a CAPTCHA before the send.
+
+The throttle validates with the same serializer as the view on purpose. DRF strips whitespace before validating, so a throttle keyed on the raw string would give a number with a trailing space its own allowance.
+
+DRF's [throttling guide](https://www.django-rest-framework.org/api-guide/throttling/) says its throttles "should not be considered a security measure or protection against brute forcing or denial-of-service attacks" (read on 24 December 2026), so treat this as one layer. The [OTP rate limiting guide](/blog/otp-rate-limiting-guide) covers the others.
+
+## Step 5: Test with the HTTP call mocked, then check it with curl
+
+The tests replace `requests.post` for the whole test class, so the suite exercises the serializers, both views, the throttles and the client's parsing while no request leaves the machine.
+
+```python
+# accounts/tests.py
+from unittest import mock
+from uuid import uuid4
+
+import requests
+from django.contrib.auth import get_user_model
+from django.core.cache import cache
+from django.test import override_settings
+from rest_framework.test import APITestCase
+
+SEND = "/api/auth/otp/send/"
+VERIFY = "/api/auth/otp/verify/"
+PHONE = "+919876543210"
+REQUEST_ID = "98ed10e6-4314-4802-b64a-c63d06db6bef"
+LOGIN = "5e0c1b7a-93d2-4f6e-8a41-2b7d90c3f518"  # what the app made for this login
+STORED = f"otp:request:{PHONE}:{LOGIN}"
+
+
+def api_response(status, payload):
+    response = mock.Mock(status_code=status, ok=status < 400, headers={})
+    response.json.return_value = payload
+    return response
+
+
+def sent():
+    return api_response(
+        201,
+        {
+            "success": True,
+            "statusCode": 201,
+            "data": {
+                "requestId": REQUEST_ID,
+                "expiresAt": "2026-12-22T11:01:59.894Z",
+                "attemptsLeft": 3,
+                "messageId": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+                "status": "sent",
+                "phoneNumber": PHONE,
+                "createdAt": "2026-12-22T10:56:59.894Z",
+            },
+        },
+    )
+
+
+def verified():
+    return api_response(
+        200,
+        {
+            "success": True,
+            "statusCode": 200,
+            "data": {
+                "verified": True,
+                "requestId": REQUEST_ID,
+                "phoneNumber": PHONE,
+                "verifiedAt": "2026-12-22T10:58:31.201Z",
+            },
+        },
+    )
+
+
+def refused(status, code, details=None):
+    error = {"code": code, "message": "stub"}
+    if details:
+        error["details"] = details
+    return api_response(
+        status, {"success": False, "statusCode": status, "error": error}
+    )
+
+
+@override_settings(STARTMESSAGING_API_KEY="sm_live_your_api_key_here")
+class OtpLoginTests(APITestCase):
+    def setUp(self):
+        cache.clear()  # request ids and throttle counters both live in the cache
+        patcher = mock.patch("accounts.startmessaging.requests.post")
+        self.api = patcher.start()  # every test runs with the HTTP call replaced
+        self.addCleanup(patcher.stop)
+
+    def send(self, phone=PHONE, login=LOGIN, ip="198.51.100.7"):
+        body = {"phone_number": phone, "login_id": login}
+        return self.client.post(SEND, body, format="json", REMOTE_ADDR=ip)
+
+    def verify(self, code="482913", login=LOGIN):
+        body = {"phone_number": PHONE, "login_id": login, "code": code}
+        return self.client.post(VERIFY, body, format="json")
+
+    def test_send_lets_the_platform_generate_the_code(self):
+        self.api.return_value = sent()
+        response = self.send()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(cache.get(STORED), REQUEST_ID)
+        url = self.api.call_args.args[0]
+        kwargs = self.api.call_args.kwargs
+        self.assertEqual(url, "https://api.startmessaging.com/otp/send")
+        self.assertEqual(kwargs["json"], {"phoneNumber": PHONE})  # no variables
+        self.assertIn("X-Idempotency-Key", kwargs["headers"])
+        self.assertEqual(kwargs["timeout"], (3, 10))
+
+    def test_bad_number_never_reaches_the_api(self):
+        for bad in ["9876543210", "+6581234567", "+915876543210", "+91987654321०"]:
+            self.assertEqual(self.send(bad).status_code, 400)
+        self.api.assert_not_called()
+
+    def test_retry_after_a_timeout_reuses_the_idempotency_key(self):
+        self.api.side_effect = [requests.Timeout("read timed out"), sent()]
+        with self.assertLogs("accounts.views", level="ERROR"):
+            first = self.send()
+        second = self.send()
+        self.assertEqual([first.status_code, second.status_code], [503, 200])
+        keys = [
+            c.kwargs["headers"]["X-Idempotency-Key"] for c in self.api.call_args_list
+        ]
+        self.assertEqual(keys[0], keys[1])
+
+    def test_sixth_code_from_one_address_is_throttled_but_not_the_owner(self):
+        self.api.return_value = sent()
+        statuses = [self.send(login=str(uuid4())).status_code for _ in range(6)]
+        self.assertEqual(statuses, [200, 200, 200, 200, 200, 429])
+        self.assertEqual(self.api.call_count, 5)
+        self.assertEqual(self.send(ip="203.0.113.9").status_code, 200)
+
+    def test_repeats_inside_the_resend_window_are_not_counted(self):
+        self.api.return_value = sent()
+        self.assertEqual({self.send().status_code for _ in range(8)}, {200})
+
+    def test_a_stranger_who_knows_the_number_cannot_use_up_its_tries(self):
+        self.api.return_value = sent()
+        self.send()
+        guess = self.verify("000000", login=str(uuid4()))
+        self.assertEqual(guess.data["code"], "OTP_NOT_FOUND")
+        self.assertEqual(self.api.call_count, 1)  # the guess never reached the API
+
+    def test_a_second_tap_on_verify_is_not_a_refusal(self):
+        cache.set(STORED, REQUEST_ID, 300)
+        taps = []
+
+        def slow_answer(*args, **kwargs):
+            taps.append(self.verify())  # the second tap, while the API is checking
+            return verified()
+
+        self.api.side_effect = slow_answer
+        taps += [self.verify(), self.verify()]
+        self.assertEqual([tap.status_code for tap in taps], [202, 200, 202])
+        self.assertEqual(self.api.call_count, 1)
+
+    def test_bad_api_key_is_a_503_for_the_app_and_a_log_line_for_us(self):
+        self.api.return_value = refused(401, "UNAUTHORIZED")
+        with self.assertLogs("accounts.views", level="ERROR") as logs:
+            response = self.send()
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("code=UNAUTHORIZED status=401", logs.output[0])
+
+    def test_right_code_creates_the_user_and_returns_a_working_token(self):
+        cache.set(STORED, REQUEST_ID, 300)
+        self.api.return_value = verified()
+        response = self.verify()
+        self.assertEqual(response.status_code, 200)
+        sent_body = self.api.call_args.kwargs["json"]
+        self.assertEqual(sent_body, {"requestId": REQUEST_ID, "otpCode": "482913"})
+        self.assertTrue(get_user_model().objects.filter(username=PHONE).exists())
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {response.data['token']}")
+        self.assertEqual(self.client.get("/api/auth/me/").data, {"phone_number": PHONE})
+
+    def test_wrong_code_keeps_the_request_and_reports_tries_left(self):
+        cache.set(STORED, REQUEST_ID, 300)
+        self.api.return_value = refused(400, "OTP_INVALID", {"attemptsLeft": 2})
+        response = self.verify("000000")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data["attempts_left"], 2)
+        self.assertFalse(response.data["resend"])
+        self.assertEqual(cache.get(STORED), REQUEST_ID)
+
+    def test_expired_code_is_gone_and_is_not_asked_about_twice(self):
+        cache.set(STORED, REQUEST_ID, 300)
+        self.api.return_value = refused(410, "OTP_EXPIRED")
+        first, second = self.verify(), self.verify()
+        self.assertEqual([first.status_code, second.status_code], [410, 410])
+        self.assertEqual(first.data["code"], "OTP_EXPIRED")
+        self.assertEqual(second.data["code"], "OTP_NOT_FOUND")
+        self.assertEqual(self.api.call_count, 1)
+
+    def test_send_after_a_finished_request_gets_a_new_idempotency_key(self):
+        endings = {
+            "verified": verified(),
+            "expired": refused(410, "OTP_EXPIRED"),
+            "last try used": refused(400, "OTP_INVALID", {"attemptsLeft": 0}),
+        }
+        for name, ending in endings.items():
+            with self.subTest(name):
+                cache.clear()
+                self.api.reset_mock()
+                self.api.side_effect = [sent(), ending, sent()]
+                self.send()
+                self.verify()
+                self.send()  # inside the 30 seconds, but a new OTP
+                first, _, second = self.api.call_args_list
+                self.assertNotEqual(
+                    first.kwargs["headers"]["X-Idempotency-Key"],
+                    second.kwargs["headers"]["X-Idempotency-Key"],
+                )
+```
+
+`cache.clear()` runs in `setUp` because request ids and throttle counters share the cache. The throttle test uses the real `5/hour` rate: DRF copies `DEFAULT_THROTTLE_RATES` onto the throttle class at import, so `override_settings` does not change it. Run `python manage.py test accounts`; this is our output on Django 6.1.4.
+
+```text
+Found 12 test(s).
+Creating test database for alias 'default'...
+System check identified no issues (0 silenced).
+............
+----------------------------------------------------------------------
+Ran 12 tests in 0.029s
+
+OK
+Destroying test database for alias 'default'...
+```
+
+### Run it and check the result
+
+Start `python manage.py runserver` and ask for a code.
+
+```bash
+LOGIN=$(uuidgen)
+curl -s -X POST http://127.0.0.1:8000/api/auth/otp/send/ \
+  -H "Content-Type: application/json" \
+  -d "{\"phone_number\": \"+919876543210\", \"login_id\": \"$LOGIN\"}"
+```
+
+The endpoint answers with the two timers the app needs.
+
+```json
+{"status":"sent","expires_in":300,"resend_in":30}
+```
+
+The phone receives the one fixed message every OTP uses, "Your OTP is 123456. Do not share this code with anyone. Powered by Start Messaging.", with its own code. Send that code back.
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/auth/otp/verify/ \
+  -H "Content-Type: application/json" \
+  -d "{\"phone_number\": \"+919876543210\", \"login_id\": \"$LOGIN\", \"code\": \"482913\"}"
+```
+
+A right code returns the token, shortened here; a wrong one reports the tries left.
+
+```json
+{"token":"48bcec1d0b0d...","created":true}
+{"code":"OTP_INVALID","detail":"That code is not correct.","resend":false,"attempts_left":2}
+```
+
+These bodies are from a local run with the API host replaced by a stand-in on localhost that returns the documented responses. We have not run this code against the live API. Every Python block was syntax-checked with `python3 -m py_compile`.
+
+## Problems you will hit, and what changes in production
+
+Most failures surface as a 503 from your endpoint with the real reason in the log, so read the `StartMessaging call failed` line first.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| 503; log says `UNAUTHORIZED`, status 401 | Key missing or wrong, or the server's IP is outside the key's allow list | Check the environment variable, then the allow list |
+| 503; log says `FORBIDDEN`, status 403 | Mobile verification or KYC is not finished | Finish both in the dashboard |
+| App gets `429 TOO_MANY_OTPS` | The API said `400 RATE_LIMIT_EXCEEDED`: over 3 OTPs to the number in 5 minutes | Wait, and show a resend timer |
+| 503 with `Retry-After`; log says `RATE_LIMIT_EXCEEDED`, status 429 | Over 200 requests in 10 seconds | Honour `Retry-After` |
+| 503; log says `NETWORK_ERROR` | A timeout: you cannot tell whether the SMS went | Retry within 30 seconds: the same key makes the API replay, not resend |
+| `410 OTP_NOT_FOUND` right after a good send | The default cache is per process, and verify reached another worker | Use a shared cache |
+
+### Going to production
+
+Four changes separate this from a laptop build:
+
+1. **Share the cache.** [Django's cache documentation](https://docs.djangoproject.com/en/6.1/topics/cache/) says of the default backend that "each process will have its own private cache instance" (read on 24 December 2026). With 4 workers, a `5/hour` limit becomes up to 4 × 5 = 20 an hour. Point `CACHES` at Redis with the built-in `RedisCache` backend.
+2. **Count real client IPs.** Behind a proxy, set `NUM_PROXIES` in `REST_FRAMEWORK`. By default DRF 3.18 identifies a caller by the whole `X-Forwarded-For` header, which the caller controls.
+3. **Watch delivery and the wallet.** There are no delivery webhooks: poll `GET /messages/:id` with the logged `messageId`, and `GET /wallet/balance` for `otpsRemaining`.
+4. **Know the limits of the design.** DRF's token never expires, so delete it on logout. Every OTP is one fixed message with no app name in it, to Indian numbers only; that fixed text is what removes your DLT registration.
+
+## Frequently Asked Questions
+
+**Q: How do I send an OTP in Django without django-otp or pyotp?**
+
+A: Call an SMS OTP API over HTTPS from a view, as this tutorial does. django-otp is a framework for processing one-time passwords that leaves SMS delivery to a separate plugin, and PyOTP generates and verifies TOTP and HOTP codes without sending anything (their docs, read on 24 December 2026). Phone login still needs something that delivers the SMS.
+
+**Q: Do I need a model or table to store the OTP in Django?**
+
+A: No. When you leave out `variables`, the platform generates the 6-digit code, keeps it for 5 minutes, counts the 3 tries and enforces single use. Your side stores one `requestId` per login in the cache.
+
+**Q: Can I use Django sessions or JWT instead of the DRF token?**
+
+A: Yes, and the change stays inside the verify view. For a same-site browser app, keep the request id in `request.session` and call `django.contrib.auth.login()`. The session then does the job of `login_id`: a code belongs to the browser that asked for it. For JWT, return your token pair where the view returns `token.key`.
+
+**Q: How much does each OTP cost, and do I need DLT registration?**
+
+A: ₹0.25 per OTP, charged when the operator confirms delivery. A failed message is not charged and verifying is free. You need the one-time KYC on your StartMessaging account, not a DLT registration of your own.
+
+---
+
+Next, put Redis behind the cache and point your app at the two endpoints. The same flow is covered for [FastAPI](/blog/send-otp-fastapi) and [Flask](/blog/send-otp-flask), and the bare client is in [send OTP in Python](/blog/send-otp-python).

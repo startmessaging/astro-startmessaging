@@ -1,8 +1,8 @@
 ---
-title: "RBI Video KYC & SMS OTP: Building Compliant e-KYC Flows 2026"
-description: "Build an RBI-compliant Video KYC and SMS OTP verification flow in Node.js. Learn V-CIP guidelines, Aadhaar OTP rules, volume costs, and fraud prevention."
+title: "RBI Video KYC & SMS OTP: What the Rules Require (2027)"
+description: "RBI video KYC OTP verification in India, traced to the KYC Directions: what V-CIP needs, the Aadhaar OTP e-KYC limits, and where a plain SMS OTP fits in."
 publishedAt: "2026-08-26"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: "use-cases"
 country: "in"
 author: "StartMessaging Team"
@@ -12,364 +12,229 @@ keywords:
   - "v-cip rbi otp guidelines india"
   - "aadhaar offline kyc video otp flow"
   - "nbfc bank video kyc verification cost"
-  - "rbi kyc master direction 2026 otp"
-  - "concurrent video kyc session otp timing"
+  - "rbi kyc directions 2025 v-cip"
+  - "aadhaar otp e-kyc limits rbi"
   - "startmessaging otp api video kyc"
 relatedSlugs:
   - "rbi-authentication-directions-2025-developer-guide"
   - "otp-nbfc-loan-apps-india"
   - "sms-otp-bnpl-apps-india-kyc-rbi-compliance"
   - "digilocker-eaadhaar-kyc-flow-india-developers"
-image: "/blog/images/rbi-video-kyc-otp-verification-india.webp"
 featured: false
+summary: "RBI's KYC Directions name no SMS OTP that a bank or NBFC must send during a video KYC call. Aadhaar OTP e-KYC is one of four ways to obtain identification information for V-CIP, and accounts opened on it alone carry limits of ₹1 lakh, ₹2 lakh and ₹60,000. A plain SMS OTP fits only the mobile number check before KYC."
 ---
 
-When Meera, principal backend architect at digital lending platform RupeeLend, analyzed onboarding funnels for personal loan applicants, she discovered an expensive operational leak. During Video Customer Identification Process (V-CIP) verification, user completion rates stalled at 52%. Applicants connected to live video calls with bank verification officers were dropping off midway through the call. The bottleneck was not video streaming quality or document upload failures; it was delayed SMS verification codes. Reserve Bank of India (RBI) guidelines mandate that live Video KYC sessions must bind customer identity using real-time SMS OTP verification while the video call remains active. Because RupeeLend’s legacy [SMS gateway](/blog/what-is-sms-gateway) suffered 45-second delivery lags during peak hours, bank compliance officers—limited to 3-minute video verification windows—were forced to terminate calls, resulting in compliance timeouts and thousands of abandoned loan applications.
+RBI video KYC OTP verification in India involves no SMS OTP from the lender during the video call. The only OTP in the V-CIP procedure is Aadhaar OTP e-KYC, one of four ways to obtain identification information, and an account opened on that alone is capped at ₹1 lakh of deposits and ₹60,000 of term loans a year.
 
-To eliminate this onboarding friction, Meera re-engineered RupeeLend’s V-CIP engine around high-throughput **rbi video kyc otp verification india** patterns. By integrating a sub-3-second SMS OTP delivery pipeline, her team cut video session drop-offs by 88% and raised Video KYC completion to 94%. This guide breaks down the RBI Master Direction on Video KYC, details multi-stage OTP verification checkpoints, provides a complete [Node.js](/blog/send-otp-nodejs) implementation, and models real-world volume costs for Indian banks, NBFCs, and fintech platforms.
+This guide is for backend developers at banks, NBFCs and their fintech partners who wire OTPs into onboarding. It names the paragraph behind each OTP in the KYC journey, shows the one place a plain SMS OTP from an [OTP API](/otp-api) like ours belongs, which is the mobile number check before KYC starts, and gives tested Node.js code and the cost arithmetic. This is informational content, not legal advice.
 
----
+## Which OTPs do RBI's KYC Directions name?
 
-## Understanding RBI Video-Based Customer Identification Process (V-CIP) Requirements
+The text uses the word OTP for seven purposes, in paragraphs 24, 25, 26, 27, 42 and 44, and none of them is a lender's own SMS code read out on a video call. The source is the [Reserve Bank of India (Commercial Banks – Know Your Customer) Directions, 2025](https://www.rbi.org.in/Scripts/BS_ViewMasDirections.aspx?id=13141), issued on 28 November 2025 as RBI/DOR/2025-26/169 and marked on rbi.org.in as updated on 27 November 2026 (read on 24 December 2026). Paragraph 80 repeals the earlier KYC directions and instructions for banks, so the older Master Direction on KYC is no longer the text to cite.
 
-Under the [Reserve Bank of India (RBI)](https://rbi.org.in) Master Direction on Know Your Customer (KYC), Regulated Entities (REs)—including commercial banks, Non-Banking Financial Companies (NBFCs), prepaid payment issuers (PPIs), and wealthtech platforms—are permitted to perform remote digital onboarding using the Video-based Customer Identification Process (V-CIP).
+| OTP in the text | Paragraph | What the paragraph says |
+|---|---|---|
+| Officials' access to the Digital KYC application | 24(2) | Authorised officials reach the application "only through a login-id and password or a Live OTP or Time OTP controlled mechanism that the bank provides" |
+| The customer's OTP in the Digital KYC process | 24(9) | After an authorised officer fills the form in person, an OTP message "containing the text that 'Please verify the details filled in form before sharing OTP'" goes to the customer's own mobile number, and a valid OTP is treated as the customer's signature |
+| The officer's OTP in the Digital KYC process | 24(10) | The officer's declaration is signed with an OTP sent to the officer's mobile number registered with the bank |
+| Aadhaar OTP e-KYC, non-face-to-face | 25 | An account may be opened this way, with consent and under limits (set out below). Under 25(2), alerts and OTPs for such an account go "only to the mobile number of the customer registered with Aadhaar" |
+| Aadhaar OTP e-KYC inside V-CIP | 26(2) and 27(2)(vi)(a) | V-CIP may convert an account opened on Aadhaar OTP e-KYC, and Aadhaar OTP e-KYC is one of four ways the official may obtain identification information during V-CIP |
+| Aadhaar OTP e-KYC for updating KYC | 42(3)(vi) | It may be used in non-face-to-face mode for updation and periodic updation, and the conditions of paragraph 25 do not apply to that use |
+| Transaction OTPs after other non-face-to-face onboarding | 44(2) | Alternate mobile numbers shall not be linked after due diligence "for transaction OTP, transaction updates, etc.", and transactions are permitted "only from the mobile number used for account opening" |
 
-```
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                              V-CIP Three-Stage Verification                            │
-├───────────────────┬───────────────────┬───────────────────┬────────────────────────────┤
-│ Stage 1: Pre-Call │ Stage 2: Live     │ Stage 3: Post-Call│ Final Contract             │
-│ Aadhaar / Mobile  │ Video Session OTP │ Document Matching │ E-Sign OTP                 │
-│ Verification      │ Identity Binding  │ & Liveness Check  │ Disbursal Approval         │
-└───────────────────┴───────────────────┴───────────────────┴────────────────────────────┘
-```
+NBFCs have their own text, the [Non-Banking Financial Companies – Know Your Customer Directions, 2025](https://www.rbi.org.in/Scripts/BS_ViewMasDirections.aspx?id=12943) (RBI/DOR/2025-26/361, marked updated on 29 December 2025). The same provisions sit under the same paragraph numbers there, with "NBFC" in place of "bank"; two sub-paragraph numbers differ (the conversion item is 26(3) and the updation item is 42(3)(v)). We did not open the versions for other kinds of regulated entity, so check your own before quoting a paragraph number.
 
-### The Three OTP Checkpoints in an RBI Video KYC Journey
+Only two of the seven are messages that a bank or NBFC itself sends: the Digital KYC OTPs in 24(9) and 24(10). The Aadhaar OTPs run on UIDAI's facility, 24(2) is about staff access to an application, and 44(2) says where transaction OTPs may go.
 
-An RBI-compliant V-CIP workflow requires authentication codes at three distinct stages of customer onboarding:
+Payment OTPs sit under a different direction. The [Authentication Mechanisms for Digital Payment Transactions Directions, 2025](https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=12898) (RBI/2025-26/79, 25 September 2025) apply to payment system providers and participants and to domestic digital payment transactions (paragraph 4), with compliance by 1 April 2026 (paragraph 3). They say nothing about KYC. The [RBI authentication directions guide](/blog/rbi-authentication-directions-2025-developer-guide) covers them.
 
-1. **Pre-Session Mobile & Aadhaar Verification:** Before starting a video call, the application verifies the user's mobile number and fetches offline Aadhaar XML or DigiLocker data using an initial 6-digit SMS OTP.
-2. **Concurrent Live-Session Identity Binding:** While the live WebRTC video call is active between the customer and the RE official, an automated OTP is dispatched to the customer's registered mobile number. The customer must read out or type the received OTP during the live video stream. This step proves that the person on camera controls the SIM card tied to the application.
-3. **Contract E-Sign & Loan Disbursal OTP:** Once the video call completes, the customer signs the digitally generated loan agreement or account opening form using a final SMS OTP.
+## What does V-CIP require under paragraphs 26 and 27?
 
-### Why Latency Destroys Live Video KYC Conversions
+V-CIP is a live, consent-based audio-visual interaction in which an authorised official of the regulated entity identifies the customer, and paragraph 5 treats a compliant V-CIP "on par with face-to-face" identification. Paragraph 26 allows it for three jobs: onboarding new individual customers, proprietors, authorised signatories and beneficial owners; converting accounts opened on Aadhaar OTP e-KYC; and updating KYC.
 
-During a live V-CIP session, third-party video SDKs (such as WebRTC or Agora) consume active video bandwidth while bank compliance officers run timer scripts. If an SMS OTP takes more than 15 seconds to arrive while a customer is on a video call:
+Paragraph 27 then sets minimum standards. The sub-paragraph numbers below are from the Commercial Banks text.
 
-* **Video Window Timeouts:** Compliance officers operate under strict SLAs (typically 180 seconds per call). A delayed OTP forces the officer to abort the session.
-* **Wasted Video SDK Minutes:** High-definition video streaming costs ₹1.50 to ₹3.50 per minute. Stalled OTPs burn expensive video infrastructure minutes without completing verification.
-* **Customer Anxiety & Call Drops:** Users toggling between video call screens and SMS inbox screens frequently disconnect their WebRTC video streams.
+| Area | What paragraph 27 says | Where |
+|---|---|---|
+| Hosting | Technology infrastructure in the bank's own premises; the connection originates from its own secured network. A cloud model is allowed if the data stays owned by the bank and moves to its servers right after the call | 27(1)(i) |
+| Encryption and consent | End-to-end encryption between the customer's device and the hosting point; consent recorded in an auditable, alteration-proof manner | 27(1)(ii) |
+| Location | The application must be able to block IP addresses outside India and spoofed addresses. Recordings carry live GPS coordinates and a date and time stamp | 27(1)(iii), (iv) |
+| Liveness | Face liveness or spoof detection and face matching "with high degree of accuracy". Blinking or smiling on request is not mandatory | 27(1)(v) |
+| Testing | Vulnerability assessment, penetration testing and a security audit by CERT-In empanelled auditors before rollout and periodically | 27(1)(viii) |
+| Who runs the call | Only officials of the bank trained for it. Questions vary to show the call is live. Prompting at the customer's end means rejection | 27(2)(i), (iii), (iv) |
+| Call drops | A call drop or disconnection means a fresh session | 27(2)(ii) |
+| Identification information | Any one of: Aadhaar OTP e-KYC, offline verification of Aadhaar, CKYCR records, or equivalent e-documents including those issued through [DigiLocker](/blog/digilocker-eaadhaar-kyc-flow-india-developers) | 27(2)(vi) |
+| Freshness | An Aadhaar XML file or secure QR code no older than three working days; the video within three working days of obtaining the identification information | 27(2)(viii), (ix) |
+| PAN | A clear image of the PAN card, verified with the issuing authority, unless an e-PAN is given | 27(2)(xi) |
+| Going live | Accounts become operational only after concurrent audit | 27(2)(xv) |
+| Records | All data and recordings stored in systems located in India, with date and time stamps; an activity log with the credentials of the official | 27(3) |
 
----
+Three things often attached to V-CIP are not in this paragraph: an SMS OTP sent by the lender while the call is live, a time limit of three minutes for the call, and a minimum face-match score such as 80%. A team may add any of them as its own control, but the Directions do not ask for them. Where a regulated entity has introduced V-CIP, paragraph 44(1) says it shall be offered as the first option for remote onboarding.
 
-## The Architecture of an RBI-Compliant Video KYC + OTP Pipeline
+Record keeping follows the general rule, not a special one. Paragraph 27(3) applies the Directions' record management instructions to V-CIP, and those require identification records to be preserved "for at least five years after the business relationship has ended" (paragraph 50 in the banks' text, paragraph 47 in the NBFC text). We found no 10-year period for V-CIP recordings in either text.
 
-Building a high-concurrency V-CIP engine requires coordinating video streaming servers, identity verification APIs, Redis session stores, and low-latency SMS dispatchers.
+## What limits apply to an account opened on Aadhaar OTP e-KYC?
 
-```
-[User App (Web/Mobile)] ──(WebRTC Video Stream)──> [V-CIP Video Gateway]
-           │                                                │
-           ├──(1. Request Live OTP)                          │
-           ▼                                                ▼
-[Fintech Backend Engine] ──(State Tracking)───────> [Redis Store]
-           │
-           ├──(2. POST /otp/send)
-           ▼
-[StartMessaging OTP API] ──(Sub-3s Route)─────────> [User Mobile Handset]
-```
+An account opened with Aadhaar OTP e-KYC and no face-to-face or video step is a restricted account for at most one year. Paragraph 25 lists nine conditions; these are the ones that shape a product.
 
-### Key Architectural Guidelines
+| Condition | What paragraph 25 says |
+|---|---|
+| Consent | The customer gives specific consent for authentication through OTP |
+| Where OTPs go | Transaction alerts and OTPs only to the mobile number registered with Aadhaar |
+| Deposit balance | The aggregate balance of all the customer's deposit accounts shall not exceed ₹1 lakh. Above that, the account stops operating until full due diligence is done |
+| Deposit credits | Aggregate credits in a financial year, across all deposit accounts, shall not exceed ₹2 lakh |
+| Loans | Only term loans, and the aggregate sanctioned shall not exceed ₹60,000 in a year |
+| One year | The account may not operate for more than one year unless identification is completed under paragraph 23 or through V-CIP. If Aadhaar details are used in that V-CIP, the whole process is followed again, including fresh Aadhaar OTP authentication |
+| If not completed | Deposit accounts are closed immediately; borrowal accounts allow no further debits |
+| One relationship | The customer declares that no other account has been or will be opened on OTP-based KYC in non-face-to-face mode with any other regulated entity |
 
-* **Isolated Session State:** Video call tokens, Aadhaar reference IDs, and live OTP request hashes must be linked under a single session ID in Redis with an automated 5-minute expiration TTL.
-* **Independent Delivery Route:** Live-session OTPs must bypass general marketing SMS channels, utilizing dedicated, pre-approved DLT transactional headers (`STARTM`) to guarantee sub-3-second delivery.
-* **Atomic Verification:** The backend must validate the live OTP instantly while the video call state remains `ACTIVE`, emitting a WebSocket or SSE event to the officer console upon success.
+The Aadhaar OTP itself is not a message your backend sends. Paragraph 23 says Aadhaar authentication is carried out "using UIDAI's e-KYC authentication facility", and paragraph 25 ties the OTP to the number registered with Aadhaar. The rules on who may use that facility are UIDAI's, and our guide on [UIDAI Aadhaar OTP rules](/blog/uidai-aadhaar-otp-rules) is the place to start. Lending products built on small limits, such as [BNPL apps](/blog/sms-otp-bnpl-apps-india-kyc-rbi-compliance), meet these caps first.
 
----
+## Where does a plain SMS OTP fit, and where does it not?
 
-## Step-by-Step Implementation: Node.js V-CIP Session & OTP Engine
+A plain SMS OTP fits one step: confirming that the applicant controls the mobile number they typed, before any KYC step begins. The Directions do not prescribe that check and it is not customer due diligence. It is an application control. It is useful because paragraph 44(2) permits transactions only from the mobile number used for account opening, so that number should be one the applicant has shown they control. It does nothing for paragraph 25(2): that paragraph is about the number registered with Aadhaar, and a typed number confirmed by an SMS OTP is not shown to be that number.
 
-Let's implement an RBI-compliant Video KYC session controller in Node.js and Express using [StartMessaging's low-latency OTP API](/otp-api) (at ₹0.25/OTP) and Redis state tracking.
+Every OTP through our API is one fixed message: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." It fits only that check of the mobile number before KYC, and the table shows why it fits nothing else in the Directions.
 
-### Step 1: Environment Setup
+| Step | Can our OTP API send it? | Why |
+|---|---|---|
+| Check the applicant's mobile number before KYC | Yes | A six-digit code to an Indian mobile number is all the step needs |
+| Aadhaar OTP e-KYC (paragraphs 25, 27 and 42) | No | It runs on UIDAI's e-KYC authentication facility |
+| Customer's Digital KYC signature OTP (paragraph 24(9)) | No | The paragraph requires specific words in the message, and our message text cannot be changed |
+| Officer's Digital KYC OTP and officials' access OTP (paragraphs 24(10) and 24(2)) | No | These are the bank's own controls over its staff and its application. We do not offer our OTP for any step inside the Digital KYC process |
+| A lender's own OTP during the V-CIP call | No | Paragraph 27 has no such step, so there is nothing in V-CIP for it to do |
+| Payment authentication after onboarding | No claim | Governed by the 2025 authentication directions, where the choice of factors is the issuer's |
 
-Configure your environment variables:
+Other limits of the SMS leg matter for an onboarding funnel. There is no voice call fallback, and our API docs state no delivery time. There are no delivery webhooks, so you poll `GET /messages/:id` to see `delivered` or `failed`. The API sends to Indian mobile numbers only. Our terms say that other SMS types, and sending on your own DLT header and templates, are available on request. That is all they say, and it is not an offer to carry a Digital KYC message.
 
-```bash
-# .env
-PORT=3000
-REDIS_URL=redis://127.0.0.1:6379
-STARTMESSAGING_API_KEY=sm_live_xxxxxxxxxxxxxxxxxxxx
-STARTMESSAGING_BASE_URL=https://api.startmessaging.com
-```
+## Build the mobile number check before the video call
 
-### Step 2: V-CIP Live Session & OTP Service
+The check is two API calls and one stored fact: send a code, verify it, and remember that this number passed. The service below leaves the code to the API, so it never stores or sees an OTP. Set `STARTMESSAGING_API_KEY` in the environment first: the service refuses to start without it. Any [SMS gateway](/blog/what-is-sms-gateway) can carry such a code; this one uses our send and verify endpoints as documented in the [SMS OTP API reference](/docs/sms/send-sms).
 
-Create `vcip-service.ts` to manage video call state, live OTP generation, and validation:
+```javascript
+// mobile-check.js: confirm the applicant controls the mobile number before any KYC step starts.
+// Node.js 20 or later, "type": "module" in package.json, npm install express.
+import express from 'express';
+import crypto from 'node:crypto';
 
-```typescript
-import crypto from 'crypto';
-import Redis from 'ioredis';
+if (!process.env.STARTMESSAGING_API_KEY) throw new Error('STARTMESSAGING_API_KEY is not set. Set it before you start the service.');
 
-const redis = new Redis(process.env.REDIS_URL || 'redis://127.0.0.1:6379');
-const API_KEY = process.env.STARTMESSAGING_API_KEY!;
 const BASE_URL = process.env.STARTMESSAGING_BASE_URL || 'https://api.startmessaging.com';
+const applications = new Map(); // applicationId -> { mobile, otpRequestId, mobileVerifiedAt }. Use your database in production.
 
-interface VcipSession {
-  sessionId: string;
-  applicantId: string;
-  phoneNumber: string;
-  videoChannelRoom: string;
-  status: 'INITIATED' | 'VIDEO_ACTIVE' | 'OTP_VERIFIED' | 'COMPLETED' | 'FAILED';
-  otpRequestId?: string;
-  createdAt: number;
+async function otpApi(path, body, idempotencyKey) {
+  const headers = { 'Content-Type': 'application/json', 'X-API-Key': process.env.STARTMESSAGING_API_KEY };
+  if (idempotencyKey) headers['X-Idempotency-Key'] = idempotencyKey;
+  const response = await fetch(`${BASE_URL}${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
+  return { status: response.status, result: await response.json() };
 }
-
-export class VcipOtpEngine {
-  /**
-   * Initializes a Video KYC session and generates video room tokens
-   */
-  static async createVcipSession(applicantId: string, phoneNumber: string) {
-    const sessionId = `vcip_${crypto.randomBytes(12).toString('hex')}`;
-    const videoChannelRoom = `room_${crypto.randomBytes(8).toString('hex')}`;
-
-    const session: VcipSession = {
-      sessionId,
-      applicantId,
-      phoneNumber,
-      videoChannelRoom,
-      status: 'INITIATED',
-      createdAt: Date.now(),
-    };
-
-    // Store session state in Redis with 15-minute TTL (900 seconds)
-    await redis.setex(`vcip:session:${sessionId}`, 900, JSON.stringify(session));
-
-    return session;
-  }
-
-  /**
-   * Dispatches a high-priority SMS OTP to the customer while on the live Video KYC call
-   */
-  static async dispatchLiveSessionOtp(sessionId: string) {
-    const rawSession = await redis.get(`vcip:session:${sessionId}`);
-    if (!rawSession) {
-      throw new Error('VCIP_SESSION_EXPIRED: Video KYC session has timed out.');
-    }
-
-    const session: VcipSession = JSON.parse(rawSession);
-
-    // Generate the 6-digit code on your backend with a CSPRNG
-    const otp = crypto.randomInt(100000, 1000000).toString();
-
-    // Call StartMessaging OTP API for instant sub-3s delivery
-    const response = await fetch(`${BASE_URL}/otp/send`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': API_KEY,
-      },
-      body: JSON.stringify({
-        phoneNumber: session.phoneNumber,
-        variables: { otp },
-      }),
-    });
-
-    const payload = await response.json();
-
-    if (!response.ok) {
-      console.error(`[V-CIP OTP Error] Gateway rejected request for session ${sessionId}:`, payload.message);
-      throw new Error(payload.message || 'Failed to dispatch live session OTP.');
-    }
-
-    // Attach OTP Request ID to V-CIP session state
-    session.otpRequestId = payload.data.otpRequestId;
-    session.status = 'VIDEO_ACTIVE';
-
-    await redis.setex(`vcip:session:${sessionId}`, 900, JSON.stringify(session));
-
-    return {
-      success: true,
-      sessionId,
-      messageId: payload.data.messageId, // poll GET /messages/:id for delivery status
-      status: payload.data.status,
-    };
-  }
-
-  /**
-   * Verifies the live OTP entered during the Video KYC stream
-   */
-  static async verifyLiveSessionOtp(sessionId: string, code: string) {
-    const rawSession = await redis.get(`vcip:session:${sessionId}`);
-    if (!rawSession) {
-      throw new Error('VCIP_SESSION_EXPIRED: Video KYC session timed out.');
-    }
-
-    const session: VcipSession = JSON.parse(rawSession);
-
-    if (!session.otpRequestId) {
-      throw new Error('INVALID_STATE: No active OTP request found for this Video KYC session.');
-    }
-
-    // Verify code via StartMessaging verification endpoint
-    const response = await fetch(`${BASE_URL}/otp/verify`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': API_KEY,
-      },
-      body: JSON.stringify({
-        requestId: session.otpRequestId,
-        otpCode: code,
-      }),
-    });
-
-    const payload = await response.json();
-
-    if (!response.ok || payload.data?.verified !== true) {
-      throw new Error(payload.message || 'Incorrect verification code.');
-    }
-
-    // Update V-CIP session status upon successful live verification
-    session.status = 'OTP_VERIFIED';
-    await redis.setex(`vcip:session:${sessionId}`, 900, JSON.stringify(session));
-
-    return {
-      verified: true,
-      sessionId,
-      status: 'OTP_VERIFIED',
-      message: 'Live-session identity successfully bound via SMS OTP.',
-    };
-  }
-}
-```
-
-### Step 3: Express Route Controllers
-
-Expose routes for the client application and bank compliance officer console:
-
-```typescript
-import express, { Request, Response } from 'express';
-import { VcipOtpEngine } from './vcip-service';
 
 const app = express();
 app.use(express.json());
 
-// 1. Create Video KYC Session
-app.post('/api/vcip/initiate', async (req: Request, res: Response) => {
-  try {
-    const { applicantId, phoneNumber } = req.body;
-    const session = await VcipOtpEngine.createVcipSession(applicantId, phoneNumber);
-    return res.status(200).json({ success: true, session });
-  } catch (error: any) {
-    return res.status(400).json({ error: error.message });
-  }
+// Step 1: the applicant types a mobile number. The API generates the code, so this service never holds it.
+app.post('/applications', async (req, res) => {
+  const { mobile } = req.body ?? {}; // Express 5 leaves req.body undefined when no JSON was sent
+  if (typeof mobile !== 'string') return res.status(400).json({ error: 'VALIDATION_ERROR' });
+  const { status, result } = await otpApi('/otp/send', { phoneNumber: mobile }, crypto.randomUUID());
+  if (!result.success) return res.status(status).json({ error: result.error.code });
+  const applicationId = crypto.randomUUID();
+  applications.set(applicationId, {
+    mobile: result.data.phoneNumber,
+    otpRequestId: result.data.requestId,
+    mobileVerifiedAt: null,
+  });
+  return res.status(201).json({ applicationId, expiresAt: result.data.expiresAt });
 });
 
-// 2. Dispatch Live Session OTP (Triggered by Officer Console or App during Video Call)
-app.post('/api/vcip/send-live-otp', async (req: Request, res: Response) => {
-  try {
-    const { sessionId } = req.body;
-    const result = await VcipOtpEngine.dispatchLiveSessionOtp(sessionId);
-    return res.status(200).json(result);
-  } catch (error: any) {
-    return res.status(400).json({ error: error.message });
+// Step 2: the applicant types the code. The API checks it: 5 minutes, 3 tries, single use.
+app.post('/applications/:id/verify-mobile', async (req, res) => {
+  const application = applications.get(req.params.id);
+  if (!application) return res.status(404).json({ error: 'NOT_FOUND' });
+  const { code } = req.body ?? {};
+  if (typeof code !== 'string') return res.status(400).json({ error: 'VALIDATION_ERROR' });
+  const { status, result } = await otpApi('/otp/verify', { requestId: application.otpRequestId, otpCode: code });
+  if (!result.success) {
+    return res.status(status).json({ error: result.error.code, attemptsLeft: result.error.details?.attemptsLeft });
   }
+  application.mobileVerifiedAt = result.data.verifiedAt;
+  return res.json({ mobileVerified: true, mobile: application.mobile });
 });
 
-// 3. Verify Live OTP during Video Call Stream
-app.post('/api/vcip/verify-live-otp', async (req: Request, res: Response) => {
-  try {
-    const { sessionId, code } = req.body;
-    const result = await VcipOtpEngine.verifyLiveSessionOtp(sessionId, code);
-    return res.status(200).json(result);
-  } catch (error: any) {
-    return res.status(400).json({ error: error.message });
-  }
+// Step 3: the KYC steps (Aadhaar OTP e-KYC, the V-CIP call) open only for a number that passed the check.
+app.post('/applications/:id/start-kyc', (req, res) => {
+  const application = applications.get(req.params.id);
+  if (!application) return res.status(404).json({ error: 'NOT_FOUND' });
+  if (!application.mobileVerifiedAt) return res.status(409).json({ error: 'MOBILE_NOT_VERIFIED' });
+  return res.json({ applicationId: req.params.id, mobile: application.mobile, kyc: 'READY' });
 });
 
-app.listen(3000, () => console.log('Video KYC OTP Engine running on port 3000'));
+const port = Number(process.env.PORT) || 3000;
+app.listen(port, () => console.log(`Mobile check on http://localhost:${port}`));
 ```
 
----
+The transcript below is from our run against the local stub in the [Node.js OTP tutorial](/blog/send-otp-nodejs), whose code is always 482913. Your ids and times will differ.
 
-## Volume Estimates & Sample Cost Calculation for Video KYC
+```bash
+curl -s -X POST http://localhost:3000/applications -H "Content-Type: application/json" \
+  -d '{"mobile": "+919876543210"}'
+# {"applicationId":"ac17360c-88b0-43a0-96ab-43d8d985518c","expiresAt":"2026-12-24T19:12:57.225Z"}
 
-To evaluate authentication costs for digital lending, personal loans, or credit card onboarding, let's model a fintech platform executing 100,000 Video KYC sessions per month.
+curl -s -X POST http://localhost:3000/applications/ac17360c-88b0-43a0-96ab-43d8d985518c/start-kyc
+# {"error":"MOBILE_NOT_VERIFIED"}
 
-### Monthly OTP Volume Breakdown for 100,000 Initiated Video KYCs
+curl -s -X POST http://localhost:3000/applications/ac17360c-88b0-43a0-96ab-43d8d985518c/verify-mobile \
+  -H "Content-Type: application/json" -d '{"code": "000000"}'
+# {"error":"OTP_INVALID","attemptsLeft":2}
 
-```
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                        Monthly OTP Volume Model (100,000 Applicants)                   │
-├──────────────────────────┬──────────────────────────┬──────────────────────────────────┤
-│ Stage 1: Pre-Call SMS    │ 100,000 Applications     │ 100,000 SMS OTPs                 │
-│ Stage 2: Live Video Call │ 90,000 Reach Video Stage │ 90,000 Live Session OTPs         │
-│ Stage 3: Contract E-Sign │ 80,000 Pass Video Check  │ 80,000 E-Sign Disbursal OTPs     │
-├──────────────────────────┼──────────────────────────┼──────────────────────────────────┤
-│ Total Monthly OTP Volume │                          │ **270,000 Total OTP Dispatches** │
-└──────────────────────────┴──────────────────────────┴──────────────────────────────────┘
-```
+curl -s -X POST http://localhost:3000/applications/ac17360c-88b0-43a0-96ab-43d8d985518c/verify-mobile \
+  -H "Content-Type: application/json" -d '{"code": "482913"}'
+# {"mobileVerified":true,"mobile":"+919876543210"}
 
-### Cost Calculation Table
-
-Comparing StartMessaging’s flat-rate ₹0.25/OTP API against legacy SMS gateways charging ₹0.40/OTP with hidden DLT fees:
-
-| Expense Element | StartMessaging DLT-Free API | Legacy SMS Gateway Route | Monthly Cost Savings |
-|---|---|---|---|
-| **Pre-Call OTPs (100,000)** | ₹25,000 (@ ₹0.25) | ₹40,000 (@ ₹0.40) | ₹15,000 saved |
-| **Live Session OTPs (90,000)** | ₹22,500 (@ ₹0.25) | ₹36,000 (@ ₹0.40) | ₹13,500 saved |
-| **Contract E-Sign OTPs (80,000)**| ₹20,000 (@ ₹0.25) | ₹32,000 (@ ₹0.40) | ₹12,000 saved |
-| **DLT Portal Maintenance Fees** | **₹0** | ₹2,500 / month | ₹2,500 saved |
-| **Wasted Video SDK Minutes** | **₹0** (Sub-3s delivery prevents timeouts) | ₹45,000 (15,000 min dropped @ ₹3/min) | ₹45,000 saved |
-| **Total Monthly Spend** | **₹67,500** | **₹155,500** | **₹88,000 / month saved** |
-
-By eliminating delayed delivery timeouts, StartMessaging saves digital lending platforms nearly ₹88,000 per month in combined SMS costs and wasted Video SDK streaming minutes.
-
----
-
-## RBI Compliance, Fraud Prevention & Audit Readiness Checklist
-
-To ensure your V-CIP implementation withstands mandatory RBI compliance audits and prevents deepfake/identity spoofing attacks, implement these technical safeguards:
-
-```
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                        RBI V-CIP Security Control Layers                               │
-├───────────────────┬───────────────────┬───────────────────┬────────────────────────────┤
-│ Geo-Location      │ Facial Liveness   │ Cryptographic     │ Immutable Audit    │
-│ Geotagging        │ & Aadhaar Matching│ OTP Hash Storage  │ Log Retention              │
-│ Verifies user     │ Ensures facial    │ Prevents session  │ Retain video & logs        │
-│ is within India   │ match vs e-KYC    │ hijacking         │ for 10 years               │
-└───────────────────┴───────────────────┴───────────────────┴────────────────────────────┘
+curl -s -X POST http://localhost:3000/applications/ac17360c-88b0-43a0-96ab-43d8d985518c/start-kyc
+# {"applicationId":"ac17360c-88b0-43a0-96ab-43d8d985518c","mobile":"+919876543210","kyc":"READY"}
 ```
 
-1. **Mandatory Geotagging:** RBI V-CIP guidelines require catching the customer's exact GPS geo-coordinates. Verify that the user is physically located within the territorial boundaries of India during the video call.
-2. **Facial Liveness & Aadhaar Matching:** Match the live video stream against the customer's Aadhaar photo using AI facial recognition with a minimum 80% confidence score.
-3. **Cryptographic OTP Session Binding:** Hash OTP codes with session tokens to prevent an attacker from reusing an OTP obtained in a separate login flow to bypass a live Video KYC check.
-4. **10-Year Audit Trail Storage:** Store video recordings, concurrent SMS OTP dispatch logs, DLR timestamps, and officer notes in encrypted, immutable cloud storage for a minimum of 10 years per RBI audit directives.
-5. **Multi-Operator Fallback Routing:** Ensure your SMS provider uses multi-carrier failover. If Reliance Jio or Bharti Airtel experiences local tower congestion, the API must instantly switch pipelines to deliver the live OTP under 3 seconds.
+**What was checked.** The file passed `node --check` and ran on Node.js 26.4.0 with Express 5.3.0 against that stub, so no real SMS was sent. A second use of the right code answered `OTP_ALREADY_VERIFIED`, and an unknown application id answered `NOT_FOUND`. Started without `STARTMESSAGING_API_KEY`, it stopped with a message naming the variable, and a POST with no JSON body answered `400 VALIDATION_ERROR`. Nothing here was run against the live API, UIDAI or a V-CIP platform.
 
----
+Three things to add before production. Put a resend timer of 30 to 60 seconds in the app, because a fourth OTP to one number within 5 minutes is refused with `400 RATE_LIMIT_EXCEEDED`. Keep the idempotency key with the application and reuse it when a send times out, so a retry cannot send a second SMS. And store the verified number with the application: paragraph 44(2) permits transactions only from the mobile number used for account opening.
+
+## What do the OTPs cost at 1,00,000 applications a month?
+
+At most ₹25,000 a month for the number check, on stated assumptions. Say a lender receives 1,00,000 applications a month and checks every mobile number once: 1,00,000 × ₹0.25 = ₹25,000, and less in practice because an OTP the operator does not deliver is not charged. If one applicant in ten asks for a second code, the ceiling is 1,10,000 × ₹0.25 = ₹27,500.
+
+| Item | Volume a month | Cost |
+|---|---|---|
+| Mobile number check, one OTP each | 1,00,000 | 1,00,000 × ₹0.25 = ₹25,000 at most |
+| Second code for one applicant in ten | 10,000 | 10,000 × ₹0.25 = ₹2,500 at most |
+| Verifying the codes | 1,10,000 | ₹0 |
+| Aadhaar OTP authentication | not ours | Priced by UIDAI and your authentication provider; no figure here |
+| Video platform and staff time | not ours | No figure here |
+
+The price is ₹0.25 per delivered OTP, from a prepaid wallet with no monthly fee, as the [pricing page](/pricing) sets out. The only thing added is Razorpay's gateway fee when you top up: 2% plus GST on that fee. Volume has a ceiling too: the send endpoint accepts 200 requests in 10 seconds, which is 1,200 a minute, and answers `429` with `Retry-After` beyond that. For where OTPs sit in the rest of a loan journey, see the guide to [OTP for NBFC loan apps](/blog/otp-nbfc-loan-apps-india).
 
 ## Frequently Asked Questions
 
-**Q: Is an SMS OTP mandatory during an RBI Video KYC (V-CIP) session?**
+**Q: Is an SMS OTP mandatory during an RBI video KYC (V-CIP) call?**
 
-A: Yes. The RBI Master Direction on KYC mandates that Regulated Entities (REs) must validate the customer's identity during a live V-CIP video call using real-time authentication factors, including an SMS OTP sent to the customer's registered mobile number, alongside facial liveness checks and Aadhaar e-KYC validation.
+A: No. Paragraph 27 of the KYC Directions lists the V-CIP standards and none of them is an SMS OTP sent by the bank or NBFC during the call. The only OTP in the V-CIP procedure is Aadhaar OTP e-KYC, which is one of four ways to obtain identification information.
 
-**Q: What is the maximum acceptable SMS OTP delivery latency during a live Video KYC call?**
+**Q: Can a bank or NBFC open an account with Aadhaar OTP alone?**
 
-A: In a live V-CIP session, SMS OTP delivery latency must strictly remain under 5 seconds (ideally 2 to 3 seconds). Because bank compliance officers operate under a strict 3-minute video verification window per applicant, delivery delays beyond 15 seconds lead to WebRTC video call disconnections, compliance timeouts, and wasted Video SDK streaming fees.
+A: Yes, under paragraph 25, with limits: deposits up to ₹1 lakh in aggregate balance and ₹2 lakh of credits in a financial year, term loans up to ₹60,000 in a year, and no more than one year of operation unless full identification or V-CIP is completed. The customer must also declare that no other such account exists with another regulated entity.
 
-**Q: How does StartMessaging guarantee fast OTP delivery during Video KYC calls?**
+**Q: Does the RBI's 2025 authentication direction apply to video KYC?**
 
-A: StartMessaging routes authentication messages through direct, enterprise-grade carrier channels pre-configured with 6-character DLT headers (`STARTM`). By bypassing standard promotional queues and utilizing multi-operator carrier failover, StartMessaging achieves sub-3-second P95 delivery SLAs across Jio, Airtel, Vi, and BSNL networks.
+A: No. The Authentication Mechanisms for Digital Payment Transactions Directions, 2025 apply to payment system providers and participants for domestic digital payment transactions, with compliance by 1 April 2026 and a separate date of 1 October 2026 for certain cross-border card transactions. Customer identification is governed by the KYC Directions.
 
-**Q: How long must banks and NBFCs retain Video KYC recordings and OTP audit logs under RBI rules?**
+**Q: How long must V-CIP recordings and KYC records be kept?**
 
-A: RBI regulations mandate that Regulated Entities must retain full V-CIP video recordings, facial matching logs, geotagging coordinates, and timestamped SMS OTP delivery receipts for a minimum of 10 years from the date of account closure or loan tenure completion.
+A: Paragraph 27(3) requires all V-CIP data and recordings to be stored in systems located in India with date and time stamps, and applies the general record rules. Those require identification records for at least five years after the business relationship has ended. Neither the banks' text nor the NBFC text sets 10 years for V-CIP.
+
+**Q: Can the StartMessaging OTP API send the OTPs that the KYC Directions require?**
+
+A: No. Aadhaar OTP runs on UIDAI's facility, the Digital KYC signature OTP must contain specific words, and every OTP through our API is one fixed message. Our OTP fits only the check of the mobile number before KYC, which is an application control and not a KYC step.
 
 ---
 
-After integrating StartMessaging’s sub-3-second OTP API into RupeeLend’s V-CIP engine, Meera reduced live Video KYC call disconnections by 88%. Loan applicants received authentication codes instantly while on video calls, boosting onboarded completion rates to 94% and saving RupeeLend over ₹88,000 monthly in wasted video streaming minutes and SMS fees.
-
-Building an RBI-compliant onboarding flow for your app? [Sign up for StartMessaging](https://app.startmessaging.com/register) to access high-speed, DLT-free SMS OTP delivery at ₹0.25/OTP, or explore our [OTP API documentation](/otp-api) to ship fast e-KYC verification in under 5 minutes.
+Read paragraphs 24 to 27 and 44 in your own entity's KYC Directions before you draw the flow, then add the mobile number check in front of it. To try the check, [create a StartMessaging account](https://app.startmessaging.com/register); a one-time KYC of 1 to 2 business days comes before live sending.

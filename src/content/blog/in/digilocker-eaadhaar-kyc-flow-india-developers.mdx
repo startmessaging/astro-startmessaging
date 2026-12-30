@@ -1,92 +1,233 @@
 ---
-title: "DigiLocker eAadhaar and KYC: What App Developers Integrate (and What OTP Still Does)"
-description: "How DigiLocker eAadhaar XML fits into Indian KYC stacks, where SMS OTP still appears in the citizen consent journey, and the pitfalls fintech teams hit."
+title: "DigiLocker e-Aadhaar KYC in India: Developer Guide (2027)"
+description: "DigiLocker e-Aadhaar KYC for developers: the consent flow, a tested Node.js sample with the HMAC check, partner terms, RBI limits and where your own OTP fits."
 publishedAt: "2026-05-11"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: compliance
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "DigiLocker API India developers"
-  - "eAadhaar XML KYC"
-  - "DigiLocker integration fintech"
-  - "Aadhaar OTP vs DigiLocker"
-  - "paperless KYC India developers"
-  - "UIDAI KYC OTP flow"
-  - "India Stack KYC developers"
+  - "digilocker e-aadhaar kyc"
+  - "digilocker api integration"
+  - "eaadhaar xml kyc"
+  - "digilocker integration nodejs"
+  - "aadhaar otp vs digilocker"
+  - "digilocker requester api"
+  - "paperless kyc india developers"
 relatedSlugs:
   - "uidai-aadhaar-otp-rules"
-  - "dpdp-act-otp-compliance-india"
+  - "rbi-video-kyc-otp-verification-india"
   - "otp-nbfc-loan-apps-india"
   - "otp-fintech-india"
 featured: false
+summary: "DigiLocker gives your app a user's e-Aadhaar as an XML file after the user signs in and agrees on DigiLocker's own page. You register as a requester, use an OAuth 2.0 flow with PKCE, check each file against its HMAC header, and compare it with your applicant. You never send or see an Aadhaar OTP. For an NBFC, DigiLocker alone leaves the customer marked high-risk."
 ---
 
+DigiLocker e-Aadhaar KYC lets a user hand your app their Aadhaar details as an XML file, with their consent, from their own DigiLocker account. Your server sends them to DigiLocker's page, gets a code back, swaps it for a token, and downloads the file. You never handle an Aadhaar OTP, and you must be an approved requester first.
 
-Indian KYC conversations often jump between "Aadhaar
-        OTP" and "DigiLocker pull." They solve different
-        layers: **UIDAI OTP** proves control of the Aadhaar
-        number at a point in time, while 
-        **DigiLocker document share** proves the user consents
-        to release a signed XML snapshot to your relying party. Product and
-        backend teams need both mental models.
+This guide has the current endpoints, a server sample we ran, the partner terms that affect your database, and the point where RBI says DigiLocker is not enough. It follows DigiLocker's requester specification version 2.4 (dated 9 September 2026), read on 25 December 2026. The mobile number check that comes before it is separate, and any [OTP API](/otp-api) can do that. This is informational content, not legal advice.
 
+## How does the DigiLocker e-Aadhaar flow work?
 
-## Roles: DigiLocker, UIDAI, and Your App
+It is an OAuth 2.0 authorisation code flow with PKCE, in three calls and a clean-up. All the paths sit under `https://digilocker.meripehchaan.gov.in/public`.
 
-DigiLocker acts as a document vault and consent broker. Your mobile or
-        web app deep-links or embeds the DigiLocker experience, receives a
-        token or file, and then validates XML signatures inside your KYC
-        service. You still own fraud rules, deduplication, and 
-        [database design](/blog/otp-database-schema-best-practices) 
-        for applicant records.
+| Step | Path | What happens |
+|---|---|---|
+| 1. Ask | `GET /oauth2/1/authorize` | The user signs in on DigiLocker's page and approves the documents and purpose you named |
+| 2. Swap | `POST /oauth2/2/token` | Your server sends the code, your client secret and the PKCE verifier, and gets an access token |
+| 3. Fetch | `GET /oauth2/3/xml/eaadhaar` | You receive the e-Aadhaar data as XML, with an `hmac` header |
+| 4. Clean up | `POST /oauth2/1/revoke` | You cancel the token, which could otherwise be used until it expires |
 
+Older samples use the hosts and versions from the 2021 documents, so check any copied code against the [current specification](https://cdn.apisetu.gov.in/portal/assets/Requester-MeriPehchaan-APISpecificationv2.4.pdf). Four parameters on the first call are now required and often missing from those samples: `code_challenge`, `code_challenge_method` (only `S256`), `purpose` and `service_name`. DigiLocker shows the last two to the user, and they may contain only letters, numbers, spaces and underscores.
 
-## Where OTP Still Appears
+## What does the server code look like?
 
+One function starts the consent and one finishes it. The client secret stays on the server throughout.
 
-- User login to DigiLocker if they do not use Aadhaar face auth.
-- Fallback when document issuance throttles or session expires.
-- Separate **mobile verification OTP** for your own app account — unrelated to Aadhaar but often confused in support tickets.
+```javascript
+// digilocker.mjs: fetch e-Aadhaar XML from DigiLocker with the user's consent.
+// Node.js 18 or newer, no packages. Endpoints from DigiLocker's requester specification 2.4.
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
+const BASE = process.env.DIGILOCKER_BASE_URL || 'https://digilocker.meripehchaan.gov.in/public';
+const { DIGILOCKER_CLIENT_ID, DIGILOCKER_CLIENT_SECRET, DIGILOCKER_REDIRECT_URI } = process.env;
 
+// Step 1: build the consent page address. Keep state and codeVerifier in the user's server-side session.
+export function startConsent({ verifiedMobile } = {}) {
+  const state = randomBytes(24).toString('base64url');
+  const codeVerifier = randomBytes(48).toString('base64url'); // 64 characters
+  const url = new URL(`${BASE}/oauth2/1/authorize`);
+  url.search = new URLSearchParams({
+    response_type: 'code',
+    client_id: DIGILOCKER_CLIENT_ID,
+    redirect_uri: DIGILOCKER_REDIRECT_URI,
+    state,
+    code_challenge: createHash('sha256').update(codeVerifier).digest('base64url'),
+    code_challenge_method: 'S256',
+    purpose: 'KYC',
+    service_name: 'Account opening',
+    // Only for a user with no DigiLocker account, and only a number you have checked yourself.
+    ...(verifiedMobile && { dl_flow: 'signup', verified_mobile: verifiedMobile }),
+  });
+  return { url: url.toString(), state, codeVerifier };
+}
 
-For SMS OTP to your app login, providers such as 
-        [StartMessaging](/dlt-free-otp) stay relevant even
-        when KYC moves to DigiLocker-first onboarding.
+// Step 2: call this from the redirect_uri route. session holds the state and codeVerifier from step 1.
+export async function fetchEaadhaar({ code, state, error }, session) {
+  const { state: expectedState, codeVerifier } = session ?? {};
+  if (!expectedState || state !== expectedState) throw new Error('STATE_MISMATCH');
+  // One callback for each consent. If your session store needs an explicit save, do it here.
+  delete session.state;
+  delete session.codeVerifier;
+  if (error || !code) throw new Error(error || 'CODE_MISSING');
 
+  const tokenResponse = await fetch(`${BASE}/oauth2/2/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      client_id: DIGILOCKER_CLIENT_ID,
+      client_secret: DIGILOCKER_CLIENT_SECRET,
+      redirect_uri: DIGILOCKER_REDIRECT_URI,
+      code_verifier: codeVerifier,
+    }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!tokenResponse.ok) throw new Error(`TOKEN_FAILED_${tokenResponse.status}`);
+  const { access_token: accessToken } = await tokenResponse.json();
 
-## eAadhaar XML vs Masked Aadhaar
+  try {
+    const file = await fetch(`${BASE}/oauth2/3/xml/eaadhaar`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!file.ok) throw new Error((await file.json().catch(() => ({}))).error || `EAADHAAR_${file.status}`);
 
-Teams may receive masked Aadhaar numbers alongside demographic
-        fields. Your matching logic against PAN or bureau data must tolerate
-        masking rules and version changes in issued XML schemas — version pin
-        your XSD validators and monitor for format updates.
+    // The hmac header is Base64(HMAC-SHA256(file, client secret)). Check the raw bytes, before parsing.
+    const body = Buffer.from(await file.arrayBuffer());
+    const expected = createHmac('sha256', DIGILOCKER_CLIENT_SECRET).update(body).digest();
+    const received = Buffer.from(file.headers.get('hmac') || '', 'base64');
+    if (received.length !== expected.length || !timingSafeEqual(received, expected)) throw new Error('HMAC_MISMATCH');
+    return body.toString('utf8');
+  } finally {
+    // Done with the token. Make any other call, such as user details, before this line.
+    await revoke(accessToken);
+  }
+}
 
+// Best effort: a failed revoke must not hide the result above.
+async function revoke(token) {
+  const basic = Buffer.from(`${DIGILOCKER_CLIENT_ID}:${DIGILOCKER_CLIENT_SECRET}`).toString('base64');
+  const response = await fetch(`${BASE}/oauth2/1/revoke`, {
+    method: 'POST',
+    headers: { Authorization: `Basic ${basic}`, 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ token, token_type_hint: 'access_token' }),
+    signal: AbortSignal.timeout(5_000),
+  }).catch(() => null);
+  if (!response?.ok) console.warn('DigiLocker token was not revoked');
+}
+```
 
-## Storage, Redaction, and DPDP Minimisation
+We ran this on Node.js 26.4.0 on 25 December 2026 against a local stub that imitates the server calls. A normal run returned the XML and cancelled the token. Everything below ended in an error:
 
-Pair this implementation with 
-        [DPDP minimisation guidance](/blog/dpdp-act-otp-compliance-india)
-        . Avoid logging raw XML in application logs. Use short-lived pre-signed
-        URLs if analysts must inspect documents, and redact Aadhaar numbers in
-        every UI surface.
+| What we tried | Error |
+|---|---|
+| A wrong `state`, or the same callback a second time | `STATE_MISMATCH`, with no call to DigiLocker |
+| The user says no on the consent page | `access_denied`, with no token call |
+| A bad code | `TOKEN_FAILED_400` |
+| A file changed in transit, or sent without the header | `HMAC_MISMATCH` |
+| An account with no Aadhaar | `aadhaar_not_linked` |
+| No answer to the token call or the download | `TimeoutError` after 15 seconds |
 
+It was not run against DigiLocker, which needs an approved client id.
 
-## Engineering Patterns
+The sample removes `state` and `codeVerifier` from the session at the first callback, so after a refusal or a timeout the user starts the consent again. If several servers share a session store, read and delete the pair in one step, such as Redis `GETDEL`. In our run, two callbacks that each held their own copy of the session both passed.
 
+### Is it your applicant's file?
 
-- Treat DigiLocker callback as an **event** into your state machine (received, verified, rejected).
-- Verify XML signatures before marking KYC complete; do not trust client-side uploads without signature validation.
-- Correlate DigiLocker session id with your user id using a server-side nonce to prevent session fixation across tabs.
+The sample cannot tell you, so your code has to check. A valid HMAC shows the file came from DigiLocker, not that it belongs to your applicant. Anyone can sign in on DigiLocker's page, and in our stub run a second person's file was accepted without an error.
 
+Compare the name and date of birth in the file with the application, and refuse a mismatch. The user details call (`GET /oauth2/1/user`) also returns the name, date of birth, photo and mobile number registered with DigiLocker, so you can compare that number with the one you checked. Make that call before the token is cancelled. Then treat the result as an event in your own records: received, checked, accepted or refused.
 
+## Which OTPs will the user see?
 
-## FAQ
+Usually two. DigiLocker may also ask the user to repeat Aadhaar eKYC on its own page. None is an Aadhaar OTP that you requested.
 
-DigiLocker reduces repeated Aadhaar OTP fatigue for users who already
-        trust the vault, but it does not replace your obligation to secure
-        onboarding, device integrity, and downstream 
-        [fintech OTP](/blog/otp-fintech-india) for
-        transactions.
+| Code | Who sends it | Why |
+|---|---|---|
+| DigiLocker sign-in or sign-up | DigiLocker | To open the user's account on its own page |
+| Your app's number check | You | To confirm the mobile number on the application |
 
+The two in the table can be joined. If the user has no DigiLocker account, you may send them to its sign-up page with `dl_flow=signup` and pass `verified_mobile`. The specification says DigiLocker then skips its own mobile OTP step and treats the number "as a verified mobile number by the trusted client application". That makes your check matter more, so pass a number only when this user has confirmed it in this session.
+
+For that check, StartMessaging sends one fixed message, `Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.`, at ₹0.25 per delivered OTP and with [no DLT registration](/dlt-free-otp) of your own. It proves control of a phone number and is not an Aadhaar service. Asking UIDAI for an Aadhaar OTP is a different route with its own approval, covered in [UIDAI Aadhaar OTP rules](/blog/uidai-aadhaar-otp-rules).
+
+## Who can become a requester, and on what terms?
+
+Any organisation registered in India with a working website can apply, private companies and proprietorships included. The National [e-Governance](/blog/otp-government-citizen-services-india) Division (NeGD) approves each use case. Its onboarding procedure of 5 June 2024 asks for an email address on your own domain, a digital signature and a telephone check, and it says: "No requests of temporary access for any testing purpose etc. will be entertained." So plan your build around a stub like ours.
+
+The terms for requesters, updated on 2 June 2025, reach into your product:
+
+- **Storage.** You may not store, cache or copy a document beyond the transaction, except where a law requires it (clause 6(b)).
+- **Location.** Data must not be stored or sent outside India without authorisation (clause 18).
+- **Incidents.** You report a security incident to NeGD within 24 hours of finding it (clauses 4(e) and 13).
+- **Audit.** You have the integration audited every year by a CERT-In empanelled auditor (clause 15).
+- **Group companies.** A subsidiary needs NeGD's written approval before it uses your access (clause 17).
+- **Price.** "Currently, there are no platform charges applicable" (clause 9).
+
+## Is DigiLocker e-Aadhaar enough for KYC?
+
+That depends on your regulator, and for lenders the answer is "only as a start". RBI's [KYC Directions for NBFCs](https://www.rbi.org.in/Scripts/BS_ViewMasDirections.aspx?id=12943) (RBI/DOR/2025-26/361) treat a document issued to a DigiLocker account as an equivalent e-document, and attach conditions.
+
+| How you use it | What the Directions add |
+|---|---|
+| As an identity document (paragraph 23) | Verify the digital signature under the IT Act, and take a live photo |
+| Inside a video KYC call (paragraph 27) | It is one of four accepted sources. The video must follow within three working days |
+| Alone, with no meeting or video (paragraph 44) | Offer video KYC first if you have it. Otherwise confirm the current address, verify the PAN, and take the first payment from the customer's own KYC-complied bank account. Allow transactions only from the mobile number used to open the account, and link no other number for OTPs. The customer stays high-risk until a face-to-face check or video KYC |
+
+The HMAC check in the sample is not the digital signature in the first row. The HMAC shows that the file reached you unchanged from DigiLocker. The signature shows who issued the document. Neither shows whose application it belongs to. The specification does not describe a signature inside the e-Aadhaar XML, so ask NeGD during onboarding what the file carries and which certificate to check it against.
+
+For insurers, IRDAI's guidelines also accept documents issued to DigiLocker during video identification, as [IRDAI OTP rules](/blog/irdai-otp-rules-insurance-india) explains. An app with no KYC duty should ask whether it needs Aadhaar data at all.
+
+## What should you keep?
+
+Keep the outcome and drop the file, unless a law tells you to hold it. Banks and lenders must keep identification records, for at least five years after the relationship ends. Most other apps have no such duty, and the DigiLocker terms then say the file goes.
+
+A small record is enough for most purposes: the consent time, the purpose shown, the document type, the fields you compared, the result, and the HMAC of the file. Never write the XML, the access token or an Aadhaar number to application logs. If you show the number on a screen, show the last four digits only. The [DPDP guide](/blog/dpdp-act-sms-otp-india-developer-compliance-guide-2027) covers notice and deletion for the rest.
+
+## Which errors should you handle?
+
+Five, and each needs its own message to the user. The codes are from the specification.
+
+| Error | Meaning | What to do |
+|---|---|---|
+| `aadhaar_not_linked` (404) | The account has no Aadhaar linked | Explain it, and offer another document |
+| `aadhaar_not_available` (404) | DigiLocker needs the user to do Aadhaar eKYC again | Send them back to DigiLocker with that instruction |
+| `invalid_token` (401) | The token expired or is wrong. The sample response shows 3,600 seconds | Start the consent again |
+| `insufficient_scope` (403) | The user did not approve this document | Say why you need it, and ask once more |
+| An `error` on your redirect address | The user refused, or the request was wrong | Never treat a return to your site as success. The sample stops here and sends nothing on |
+
+The user details call returns an `eaadhaar` flag of Y or N. Check it before you ask for the file, and you avoid the first error.
+
+## Frequently Asked Questions
+
+**Q: Does DigiLocker replace the Aadhaar OTP for KYC?**
+
+A: It removes it from your side. The user signs in to DigiLocker and shares a document, so you make no Aadhaar OTP request to UIDAI and need no UIDAI appointment for this step. Aadhaar OTP e-KYC remains a separate route for entities that UIDAI has approved.
+
+**Q: Is the DigiLocker API free?**
+
+A: The requester terms of 2 June 2025 say no platform charges currently apply and that any future charge will be announced in advance. You still pay for your own yearly audit, and for any partner you use to integrate.
+
+**Q: Can a startup or a proprietorship use the DigiLocker API?**
+
+A: Yes, if NeGD approves it. The onboarding procedure lists private companies, partnerships and proprietorships among eligible partners, and asks for a registration in India, a functional website, an email on your own domain and a digital signature.
+
+**Q: Can I store the e-Aadhaar XML?**
+
+A: Only where a law or regulation requires you to. The DigiLocker terms bar storing or caching a document outside the transaction otherwise. Lenders and insurers have record rules that apply; most other apps should keep the result and delete the file.
+
+---
+
+Apply for requester access first, because you cannot test against DigiLocker without it, and build against a stub while you wait. For the number check in front of it, [create a StartMessaging account](https://app.startmessaging.com/register); a one-time KYC of 1 to 2 business days comes before live sending.

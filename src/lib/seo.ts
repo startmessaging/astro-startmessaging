@@ -30,6 +30,15 @@ export function buildHreflangLinks(
     });
 }
 
+/**
+ * <title> for a post. Google cuts titles at about 65 characters and prints the
+ * site name separately, so a long headline drops the brand.
+ */
+export function blogTitle(headline: string): string {
+  const branded = [`${headline} | StartMessaging Blog`, `${headline} | StartMessaging`];
+  return branded.find((t) => t.length <= 65) ?? headline;
+}
+
 /** Build canonical URL for a country + slug */
 export function buildCanonical(country: Country, slug: string): string {
   const prefix = urlPrefix(country);

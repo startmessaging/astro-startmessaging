@@ -1,6 +1,6 @@
 ---
-title: "Getting Started with SMS API"
-description: "Set up SMS messaging with StartMessaging. Send transactional and OTP messages at Rs 0.25 per message."
+title: "Getting Started with the OTP SMS API"
+description: "Send OTP SMS to Indian mobile numbers with one API call at Rs 0.25 per delivered OTP, with no DLT registration of your own."
 product: sms
 order: 1
 countries: ["in"]
@@ -8,101 +8,119 @@ countries: ["in"]
 
 ## Overview
 
-StartMessaging's SMS API lets you send transactional and OTP messages across India at **Rs 0.25 per SMS**. We support both DLT-registered and DLT-free (pre-registered) messaging.
+StartMessaging sends one-time passwords by SMS to Indian mobile numbers for **Rs 0.25 per delivered OTP**. We generate the code, deliver it, and check it when your user types it in. You can also send a code of your own. You do not need your own DLT registration: OTPs go out under our registered sender and approved message.
 
 ---
 
-## Prerequisites
+## Step 1: Create your account
 
-- A **StartMessaging account** with SMS service enabled.
-- An **API Key** generated from your dashboard (prefixed with `sm_live_`).
+1. Sign up at [app.startmessaging.com](https://app.startmessaging.com).
+2. Verify your mobile number.
+3. Submit your business details (KYC). The API answers `403` until they are approved, usually within 1–2 business days.
 
----
+## Step 2: Create an API key
 
-## Step 1: Choose Your Route
+Open **API Keys** in the dashboard and create one. It starts with `sm_live_` and is shown once, so store it safely. Keep it on your server, never in a website or mobile app.
 
-| Feature | DLT Free OTP | DLT Route |
-|---------|---------------|-----------|
-| **Availability** | Live, self-serve | Available on request |
-| **Setup time** | Instant (< 5 minutes) | 3-7 business days |
-| **DLT registration** | Not required | Required by TRAI |
-| **Sender ID** | Shared ID | Custom branded ID |
-| **Price** | Rs 0.25/SMS | [Contact us](/contact) |
-| **Endpoint** | `POST /otp/send` | `POST /otp/send` |
-
-The DLT route with a custom branded sender ID is **available on request**, not self-serve. [Contact us](/contact) to set it up. OTPs on the DLT-free route need no DLT registration.
-
----
-
-## Step 2: Send Your First OTP
-
-All API requests require your API key passed in the `X-API-Key` header.
-
-### Request
+## Step 3: Send your first OTP
 
 ```bash
 curl -X POST https://api.startmessaging.com/otp/send \
   -H "Content-Type: application/json" \
   -H "X-API-Key: sm_live_your_api_key_here" \
+  -H "X-Idempotency-Key: $(uuidgen)" \
   -d '{
-    "phoneNumber": "+919876543210",
-    "templateId": "YOUR_TEMPLATE_ID",
-    "variables": {
-      "otp": "123456"
-    }
+    "phoneNumber": "+919876543210"
   }'
 ```
-
-### Response
 
 ```json
 {
   "success": true,
   "statusCode": 201,
-  "requestId": "req_abc123",
-  "timestamp": "2026-02-15T10:30:00.000Z",
+  "requestId": "req_fe3d7ab51f4a40be",
+  "timestamp": "2026-12-22T10:56:59.898Z",
   "data": {
-    "otpRequestId": "uuid-of-otp-request",
-    "messageId": "uuid-of-message",
-    "status": "queued",
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "expiresAt": "2026-12-22T11:01:59.894Z",
+    "attemptsLeft": 3,
+    "messageId": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+    "status": "sent",
     "phoneNumber": "+919876543210",
-    "createdAt": "2026-02-15T10:30:00.000Z"
+    "createdAt": "2026-12-22T10:56:59.894Z"
   }
 }
 ```
 
----
+> **Two different ids.** `data.requestId` is the OTP request, the one to verify with. The `requestId` at the top level identifies the HTTP call, for support.
 
-## Step 3: Check Delivery Status
+Your user receives:
 
-You can check the real-time delivery status of any message by polling the status endpoint with the `messageId` returned from the send request.
+> Your OTP is 123456. Do not share this code with anyone. Powered by Start Messaging.
 
-### Request
+## Step 4: Verify the code
+
+When the user types the code, send it with the `data.requestId` you got back:
 
 ```bash
-curl https://api.startmessaging.com/messages/uuid-of-message \
-  -H "X-API-Key: sm_live_your_api_key_here"
+curl -X POST https://api.startmessaging.com/otp/verify \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -d '{
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "otpCode": "482913"
+  }'
 ```
-
-### Response
 
 ```json
 {
   "success": true,
   "statusCode": 200,
+  "requestId": "req_2f0f6b0c1d2e4a55",
+  "timestamp": "2026-12-22T10:58:31.204Z",
   "data": {
-    "id": "uuid-of-message",
-    "status": "delivered",
-    "failureReason": null,
-    "deliveredAt": "2026-02-15T10:30:05.000Z"
+    "verified": true,
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "phoneNumber": "+919876543210",
+    "verifiedAt": "2026-12-22T10:58:31.201Z"
   }
 }
 ```
 
-The response contains the full message record; the fields above are the ones you will use most. Possible `status` values: `initiated`, `queued`, `sent`, `delivered`, `failed`, `expired`. You are charged only when the status becomes `delivered`.
+A wrong or expired code is an error response, never a success. See [Verify an OTP](/docs/auth-api/verify-otp).
 
----
+## Step 5: Check delivery
 
-## Step 4: Verify the OTP in Your Backend
+Use the `messageId` from the response:
 
-You generate the 4-6 digit OTP and pass it in `variables.otp`; StartMessaging only delivers it. Store a hash of the code with an expiry on your side and compare it when the user submits it. Hosted OTP generate + verify is available on request as part of the Auth API. [Contact us](/contact) if you need it.
+```bash
+curl https://api.startmessaging.com/messages/9fce002c-1519-422e-bff0-843a27dd3f0d \
+  -H "X-API-Key: sm_live_your_api_key_here"
+```
+
+```json
+{
+  "success": true,
+  "statusCode": 200,
+  "requestId": "req_78d5d703df2b44da",
+  "timestamp": "2026-12-22T10:57:04.120Z",
+  "data": {
+    "id": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+    "phoneNumber": "+919876543210",
+    "status": "delivered",
+    "renderedContent": "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.",
+    "failureReason": null,
+    "costAmount": "0.2500",
+    "createdAt": "2026-12-22T10:56:59.894Z",
+    "deliveredAt": "2026-12-22T10:57:02.310Z"
+  }
+}
+```
+
+The response also carries `userId`, `apiKeyId`, `statusHistory` and a few other fields, left out here.
+
+## Next steps
+
+- [Verify an OTP](/docs/auth-api/verify-otp)
+- [API reference](/docs/sms/send-sms): every field, error and limit
+- [Sending OTP without DLT](/docs/sms/non-dlt)

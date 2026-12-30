@@ -1,8 +1,8 @@
 ---
-title: "OTP for Fintech: 2FA, KYC, and Transactions"
-description: "How Indian fintech apps use OTP for two-factor authentication, KYC, transaction authorisation and UPI linking, with RBI compliance and security practices."
+title: "OTP for Fintech in India: Who Sends Each Code (2027)"
+description: "OTP for fintech in India: which codes your app sends, which belong to the bank, UIDAI or UPI, what RBI says a payment OTP must show, and what it costs."
 publishedAt: "2026-01-29"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: use-cases
 country: "in"
 author: "StartMessaging Team"
@@ -18,303 +18,140 @@ keywords:
 relatedSlugs:
   - "otp-ecommerce-india"
   - "otp-security-best-practices"
+  - "rbi-authentication-directions-2025-developer-guide"
+  - "sms-otp-bnpl-apps-india-kyc-rbi-compliance"
 featured: false
+summary: "A fintech app in India sends three OTPs of its own: at sign-up to check the mobile number, on a new device, and in account recovery. Card and transfer codes come from the issuer, Aadhaar codes from UIDAI, and UPI uses a PIN. RBI wants a payment OTP to name the merchant or the transaction, which a fixed SMS cannot do."
 ---
 
+An OTP in a fintech app in India belongs to one of four senders. Your app sends three codes: the sign-up number check, the new-device login and account recovery. The bank or card issuer sends the payment code, UIDAI's facility sends the Aadhaar code, and UPI asks for a PIN instead of an OTP.
 
-India's fintech ecosystem processes billions of digital transactions every month. From
-        UPI payments and digital lending to insurance and mutual fund platforms, every financial
-        action requires robust identity verification. OTP-based verification is not just a
-        convenience in fintech -- it is a regulatory requirement and a frontline defense against
-        financial fraud.
+This page is for teams building wallets, lending, investment and payment apps for Indian users. It maps each flow to its sender, sets out what the Reserve Bank's current directions say about payment OTPs and records, and prices the part you send yourself. Our [OTP API](/otp-api) fits that part and not the payment step, for a reason that is written into RBI's own text. This is informational content, not legal advice.
 
+## Which OTPs in a fintech app are yours to send?
 
-This guide covers the major OTP use cases in Indian fintech, the regulatory landscape
-        shaped by the RBI, security considerations specific to financial applications, and
-        practical implementation guidance for development teams.
+Three out of eight. In the other five, somebody else holds the account, the identity record or the payment credential, and your job is to hand the user over cleanly and read the result.
 
+| Moment in the app | What the user enters | Who sends or runs it | Can our OTP API send it? |
+|---|---|---|---|
+| Sign-up: check the mobile number | SMS OTP | Your app | Yes |
+| Login from a new device | SMS OTP, beside a PIN or biometric | Your app | Yes |
+| Account recovery, or a change of contact details | SMS OTP plus one more check | Your app | Yes |
+| Aadhaar e-KYC | Aadhaar OTP | UIDAI's e-KYC authentication facility | No |
+| Card payment or bank transfer | Two factors, often including an OTP | The issuer: the bank or non-bank that holds the account | No |
+| Linking a bank account to UPI, and paying | An SMS sent from the user's own phone, then a UPI PIN | The UPI app and the user's bank | No |
+| UPI AutoPay or a card mandate | UPI PIN, or the card issuer's factor | The issuer | No |
+| Accepting a loan's terms | Whatever the lender uses to record acceptance | The lender | Not a fit: our text cannot name the loan |
 
-## OTP in Indian Fintech
+A crypto exchange sorts its codes differently, and [what an SMS code may approve on an exchange](/blog/otp-crypto-web3-india) covers that.
 
-The scale of digital finance in India is staggering. UPI alone processed over 12 billion
-        transactions per month in 2025. Add to that credit card payments, digital lending,
-        insurance purchases, and investment transactions, and you have an ecosystem where OTP
-        verification happens hundreds of millions of times daily.
+The UPI rows surprise people. Google Pay's help pages (read on 25 December 2026) describe linking an account by an SMS that goes out from the phone, verifying with debit card details or Aadhaar, and creating a UPI PIN. They describe no code from the merchant or the fintech app. The mandate row is worked through in our guide to [UPI AutoPay authentication](/blog/upi-autopay-otp-authentication-subscription-apps-india).
 
+## How should the three codes you send work?
 
-For fintech companies, OTP serves multiple purposes simultaneously:
+Send a code when you need fresh evidence that this person holds this number, and use something on the device for everyday access.
 
+### Sign-up: the mobile number check
 
+**Trigger:** the user types a mobile number, before any KYC step. **Message:** one 6-digit code. **Timing:** at once, with a visible resend timer of 30 to 60 seconds.
 
-- **Identity verification:** Confirming that the person initiating an action is the actual account holder.
-- **Regulatory compliance:** Meeting RBI mandates for multi-factor authentication on financial transactions.
-- **Fraud prevention:** Adding a real-time verification layer that makes unauthorized transactions significantly harder to execute.
-- **Audit trail:** Creating a verifiable record of user consent for sensitive financial operations.
+This check is an application control, not KYC. It proves that the applicant can read SMS on the number, and nothing about who they are. It matters later: for accounts opened remotely without a video step or Aadhaar OTP e-KYC, RBI's KYC Directions permit transactions only from the mobile number used for account opening. Our guide to [video KYC and SMS OTP](/blog/rbi-video-kyc-otp-verification-india) names each paragraph and has a tested Node.js version of the check.
 
+### New device: enrol it, then stop sending codes
 
+**Trigger:** a login from a device the account has not used. **Message:** one code, beside the PIN, password or biometric. **Timing:** once for each device.
 
-Explore more industry-specific OTP implementations on our 
-        [use cases](/use-cases) page.
+After that, let the enrolled device be the possession factor. RBI's rules for banks' own mobile apps point the same way: the app must be bound to the device, the user must be told of each new device on more than one channel where several are allowed, and the bank "may implement alternatives to SMS-based OTP authentication mechanisms" (paragraph 68(6) and (7) of the Commercial Banks – Digital Payment Security Controls Directions, 2026).
 
+### Recovery and contact changes: never the code alone
 
-## Two-Factor Authentication (2FA)
+**Trigger:** a forgotten PIN or password, or a request to change the phone number or email. **Message:** a code to the number on record, plus a second check such as the old device or the email address. **Timing:** a short wait does no harm here.
 
-2FA is the most common OTP use case in fintech. It adds a second verification layer
-        beyond the password or biometric that the user provides during login.
+A person who has taken over the number receives the code as easily as the owner does. In India a replacement SIM has SMS barred for 24 hours, and after that only a SIM-change check tells the two apart: see [SIM swap fraud and app defence](/blog/sim-swap-fraud-india-otp-developer-defence-guide). For its non-bank payment system operators, RBI sets a cooling period of at least 12 hours after a change of registered mobile number or email before any online payment (paragraph 31(g) of the directions in the next section).
 
-### Login 2FA
+## What does RBI require of a payment OTP?
 
-When a user logs into a fintech app, the flow typically involves the password (or
-        biometric) as the first factor and an SMS OTP as the second factor. This is triggered on
-        every login, or selectively when the system detects an unfamiliar device, new IP address,
-        or unusual login time.
+Two factors for the payment, and a message that says what the payment is. Four current texts matter, and all of them were read on rbi.org.in on 25 December 2026.
 
-### Session Re-Authentication
+| Text | Who it binds | What it says about the code |
+|---|---|---|
+| [Authentication mechanisms for digital payment transactions Directions, 2025](https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=12898), RBI/2025-26/79 | Payment system providers and participants | At least two distinct factors; outside card present transactions, one of them "dynamically created or proven". SMS based OTP is in the list of factors |
+| [Commercial Banks – Digital Payment Security Controls Directions, 2026](https://www.rbi.org.in/Scripts/BS_ViewMasDirections.aspx?id=13642), RBI/DoS/2026-27/411, in force from 31 July 2026 | Commercial banks. A parallel text, RBI/DoS/2026-27/462, binds NBFCs that issue credit cards | Paragraph 47: "alerts and OTPs received by the customer for online transactions shall identify the merchant name, wherever applicable" |
+| [Cyber Resilience and Digital Payment Security Controls for non-bank Payment System Operators](https://www.rbi.org.in/Scripts/BS_ViewMasDirections.aspx?id=13751), RBI/DPSS/2026-27/475, 5 November 2026 | Authorised non-bank payment system operators | Paragraph 29(c): where the OTP is a factor, it "is mentioned at the end of the notification message and the message shall also refer the specific transaction" |
+| Digital Payments – E-mandate Framework, 2026, RBI/DPSS/2026-27/396, 21 April 2026 | Recurring payments by card, prepaid instrument and UPI | Registration and the first payment need an additional factor. Later debits need it above ₹15,000, or above ₹1,00,000 for insurance premiums, mutual funds and credit card bills |
 
-For sensitive operations within an already-authenticated session -- such as viewing full
-        account numbers, changing registered mobile numbers, or modifying beneficiary lists --
-        fintech apps trigger a fresh OTP. This prevents damage even if a session token is
-        compromised.
+Rows two and three decide the question of which SMS can carry a payment code. Every OTP through our API reads "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." It names no merchant, no amount and no transaction, and the code is not at the end. So it does not suit a payment authorisation message, whoever the issuer is. That message belongs to the bank or operator and its own registered SMS template.
 
-### Device Binding
+We also make no claim that an OTP sent through any provider satisfies these directions. The choice of factors, and the liability when a payment did not comply, sit with the issuer. The [paragraph-by-paragraph guide](/blog/rbi-authentication-directions-2025-developer-guide) covers that text in full.
 
-When a user installs a fintech app on a new device, OTP verification binds that device
-        to the account. Subsequent logins from the bound device can skip 2FA (based on risk
-        assessment), while any new device requires full verification.
+## Which rules are often attached to OTPs by mistake?
 
+Four statements are easy to get wrong, and the texts say something narrower. Check your own entity's version, because RBI issues separate directions for each type of lender and bank.
 
-A lending platform with 2 million active users might send 500,000-800,000 2FA OTPs per
-        month, accounting for both login verification and session re-authentication events.
+| Common claim | What the text says |
+|---|---|
+| "RBI requires an OTP before a loan is disbursed" | The digital lending chapter of the NBFC Credit Facilities Directions (RBI/DOR/2025-26/347, chapter III, paragraphs 6 to 30) does not contain the word OTP. It asks for a Key Facts Statement, digitally signed documents sent to the borrower's verified email or SMS, and consent for data collection with an audit trail. Our [BNPL guide](/blog/sms-otp-bnpl-apps-india-kyc-rbi-compliance) goes through it |
+| "OTP logs must be kept for five years" | No paragraph we read sets five years for OTP logs as such. The periods cover other records, and an OTP event kept inside one of them lasts as long as that record. An NBFC keeps transaction records for at least five years from the transaction, and identification records for at least five years after the relationship ends (KYC Directions, RBI/DOR/2025-26/361, paragraph 47). A non-bank payment system operator keeps audit logs for at least five years (paragraph 27(e) of the November 2026 text) |
+| "All OTP data must stay in India" | Payment system providers had to store payment data only in India under RBI's circular of 6 April 2018 (DPSS.CO.OD No.2785/06.08.005/2017-2018). RBI now marks that circular as superseded by its Payment Systems – Operational Governance Directions, 2026, dated 24 December 2026, so check the storage rule there. Digital lenders must store "all data" on servers in India (paragraph 14(4) of the Credit Facilities Directions). If either binds you, get the storage location of every vendor in writing, ours included |
+| "Mobile verification is part of KYC" | Customer identification rests on Aadhaar or another officially valid document, and on PAN or Form No. 60. A plain SMS OTP is your own control in front of it. The exception is the in-person Digital KYC process, where the lender sends an OTP with set wording as the customer's signature (paragraph 24(9)). Our fixed text cannot carry it |
 
+Investment and insurance apps answer to other regulators. The equivalents are in the notes on [stock broking apps](/blog/otp-stock-broking-apps-india) and [insurance apps](/blog/otp-insurance-apps-india).
 
-## KYC Verification Flows
+## What do your own codes cost at one lakh users?
 
-Know Your Customer (KYC) is mandatory for all financial services in India. OTP plays a
-        central role in multiple stages of the KYC process.
+About ₹4,675 a month if codes are for enrolment and recovery, and about ₹2,00,000 if every login sends one. These figures are arithmetic on stated assumptions, not measurements: an app with 1,00,000 monthly users at ₹0.25 per delivered OTP.
 
-### Mobile Number Verification
+| Use | Assumption | OTPs a month | Cost |
+|---|---|---|---|
+| New sign-ups | 10,000 | 10,000 | ₹2,500 |
+| New or reinstalled devices | 5% of users | 5,000 | ₹1,250 |
+| Recovery and contact changes | 2% of users | 2,000 | ₹500 |
+| Resends | One in ten of the above | 1,700 | ₹425 |
+| **Total** | | **18,700** | **₹4,675** |
+| For comparison: a code at every login | 8 logins a user | 8,00,000 | ₹2,00,000 |
 
-The first step in any fintech KYC is verifying the user's mobile number. This establishes
-        the primary communication channel and serves as the foundation for all subsequent
-        verification steps.
+An OTP that the operator does not deliver is not charged, so each figure is a ceiling. Razorpay's fee, 2% plus GST on that fee, is added when you top up the wallet; the [pricing page](/pricing) has the detail. The send endpoint accepts 200 requests in 10 seconds, which is 1,200 a minute, and answers `429` above that.
 
-### Aadhaar-Based eKYC
+## In what order should you build it?
 
-When users complete Aadhaar-based eKYC, UIDAI sends an OTP to the mobile number linked
-        with the Aadhaar card. While this OTP is sent by UIDAI (not by the fintech platform),
-        the platform needs to design seamless flows that guide users through this step without
-        confusion.
+Start with the flow that every user meets, and leave payment codes to the party that owns them.
 
-### Video KYC Phone Verification
+1. **Name your role for each flow.** Issuer, payment system operator, lender, lender's app or merchant. The texts above bind different ones.
+2. **Build the sign-up check.** `POST /otp/send` with the number, then `POST /otp/verify` with the `data.requestId` and the code the user typed. A code lasts 5 minutes, allows 3 tries and works once.
+3. **Add device enrolment.** Store the device against the account, and tell the user on a second channel when a new one is added.
+4. **Put a second check on recovery,** and a waiting period on a changed number.
+5. **Limit sends and wrong codes on your side.** The API allows 3 OTPs to one number in 5 minutes. Hourly caps, limits per user IP and lockouts are yours, and [OTP security best practices](/blog/otp-security-best-practices) has the numbers to start from. If you check codes yourself, count the try and refuse it above the limit in one atomic database step, before the code is compared. Reading the count, comparing and then adding one lets parallel guesses through.
+6. **Hand over payments.** Send the user to the issuer's page, the UPI app or your payment gateway, and act on the result from its server, not on what the browser reports.
 
-RBI-approved Video KYC (V-KYC) processes require that the customer's phone number be
-        verified before the video call begins. The platform sends an OTP to confirm the number
-        matches the one provided in the application, then initiates the video KYC session.
+Live sending needs a one-time KYC of your business, usually 1 to 2 business days. There are no delivery webhooks on the SMS API, so poll `GET /messages/:id` for `delivered` or `failed`.
 
-### Periodic Re-KYC
+## What should you measure?
 
-Financial institutions are required to re-verify customer information periodically. When
-        a re-KYC cycle is triggered, an OTP is sent to confirm the customer's mobile number is
-        still active before proceeding with document updates.
+Measure each flow by itself, because an average hides the one that is failing. Four numbers are enough to begin:
 
+- the share of codes that reach `delivered`, by flow and by hour, from your own polling;
+- the time from your send request to the correct entry, from your own timestamps;
+- the share of sends that end in a correct entry, where a sudden fall is also the first sign of abuse;
+- the number of accounts whose phone number changed, and how many of those paid someone within a day.
 
-## Transaction Authorization
+## Frequently Asked Questions
 
-Transaction OTPs are the highest-stakes use case in fintech. A failed or delayed OTP
-        during a payment can mean a lost transaction and a frustrated customer.
+**Q: Is OTP mandatory for fintech apps in India?**
 
-### Fund Transfer OTP
+A: No single rule makes an SMS OTP mandatory in every fintech app. RBI's 2025 authentication directions require two distinct factors for domestic digital payments, and SMS based OTP is one of the listed factors. Login and sign-up codes are your own control, unless a regulator's text for your type of entity says otherwise.
 
-When a user initiates a bank transfer (NEFT, RTGS, IMPS) through a fintech app, an OTP
-        is required to authorize the transaction. This is especially critical for transfers above
-        certain thresholds or to new beneficiaries.
+**Q: Can a fintech app send its own OTP to authorise a UPI payment?**
 
-### Investment Transactions
+A: It would add nothing to the payment. A UPI payment is authorised inside the UPI flow, normally with the UPI PIN, and the user never shares that PIN with the merchant or your app. An extra code of your own can protect a login or a settings change, not the debit.
 
-Mutual fund purchases, SIP registrations, stock trades above certain values, and
-        insurance premium payments all require OTP authorization. The OTP confirms that the
-        account holder is explicitly consenting to the financial commitment.
+**Q: Does the StartMessaging SMS show the amount or the merchant name?**
 
-### Loan Disbursement
+A: No. Every OTP is one fixed message with no amount, payee, merchant or app name. RBI's texts for banks and for non-bank payment operators ask a payment OTP to identify the merchant or the transaction, so use our API for sign-up, new-device and recovery codes, and leave payment codes to the issuer.
 
-Digital lending platforms send OTPs before disbursing loan amounts. The customer must
-        verify the OTP to confirm acceptance of the loan terms, creating a digital record of
-        consent that holds regulatory significance.
+**Q: Is SMS OTP being phased out for Indian fintech?**
 
-### Mandate Registration
+A: No. RBI's press release of 25 September 2025 says its framework "does not call for discontinuation of SMS based OTP as an authentication factor". Its rules for banks' mobile apps let a bank offer alternatives to SMS codes, and they require the app to be bound to the device.
 
-Setting up auto-debit mandates (eNACH, UPI AutoPay) for recurring payments like EMIs or
-        SIPs requires OTP verification. This ensures the customer explicitly authorizes the
-        recurring debit from their account.
+---
 
-
-Transaction OTPs demand the lowest possible latency. A customer waiting at a checkout
-        counter or confirming a time-sensitive trade cannot afford a 10-second delay.
-        StartMessaging delivers OTPs in under 2 seconds, which is critical for maintaining
-        completion rates. See our [delivery speed benchmarks](/features).
-
-
-## UPI Linkage and Account Binding
-
-UPI has become the backbone of digital payments in India. Several UPI operations require
-        OTP verification:
-
-
-
-- **Bank account linking:** When a user adds a bank account to a UPI app, the bank sends an OTP to the registered mobile number to verify ownership.
-- **UPI PIN reset:** Resetting the UPI PIN requires OTP verification of the registered mobile number before allowing the PIN change.
-- **New device registration:** Moving a UPI app to a new phone requires OTP verification to re-bind the account.
-
-
-
-While the bank sends these OTPs in most cases, fintech apps that operate as UPI
-        third-party app providers (TPAPs) may need to implement their own OTP layer for
-        additional security on top of the bank's verification.
-
-
-## Account Recovery and Security
-
-Account recovery in fintech carries higher stakes than in other industries. A compromised
-        financial account can lead to direct monetary loss.
-
-### Password Reset
-
-When a user forgets their password, OTP to the registered mobile number is the primary
-        recovery mechanism. In fintech, this is often combined with additional verification
-        (last transaction details, date of birth) before allowing a password reset.
-
-### Suspicious Activity Alerts
-
-When the fraud detection system flags unusual activity (login from a new geography,
-        unusually large transaction, multiple rapid transactions), the system can trigger an OTP
-        challenge before allowing the activity to proceed. This real-time intervention can stop
-        fraud in progress.
-
-### Account Freeze and Unfreeze
-
-If a user reports a compromised account, unfreezing it after investigation requires OTP
-        verification to ensure the legitimate owner is requesting the reactivation.
-
-
-## RBI Compliance Requirements
-
-The Reserve Bank of India has issued several directives that directly impact how fintech
-        companies implement OTP:
-
-
-
-- **Additional Factor of Authentication (AFA):** RBI mandates AFA for all card-not-present transactions and electronic payment transactions. OTP via SMS is one of the accepted AFA methods.
-- **Digital lending guidelines:** RBI requires explicit borrower consent (verifiable via OTP) before loan disbursement and for changes to loan terms.
-- **KYC norms:** Mobile number verification is mandatory as part of customer identification procedures for all regulated financial entities.
-- **Data localization:** Financial data, including OTP logs and verification records, must be stored within India. StartMessaging stores all data on Indian servers, ensuring compliance with data localization requirements.
-- **Audit trail retention:** Transaction records, including OTP verification events, must be retained for a minimum of 5 years for regulatory audit purposes.
-
-
-
-For more on data privacy requirements, see our guide on 
-        [OTP and data privacy in India](/blog/otp-data-privacy-india).
-
-
-## Security Best Practices for Fintech OTP
-
-Financial applications require stricter OTP security than other industries. Here are the
-        practices every fintech team should implement:
-
-### OTP Generation and Storage
-
-
-- Use cryptographically secure random number generation for OTP codes. Never use predictable sequences or time-based seeds that could be guessed.
-- Hash OTPs before storing them (bcrypt or similar). Never store plaintext OTPs in your database. StartMessaging hashes all OTPs with bcrypt -- the plaintext code is never persisted.
-- Use 6-digit OTPs for financial transactions. While 4-digit OTPs are acceptable for low-risk actions, 6 digits provide a significantly larger keyspace against brute force.
-
-
-### Attempt Limiting and Lockout
-
-
-- Limit OTP verification attempts to 3-5 per code. After exceeding attempts, invalidate the OTP and require a new one.
-- Implement progressive rate limiting on OTP send requests: allow 3 per 10 minutes, then enforce a 30-minute cooldown.
-- After multiple failed verification cycles, temporarily lock the account and notify the user through an alternate channel.
-
-
-### Delivery and Timing
-
-
-- Keep OTP validity to 3-5 minutes for transaction authorization. Shorter validity reduces the window for interception attacks.
-- Monitor OTP delivery rates in real time. If delivery rates drop below 95%, investigate immediately -- it could indicate a carrier issue or an attack.
-- Implement SMS provider failover so that if one provider goes down, traffic is automatically rerouted. StartMessaging handles this automatically with priority-based fallback across multiple providers.
-
-
-
-Read our detailed guide on 
-        [OTP security best practices](/blog/otp-security-best-practices) for
-        additional recommendations.
-
-
-## Implementation Guide
-
-Here is how to integrate StartMessaging's OTP API into a fintech application:
-
-### Getting Started
-
-
-- Create an account at  [app.startmessaging.com](https://app.startmessaging.com).
-- Generate an API key from the dashboard. The full key is shown once -- store it securely.
-- Add wallet balance for OTP sends.
-- Integrate the send and verify endpoints into your authentication and transaction flows.
-
-
-### Volume and Cost Estimates for Fintech
-      <div>
-      <table>
-        <thead>
-          <tr>
-            <th>Use Case</th>
-            <th>Monthly Volume (1M users)</th>
-            <th>Monthly Cost (Rs 0.25)</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td>Login 2FA</td>
-            <td>600,000</td>
-            <td>Rs 1,50,000</td>
-          </tr>
-          <tr>
-            <td>KYC Verification</td>
-            <td>50,000</td>
-            <td>Rs 12,500</td>
-          </tr>
-          <tr>
-            <td>Transaction Authorization</td>
-            <td>300,000</td>
-            <td>Rs 75,000</td>
-          </tr>
-          <tr>
-            <td>Account Recovery</td>
-            <td>20,000</td>
-            <td>Rs 5,000</td>
-          </tr>
-          <tr>
-            <td>Suspicious Activity Challenges</td>
-            <td>30,000</td>
-            <td>Rs 7,500</td>
-          </tr>
-          <tr>
-            <td>**Total**</td>
-            <td>**1,000,000**</td>
-            <td>**Rs 2,50,000**</td>
-          </tr>
-        </tbody>
-      </table>
-      </div>
-
-For a fintech platform with 1 million active users, the total OTP cost comes to
-        approximately Rs 2.5 lakhs per month -- a reasonable investment given the fraud prevention
-        value and regulatory compliance it provides.
-
-
-View our [OTP API reference](/otp-api) for complete endpoint
-        documentation, or see how 
-        [e-commerce platforms](/blog/otp-ecommerce-india) handle similar
-        scale challenges.
-
+Build the sign-up check first, then device enrolment, and keep payment codes with the issuer. To test the first two, [create a StartMessaging account](https://app.startmessaging.com/register) and send a code to your own number.

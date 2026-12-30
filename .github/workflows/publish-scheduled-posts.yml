@@ -1,22 +1,17 @@
 name: Publish scheduled blog posts
 
-# Backup for scheduled posts. The primary trigger is the Vercel Cron job that
-# calls /api/cron/publish at 09:00 IST (see `crons` in vercel.json).
+# Backup for scheduled posts. The primary trigger is the cron in
+# cloudflare/worker.mjs, which starts a Cloudflare build at 09:01 IST.
 #
 # A blog post with a future `publishedAt` is left out of the build
 # (src/lib/scheduled.mjs) and goes live at 09:00 IST on its date. This workflow
 # looks at every post that came due in the last 14 days and, if one still
-# answers 404 on the live site, asks Vercel to rebuild production. It is safe to
-# run at any time and any number of times.
+# answers 404 on the live site, pushes an empty commit to main, which makes
+# Cloudflare build the site again. It needs no secret, and it is safe to run at
+# any time and any number of times.
 #
 # GitHub starts scheduled runs late, often by hours, which is why this is only
 # the backup.
-#
-# Setup, once:
-#   1. Vercel > Project > Settings > Git > Deploy Hooks: create a hook for the
-#      production branch (main) and copy its URL.
-#   2. GitHub > Settings > Secrets and variables > Actions: add the URL as the
-#      repository secret VERCEL_DEPLOY_HOOK.
 
 on:
   schedule:
@@ -30,7 +25,7 @@ on:
         default: false
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: publish-scheduled-posts
@@ -66,14 +61,10 @@ jobs:
           echo "missing=$missing" >> "$GITHUB_OUTPUT"
           echo "Due posts not live: $missing"
 
-      - name: Trigger Vercel production build
+      - name: Start a Cloudflare build
         if: steps.due.outputs.missing != '0' || inputs.force == true
-        env:
-          VERCEL_DEPLOY_HOOK: ${{ secrets.VERCEL_DEPLOY_HOOK }}
         run: |
-          if [ -z "$VERCEL_DEPLOY_HOOK" ]; then
-            echo "::error::Repository secret VERCEL_DEPLOY_HOOK is not set"
-            exit 1
-          fi
-          curl --fail --silent --show-error -X POST "$VERCEL_DEPLOY_HOOK"
-          echo "Build triggered"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit --allow-empty -m 'chore: publish scheduled posts'
+          git push

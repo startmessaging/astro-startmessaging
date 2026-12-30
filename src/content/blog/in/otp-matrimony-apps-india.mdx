@@ -1,13 +1,14 @@
 ---
-title: "OTP for Matrimony Apps in India"
-description: "How matrimony apps in India use OTP for sign-up, profile verification, contact unlock and family handover, with fraud patterns and DPDP-friendly defaults."
+title: "OTP for Matrimony Apps in India: Whose Phone Gets the Code?"
+description: "OTP for matrimony apps in India: who gets the code when a parent runs the profile, how the son or daughter confirms it, numbers abroad, the rules and the cost."
 publishedAt: "2026-04-29"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: use-cases
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "matrimony app otp"
+  - "matrimonial website verification"
   - "shaadi otp"
   - "matchmaking otp india"
   - "matrimony verification"
@@ -18,73 +19,119 @@ relatedSlugs:
   - "otp-data-privacy-india"
   - "otp-bot-attacks-traffic-pumping"
 featured: false
+summary: "When a parent creates a matrimony profile, verify two phones. The parent's code opens the account. A second code, sent to the son or daughter from a page that shows the draft, puts the profile live. Our SMS reaches +91 numbers only, so relatives abroad confirm by email or WhatsApp. At ₹0.25 a code, 10,000 new profiles cost about ₹5,000."
 ---
 
+A matrimony app OTP has to answer a question few other apps face: the person signing up may not be the person who wants to marry. Verify both phones. One code opens the parent's account. A second goes to the son or daughter, who sees the draft before it is live. Each delivered SMS costs ₹0.25.
 
-Matrimony platforms are unusual in that they hold deeply personal
-        family data, often have a parent or sibling acting on behalf of the
-        primary user, and operate across India + NRI corridors. OTP design
-        carries higher stakes than most apps — a fraudulent profile is a
-        reputational disaster.
+This page is for teams building matrimony sites and apps. It covers that second check, what each relative may do on a shared profile, people who live abroad, what the Government's advisory for matrimonial websites asks, and the cost. The examples use the StartMessaging [OTP API](/otp-api). Where people sign up only for themselves, read [OTP for dating apps](/blog/otp-dating-apps-india) instead.
 
+## Whose phone should get the code?
 
-## Why Matrimony Sites Need Strong Verification
+Both, for different things. Keep two numbers on every family-run profile and never let one stand in for the other.
 
+| Moment | Phone that gets the code | What it settles |
+|---|---|---|
+| A parent or sibling signs up | Theirs | Who is running the account |
+| The profile is ready to go live | The son's or daughter's | That the phone saved for this person was used to agree to it |
+| Sign-in on a new device | The number of whoever is signing in | Which of the two phones is in use |
+| Either mobile number is changed | The old number, then the new one | That someone holding the phone asked for it |
+| The son or daughter closes the profile | Theirs | That they can end it without the parent |
 
-- Profile authenticity is the entire product proposition.
-- Fake profiles drive churn and brand damage.
-- NRI users span multiple country codes.
-- [DPDP Act](/blog/dpdp-act-sms-otp-india-developer-compliance-guide-2027) applies to family-shared sensitive data.
+If you send only the first code, a profile can go live for someone who has never heard of it: an unwilling daughter, a colleague chosen as a joke, or a stranger whose photos were copied. The parent's own code will verify every time.
 
+When people register for themselves, one number and one code do both jobs.
 
+## How does the second check work when the SMS names nothing?
 
-## OTP Flows in Matrimony Apps
+Send it only after the son or daughter has opened a page that explains it. Every code from our API is one fixed SMS: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." It names no app and no parent. Arriving without warning, it looks like fraud. If the parent then rings to ask for the code, the message itself says to refuse.
 
+1. The parent verifies their own number, fills in the draft and enters the other person's mobile number. Your server saves it on the draft, which stays hidden.
+2. The app gives the parent a link to pass on themselves, on a call or in a family chat. It carries a random token for the draft and no phone number.
+3. The son or daughter opens it. The page names your app, says who made the draft, shows the draft itself, and shows the last four digits of the number on file.
+4. They tap "Send code". Your server reads the number from the draft and calls `POST /otp/send`. It never accepts a number from the page, or anyone holding the link could confirm with a phone of their own.
+5. They type the code on that page, correct what is wrong, accept your terms and publish. A "This is not me" button beside it needs no code and discards the draft.
 
-- Sign-up OTP — phone of primary user.
-- Family-contact OTP — second number for parent / sibling.
-- Profile-publish OTP — re-verifies before listing goes live.
-- Contact-unlock OTP — when revealing contact info to a match.
-- Account-deletion OTP — DPDP right-to-erasure trigger.
+A code lasts 5 minutes, allows 3 tries and works once. Store the `requestId` on the draft and verify against that.
 
+**What this does not catch.** Someone who owns two SIMs can play both parts. Refuse a family profile where both numbers match, and send it to manual review when both codes are typed on the same device. Neither step replaces an identity document, so do not let a phone check produce a "verified profile" badge. Write "mobile number confirmed", which is all you know.
 
+## What can each person do on a shared profile?
 
-## Fraud Patterns and Defences
+Let the parent do the searching and leave the decisions that expose someone to the person exposed. Give each a login of their own, tied to their own number, and never one shared password.
 
+| Action | Parent or sibling | The person on the profile |
+|---|---|---|
+| Search, shortlist, send interest | Yes | Yes |
+| Edit religion, income, health or marital history | Suggests a change | Approves it |
+| Add or replace photos | Suggests a change | Approves it |
+| Choose which number a match will see | Only their own | Either one |
+| Pause or close the profile | Pause | Both, and it is final |
 
-- **Bulk-account creation** via virtual numbers — defend with per-IP and per-device [rate limits](/blog/otp-rate-limiting-guide).
-- **Romance-scam OTP harvesting** — never read OTPs aloud to support staff; never share OTPs in chat.
-- **Profile takeover via SIM swap** — flag accounts where phone has recently been ported, require step-up auth.
+**Showing a phone number to a match.** Release a number only when both sides have accepted, and read it from the profile record, never from the request. On a family-run profile, make the parent's number the default, so that a daughter's own number is never shown by accident. A code at every reveal adds little once the person is signed in. A daily cap does more, because a scraper can have a verified phone too.
 
+## What if the son or daughter lives abroad?
 
+Use email or WhatsApp for that half of the check. Our SMS goes to Indian `+91` mobile numbers only, and a foreign number is refused with `400 VALIDATION_ERROR`.
 
-## Family Handover and Multi-User Accounts
+Say a parent in Kochi uses an Indian SIM and a daughter in Toronto uses a Canadian one. Choose the channel from the country code when the parent types her number.
 
-Matrimony is one of the rare consumer apps where multiple people
-        legitimately use one account. Pattern:
+- **Email** reaches everyone, and the same page and steps work with the code sent there. The [email fallback guide](/blog/sms-otp-email-fallback-architecture) covers the sending side.
+- **WhatsApp** carries a code in an [authentication template](/whatsapp/authentication) from your own WhatsApp Business Account, and Meta bills that message to you directly.
+- **An Indian SIM kept abroad** receives the SMS only when it is in the phone with roaming switched on. Offer email beside it. The [international OTP runbook](/blog/international-otp-not-delivering) lists the other causes.
 
+SMS and WhatsApp are separate products of ours and neither takes over from the other, so your code makes the choice.
 
+## What do Indian rules say about two people on one profile?
 
-- Primary phone is always the source of truth.
-- Delegated sessions for family use a short-lived JWT, not stored credentials.
-- Every sensitive action (publish, contact unlock, delete) requires fresh OTP to the primary phone.
+The Government's own advisory treats both of them as users, and data protection law looks to the person described. This is informational content, not legal advice.
 
+**The 2016 advisory.** The electronics and IT department's [Advisory on functioning of Matrimonial Websites](https://cdn.s3waas.gov.in/s3389bc7bb1e1c2a5e7e147703232a88f6/uploads/2018/03/2018032242.pdf), No. 5(6)/2015-ESD of 6 June 2016, is addressed to websites and mobile apps. We read the copy on the Gumla district site on 25 December 2026. It covers "users who are either creating the profile or whose profile is being uploaded". Four points affect your sign-up:
 
+- A user agreement "accepted by each user at the time of registration". A parent's tick alone leaves one user out.
+- Sites "shall strive to provide for user verification by registering his/her mobile number as a due diligence measure".
+- A displayed statement that the site does "not authenticate any information of any profile unless specifically stated".
+- The IP address of profile creation and access logs, kept "for a period of one year from the date of account deactivation".
 
-## DPDP and DLT Compliance
+It is an advisory, and it cites the 2011 intermediary rules. The [IT Rules, 2021](https://www.meity.gov.in/static/uploads/2026/04/93820275c4f00a64fd82884731b6dec4.pdf) replaced those, and rule 3(1)(h) has an intermediary keep registration information for 180 days after an account is cancelled. We found no later version of the advisory.
 
+**Consent, from 13 May 2027.** Under section 6(1) of the [DPDP Act, 2023](https://www.meity.gov.in/static/uploads/2024/06/2bf1f0e9f04e6fb4f8fef35e82c42aa5.pdf), consent is given by the Data Principal, "the individual to whom the personal data relates". Section 2(j) brings in parents for a child and a lawful guardian for a person with disability. It does not do so for an adult son or daughter, so on our reading a parent cannot consent in their place. The second code, on a page showing the draft and your notice, gives you a dated record that the phone saved for that person was used to agree. It does not prove who was holding it. The [OTP data privacy guide](/blog/otp-data-privacy-india) covers the notice and the logs.
 
-- OTP SMS — service-implicit / transactional.
-- Match-suggestion SMS — service-explicit, requires opt-in.
-- Promotional SMS — only with consent.
-- Personal data handling — minimal collection, purpose limitation. See  [OTP and DPDP Act](/blog/otp-data-privacy-india).
+## What does it cost, and what comes first?
 
+About ₹5,000 a month for 10,000 new profiles, and the second check is ₹1,250 of it. The volumes are assumptions: 6,000 profiles made by a relative, 1,000 of those for someone with a foreign number.
 
+| Code | Assumption for one month | OTPs | Cost at ₹0.25 |
+|---|---|---|---|
+| Sign-up | Every new account | 10,000 | ₹2,500 |
+| Second check | 6,000 family profiles, less 1,000 abroad | 5,000 | ₹1,250 |
+| New device | Sign-ins by either person | 4,000 | ₹1,000 |
+| Number change and closure | Requests | 1,000 | ₹250 |
+| **Total** | | **20,000** | **₹5,000** |
 
-## FAQ
+Only delivered codes are charged and verifying is free. Razorpay's fee, 2% plus GST on that fee or about ₹24 on ₹1,000, is added when you top up the wallet, and nothing else is added at checkout.
 
-[StartMessaging](/dlt-free-otp) handles the
-        application OTP layer with multi-provider failover (essential for NRI
-        delivery) and per-phone idempotency to keep your wallet safe from
-        bulk-account bots.
+1. Finish KYC and mobile verification on the StartMessaging account, usually 1 to 2 business days. The API answers `403` until then.
+2. Split the profile record into two people with two numbers, before you have users to migrate.
+3. Build the draft page and the second code, with the email route from the first day.
+4. Add the approval rules, then the daily cap on revealed numbers and [send limits per device and IP](/blog/otp-rate-limiting-guide).
 
+Then watch three numbers: drafts discarded with "This is not me", drafts never confirmed after a week, and profiles where both codes came from one device. Each entry in the first is a draft that a single code to the parent would have published.
+
+## Frequently Asked Questions
+
+**Q: Can a parent create a matrimony profile without the son's or daughter's OTP?**
+
+A: They can create a draft. Keep it hidden until the person it describes confirms with a code on their own phone. The 2016 advisory counts both as users, and asks for terms accepted by each user.
+
+**Q: Does an OTP prove that a matrimony profile is genuine?**
+
+A: No. It shows that someone holds a phone number. Name, age, marital status, job and photos need documents, a selfie check or a family call, so label the badge "mobile number confirmed" and nothing wider.
+
+**Q: Can you send an OTP to an NRI's foreign number?**
+
+A: Not by SMS. The OTP API accepts Indian `+91` mobile numbers only. Send the code by email, or by a WhatsApp authentication template from your own WhatsApp Business Account.
+
+---
+
+Start with the hidden draft and the second code, because that is the step that protects someone who never signed up. [Create a StartMessaging account](https://app.startmessaging.com/register) to begin the KYC.

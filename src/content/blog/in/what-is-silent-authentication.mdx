@@ -1,8 +1,8 @@
 ---
 title: "What is Silent Authentication? Carrier-Based Phone Verification"
-description: "Silent network authentication explained: how mobile operators confirm SIM ownership without an OTP, where it works in India, and how to use it as a fallback."
+description: "Silent authentication asks the mobile operator, not the user, to confirm a phone number. How it works, what it proves, and what is live in India in late 2026."
 publishedAt: "2026-04-25"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
@@ -15,120 +15,130 @@ keywords:
   - "silent otp"
 relatedSlugs:
   - "silent-authentication-vs-otp-india"
-  - "what-is-sms-otp"
   - "what-is-flash-call-auth"
+  - "sim-swap-otp-protection-india"
   - "what-is-otp"
 featured: false
+summary: "With silent authentication, an app checks a phone number through the mobile operator and no code is sent or typed. The operator confirms which number the SIM in the phone holds. Airtel and Vi have announced services in India, the common method needs mobile data, and a fallback such as SMS OTP is still required."
 ---
 
+Silent authentication verifies a phone number without sending a code. The app asks the mobile operator which number belongs to the SIM in the phone, and the operator answers from its own records. The user types nothing. The common method works only over mobile data, so every app that uses it still needs a second route, usually an SMS code.
 
-Silent authentication is the newest entrant in the phone-verification
-        toolbox. Instead of asking the user to type or auto-fill an OTP, it
-        leans on the mobile-network operator to confirm — silently and
-        transparently — that the device is currently connected to the SIM
-        registered to the phone number you are trying to verify. When it
-        works, the user experience is magical: no SMS, no code, no waiting.
+If "what is silent authentication" is your question because a vendor has offered it to you, this page gives the mechanism, what the answer proves, what is live in India as of 25 December 2026, and where it stops working. StartMessaging does not offer silent authentication: our [OTP API](/otp-api) sends codes by SMS, which is the fallback side of the design. You will also see it called silent network authentication, number verification or silent mobile verification.
 
+## How does silent authentication work?
 
-This guide explains **what silent authentication is**,
-        the network mechanics behind it, where it shines, where it breaks, and
-        how to add it as an upgrade alongside SMS OTP.
+The operator already knows which phone number belongs to each SIM, so the app lets the operator recognise the SIM and passes the answer to your server. There are two ways to do the recognising, and they behave differently.
 
+| | Network-based | SIM-based |
+|---|---|---|
+| How the operator recognises the phone | The app opens a web address over mobile data, and the operator sees which subscriber the connection belongs to | The phone obtains a temporary token by authenticating its SIM, under a GSMA standard called TS.43 |
+| Works on Wi-Fi | No: "the device must be connected to the mobile network" | Yes: "over all connections e.g. WiFi" |
+| Does the user see anything? | Nothing | On Android, a system sheet asks for consent, with one tap |
 
-## Silent Authentication — Definition
+The quotations are from the [CAMARA Number Verification specification](https://github.com/camaraproject/NumberVerification), read on 25 December 2026. CAMARA is the open project where operators agree on common network APIs. Its latest public release carries version 2.1.1 of this API, and it offers two calls. One takes the number your user typed and answers true or false. The other returns the number itself.
 
-**Silent authentication** (also called silent network
-        authentication, mobile network authentication, or carrier-based
-        verification) is a method of verifying phone-number ownership where
-        the carrier itself proves to your backend that a specific SIM is
-        currently active on the device.
+A network-based check runs in this order:
 
+1. The user types a phone number, or the app already has one.
+2. Your server starts a check with an operator, or with a company that connects to several operators.
+3. The app opens the address it is given, over mobile data.
+4. The operator identifies the subscriber behind that connection.
+5. Your server receives the answer, using an access token that the specification limits to one use and 300 seconds.
 
-The user does nothing. There is no OTP code, no missed call, no app
-        permission prompt. The result is a cryptographically signed token
-        from the carrier that your backend exchanges for verification.
+Compare that with a [one-time password](/blog/what-is-otp). A code travels to the phone and comes back through the user's hands, and a fake page can collect it on the way. Here there is no code to read out, forward or type into the wrong place.
 
+## What does a successful check prove?
 
-## How It Works
+It proves that the SIM in this phone holds this number now. It does not prove who is holding the phone, and it does not show that the SIM is the same one as yesterday.
 
+The second half matters, because silent authentication is often sold as an answer to SIM swap fraud. Read the specification's definition: the API verifies the number "that is currently allocated by the network operator to the SIM in the end user's device". After a SIM swap, the operator has allocated the number to the fraudster's SIM. The check then passes on the fraudster's phone, and it passes honestly. Airtel's release says its service reduces SIM swap risk, so ask what it checks besides the number.
 
-- The mobile app turns off Wi-Fi for a moment and asks the operating system to fetch a URL over the cellular network.
-- The aggregator's endpoint receives the request, identifies the calling carrier and SIM, and asks that carrier to confirm the phone-number-to-IP mapping for the request.
-- The carrier returns a signed token saying "the SIM with phone number +91XXXXX is the SIM that originated this request."
-- The aggregator forwards the verified phone number to your backend. You compare it to the number the user claimed in the app.
+| Threat | Does silent authentication stop it? | Why |
+|---|---|---|
+| A fake page that asks for the code | Yes | There is no code |
+| A caller who talks the user into reading out a code | Yes | There is nothing to read out |
+| SMS intercepted on the network or by an app | Yes | No SMS is sent |
+| A SIM swap | No | The new SIM really does hold the number |
+| A stolen, unlocked phone | No | The right SIM is in the wrong hands |
 
+Operators have a separate service for the swap. CAMARA's SIM Swap API answers a different question, when the SIM behind a number last changed. If swaps are your worry, ask for that lookup as well, or bind the account to a key in the phone, as [SIM swap protection for OTP flows](/blog/sim-swap-otp-protection-india) explains.
 
+## Is silent authentication available in India?
 
-## Benefits
+Yes, in part. Two operators have announced services, and we found no public price or coverage list from any of them. This is what the primary sources said on 25 December 2026.
 
+| Who | What they state | Source |
+|---|---|---|
+| Airtel, Jio and Vi together | The three have launched the SIM Swap API and "plan to launch a CAMARA-based Number Verification API before the end of 2025" | [GSMA press release](https://www.gsma.com/newsroom/press-release/indian-mobile-operators-help-online-businesses-combat-scams-and-identity-theft-through-new-federated-network-services-supported-by-gsma-open-gateway/), 9 October 2025 |
+| Vi | Silent Mobile Verification for Vi users on WhatsApp, Facebook and Instagram, "on the Vi mobile network". Other apps come later, with no date | Vi press release, 4 June 2026 (`myvi.in`) |
+| Airtel | Airtel IQ Gateway includes Silent Authentication, "validating that the entered number matches the active SIM in-device", for businesses, launched nationwide | Airtel press release, 5 October 2026 (`airtel.in/press-release`) |
+| Jio | We found no Jio page of its own describing a live service | None |
+| BSNL | We found no announcement | None |
+| Google's Firebase Phone Number Verification | Its list of supported carriers covers 15 regions. India is not one of them | `firebase.google.com/docs/phone-number-verification/pricing`, updated 18 December 2026 |
 
-- **Zero user effort.** No code to type, no permission prompts beyond cellular use.
-- **Phishing resistance.** There is no code that can be intercepted or proxied.
-- **SIM-swap defence.** Unless the attacker has the physical SIM connected to a phone right now, verification fails.
-- **Lower cost.** Cheaper than SMS OTP at scale (variable by aggregator).
-- **Faster.** Sub-second verification compared to multi-second SMS delivery.
+Companies that connect to several operators also sell it here. One of them, OTPless, states "Live · India · Airtel, Vi, Jio" on its product page (`otpless.tech/products/silent-network-auth`, read on 25 December 2026). That is the vendor's claim, and we have not tested it. Ask any vendor for the operators covered today, the share of attempts that succeed for users like yours, and what you pay when a check fails.
 
+On Android there is a further route. Google documents [phone number verification through Credential Manager](https://developer.android.com/identity/digital-credentials/implement-phone-number-verification) on Android 10 and higher, using the SIM-based method. It works only where the user's operator supports it, and you need an account with an aggregator or an operator. The page tells apps to check the operator first and to fall back to SMS if it is not supported.
 
+## Where does silent authentication stop working?
 
-## Limitations
+Wherever the operator cannot see the SIM. For the network-based method that is a long list.
 
+- **On Wi-Fi.** This is the largest gap. A Meta white paper dated January 2026 (`engineering.fb.com`, read on 25 December 2026) says that relying on active mobile data "restricts coverage by about 50%, depending on the country".
+- **When you try to work around Wi-Fi.** A common suggestion is to have the app switch the phone to mobile data for a moment. The same paper says efforts to switch users automatically, or to ask them to do it, "haven't led to meaningful improvements".
+- **On a laptop or a tablet with no SIM.** There is no SIM to check. An SMS code can cross from the phone to the laptop, and a silent check cannot.
+- **On a phone with two SIMs.** The network-based method sees the SIM that carries the data. If the account uses the other number, the check fails for a genuine user. Google's Firebase version has the user select the SIM.
+- **On an operator that is not connected.** Every operator has to be integrated, by you or by a vendor.
+- **On feature phones** and wherever there is no data connection.
 
-- **Cellular only.** Wi-Fi-only sessions cannot use it.
-- **Mobile app only.** Web flows cannot drive the OS-level cellular request reliably.
-- **Carrier coverage gaps.** Aggregator support varies; test each carrier and region.
-- **User awareness.** Some users find a verification step that "just succeeds" suspicious.
-- **Privacy and DPDP review.** The carrier sees the request; document the data flow.
+None of these is a fault to be fixed on your side. They are why Google's guide and Meta's paper both plan for a fallback.
 
+## Should you use it, and what sits behind it?
 
+Use it as a fast first attempt in a mobile app with enough logins to justify a second integration, and keep SMS OTP behind it for everyone it cannot reach. Find your situation.
 
-## Silent Auth in India
+| Your situation | What to do |
+|---|---|
+| A website, or an app used on laptops | SMS OTP. A silent check has no SIM to look at |
+| A small or new mobile app | SMS OTP alone. One method for every user is simpler to run |
+| A large app losing users at the code screen | Pilot a silent check, and measure how often it succeeds |
+| An app worried about SIM swap fraud | Ask operators for the SIM swap lookup, or bind the device. This method alone does not help |
+| A lender, bank or payment app | Take the question to compliance. RBI's 2025 authentication directions name SMS OTP and do not mention silent authentication |
 
-Silent authentication is rolling out among Indian carriers via global
-        aggregators (Truecaller, tru.ID, telesign-style partners). Coverage:
+If you do add it, four rules keep the login working:
 
+1. **Set a short limit.** If no answer comes within a few seconds, move on. A user who is waiting on an invisible check sees a frozen screen.
+2. **Fall back without an error message.** The user did nothing wrong. Send the SMS and show the code field.
+3. **Treat "no" and "no answer" differently.** A mismatch on a phone with two SIMs can be innocent. Several mismatches from one device are a signal worth logging.
+4. **Record which route each login took.** The share that succeeds silently is the only figure that tells you whether it was worth building.
 
+The SMS side is two calls: `POST /otp/send` with the number, then `POST /otp/verify` with the request id and the code. A delivered OTP costs ₹0.25, a code is valid for 5 minutes and allows 3 tries, and you need [no DLT registration](/dlt-free-otp). Flash call, another method without typing, is explained in [what flash call authentication is](/blog/what-is-flash-call-auth).
 
-- **Jio & Airtel** — broadly supported through partner aggregators.
-- **Vi (Vodafone Idea)** — variable, improving.
-- **BSNL** — limited.
-- **MVNOs** — patchy.
+This is informational content, not legal advice.
 
+## Frequently Asked Questions
 
+**Q: Is silent authentication the same as silent OTP?**
 
-Read 
-        [our deep comparison of silent auth vs OTP for India](/blog/silent-authentication-vs-otp-india) 
-        for production deployment notes.
+A: People use both names for the same thing, but there is no OTP in it. No code is created, sent or typed. The operator confirms the number from the SIM, and your server receives a yes, a no or the number itself.
 
+**Q: Does silent authentication work on Wi-Fi?**
 
-## Integration Pattern
-      
-```typescript
-// Pseudocode — silent auth first, OTP fallback
-async function verifyPhone(claimedNumber) {
-  try {
-    const verified = await silentAuth(claimedNumber);
-    if (verified) return { method: 'silent' };
-  } catch {
-    // fall through
-  }
-  // Fall back to SMS OTP
-  const { requestId } = await sendSmsOtp(claimedNumber);
-  return { method: 'sms', requestId };
-}
-```
+A: The network-based method does not, because the operator has to see the phone's mobile data connection. The newer SIM-based method, built on GSMA's TS.43 standard, works over any connection where the operator and the phone support it.
 
+**Q: Does silent authentication prevent SIM swap fraud?**
 
-Most teams treat silent auth as a fast-path optimisation, with SMS
-        OTP via 
-        [a managed OTP API](/otp-api) as the always-available
-        fallback.
+A: Not by itself. It confirms which SIM holds the number at this moment, and after a swap that is the fraudster's SIM. A SIM swap lookup, which reports when the SIM last changed, or a key bound to the user's phone is what addresses a swap.
 
+**Q: Can silent authentication replace SMS OTP in India?**
 
-## FAQ
+A: Not for all users today. Airtel and Vi have announced services, others are unconfirmed, and the common method fails on Wi-Fi and on laptops. It can remove the code for some logins. The rest still need SMS OTP or another method.
 
-For most Indian products today, the right move is 
-        [SMS OTP via StartMessaging](/dlt-free-otp) as the
-        default and silent auth as an opt-in upgrade for native Android/iOS
-        flows. Get the SMS half of the stack live in five minutes — 
-        [sign up](https://app.startmessaging.com/register).
+**Q: Does StartMessaging offer silent authentication?**
 
+A: No. StartMessaging provides an SMS OTP API for Indian mobile numbers and, as a separate product, a WhatsApp Business API. A silent check would come from an operator or an aggregator, with our SMS OTP as the fallback in your own code.
+
+---
+
+Start with SMS OTP that works for every user, then pilot a silent check and compare the numbers. For the SMS side, [create a StartMessaging account](https://app.startmessaging.com/register); live sending begins after a one-time KYC.

@@ -1,8 +1,8 @@
 ---
 title: "How to Design OTP Flows That Stop Social Engineering"
-description: "Learn how to design otp social engineering india developer defenses. A technical guide on secure OTP screen copy, backend rate limiting, and device binding."
+description: "OTP social engineering in India, for developers: what the caller and the victim each see, what the SMS can say, and a tested new-device hold in Node.js."
 publishedAt: "2026-07-16"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: "guides"
 country: "in"
 author: "StartMessaging Team"
@@ -18,325 +18,266 @@ keywords:
 relatedSlugs:
   - "sebi-2fa-otp-trading-app-developer-guide-india-2026"
   - "sebi-2fa-trading-apps-india"
-  - "dpdp-act-sms-otp-india-developer-compliance-guide-2027"
   - "sms-pumping-fraud-india-otp-detection-prevention"
   - "whatsapp-otp-india-developer-guide-authentication-template-sms-fallback"
 featured: false
-image: "/blog/images/otp-social-engineering-smishing-prevention-india-developer-2026.webp"
+summary: "A scam caller starts a real login on their own phone and asks your user to read out the code your system sent. Warnings on the OTP screen reach the caller, not the victim. What works is server-side: keep the request in the session, hold risky actions on a new device for 24 hours and alert the old one."
 ---
 
-Priya stared at the support logs for PaySwift, a digital wallet app she had helped build for retail merchants across India. Over the past three weeks, merchant ticket submissions had spiked, all reporting unauthorized debits. The transactions were valid according to the database—they were authenticated using valid credentials and verified with SMS-delivered one-time passwords. Yet merchants insisted they had not authorized the payments. A review of these incidents revealed a pattern: a fraudster would call a merchant claiming to be a customer care representative from PaySwift or their bank. The scammer would claim that the merchant's account had a pending reward or security update, trigger a real OTP from PaySwift's backend, and then convince the merchant to read the OTP aloud. The problem was not a cryptographic vulnerability, but a product vulnerability. The standard OTP screen and generic message template ("Your OTP is 928301") made it simple for attackers to exploit human psychology. This guide covers how developers can design secure OTP screen copy, implement backend [rate-limiting](/blog/otp-rate-limiting-guide), bind devices, and use clean infrastructure practices to protect users from social engineering.
+OTP social engineering is a caller talking your user into reading out a code that the caller's own login attempt triggered. You cannot stop the reading, so design for it: treat a first sign-in on a new device as risky, hold sensitive actions for 24 hours, alert the old device, and cap sends at 3 per number in 5 minutes.
 
----
+This post is for the developer or product owner of an app in India that signs users in through an [OTP API](/otp-api). It has one job: the design of your own OTP flow, meaning the message, the screen and the server checks, against the phone call that asks for the code. The scam messages that set such calls up, the fake KYC links and reward texts, are in our explainer on [OTP smishing](/blog/otp-smishing-phishing-prevention). Everything here except the API limits is advice for your own app, not a StartMessaging feature.
 
-## Why Social Engineering Works on Indian OTP Flows
+## How the "read me the code" call works
 
-Social engineering attacks succeed because they exploit human behavior rather than technical flaws. In India, where millions of users have transitioned to digital payments, scammers have developed sophisticated manipulation tactics. A common attack sequence begins when a fraudster calls a target, posing as a bank manager, mobile carrier support representative, or payment network agent. The attacker claims the victim's account will be blocked or that a fraudulent transfer is occurring, then triggers an OTP from the victim's actual banking or wallet application. The attacker then convinces the victim to read out the code under the guise of "verification."
+The caller starts a real login to the victim's account on the caller's own device, your system sends the victim a real code, and the caller asks for it. No part of your system is broken at any point. What decides the design is who sees what:
 
-This approach works because Indian users have been conditioned to receive OTP-related calls from legitimate customer service teams. Banks and carriers frequently call customers to verify account changes. When a scammer makes a similar call, it appears credible. Furthermore, standard OTP verification screens offer little details. A generic SMS message—such as `"Your OTP is 482915. Do not share this code"`—provides no transaction context, leaving the recipient unable to distinguish a legitimate session from a fraudulent request.
+| Step | The caller | The victim |
+|---|---|---|
+| 1 | Opens your app or site on their own phone and enters the victim's number | Nothing |
+| 2 | Sees your OTP entry screen, with every warning you put on it | Receives your SMS |
+| 3 | Phones the victim as a bank, a courier or your own support desk and asks for "the verification code" | Hears a confident voice and looks at the SMS |
+| 4 | Types the code on their own phone and is signed in | Nothing, unless you tell them |
 
-```
-Attacker Flow:
-[Scammer Calls Victim] ➔ [Impersonates Bank Agent] ➔ [Triggers App Login/Transfer] 
-  ➔ [Real OTP Sent to Victim] ➔ [Scammer Demands Code] ➔ [Victim Reads OTP] ➔ [Account Compromised]
-```
+Two things follow. Every warning on the OTP entry screen is shown to the caller, so in this scam the screen protects nobody. And the victim sees exactly one thing you control, the SMS, plus whatever you send to a device or an address they already use.
 
-This vulnerability makes secure flow design a product priority. Shipped OTP interfaces that lack transaction context, omit prominent warnings, or lack backend rate-limiting make users vulnerable to manipulation. Mitigating these threats requires developer and product team interventions at the UX, API, and infrastructure layers. The urgency of this issue was highlighted by Airtel's launch of an AI-powered fraud detection system in March 2026, designed to flag scam calls in real-time. Product teams must also implement built-in defenses to secure the authentication experience.
+There is a second form in which the victim does the typing. The caller talks the user through an action in the user's own app, for example approving a payment described as a refund, and the user enters the code themselves. Here the screen is in front of the right person, and its wording matters.
 
----
+Operators have started to act on the first form. Airtel's press release of 11 February 2026 describes a feature for its subscribers: "Whenever a bank OTP is detected during a potentially risky incoming call, Airtel intervenes with a fraud alert check". The release says it was live in Haryana that day and would reach all Airtel customers over the next two weeks (read on 24 December 2026 at `airtel.in/press-release`). It covers bank OTPs on one operator, so an app cannot rely on it.
 
-## OTP Screen Copy: Words That Prevent Sharing
+The wider problem is large. A written reply in the Lok Sabha, [published on 22 December 2026](https://www.pib.gov.in/PressReleasePage.aspx?PRID=2352987) and read on 24 December 2026, says the Home Ministry's Citizen Financial Cyber Fraud Reporting and Management System "has received 82.82 lakh complaints and has led to Lien marking of Rs. 13,485 Crore" up to 30 November 2026. That covers every kind of financial cyber fraud. We found no official count for codes read out on a call.
 
-The text on the OTP entry screen and in the SMS message represents a critical defense against social engineering. Most applications use generic text templates. Here are the specific changes to implement and the rationale for each:
+## What the OTP message can and cannot say
 
-### 1. Add Transaction-Specific Context to the OTP SMS
+The SMS is the one thing the victim is sure to see, so it should say "do not share", carry no link and never ask the reader to call anyone. On the StartMessaging OTP API the text is fixed, and it already does the first two:
 
-Rather than using generic verification templates, include specific transaction parameters in the SMS body. If the OTP is for a money transfer, state the payee name and amount. If it is for a password reset, say so. 
-
-- **Weak Copy:** `Your verification OTP is 482915. Valid for 10 minutes.`
-- **Secure Copy:** `OTP for ₹5,200 transfer to HDFC a/c ending 4821 is 482915. Valid for 5 min. If you did not initiate this, call 1800-XXX-XXXX immediately.`
-
-This specific context alters the interaction. When a fraudster calls and asks for the OTP to "verify the account," the user sees that the code is tied to a specific ₹5,200 transfer. This disparity makes the scam significantly harder to execute. The Reserve Bank of India (RBI) mandates this transaction-specific context for payment transactions, and extending it to other high-risk actions (like password changes or adding payees) is a security best practice.
-
-### 2. Display Clear "We Will Never Call You" Warnings
-
-Include a prominent, clear warning on the OTP entry screen. The message must state that your platform will never call to request the code. For applications serving users in tier-2 and tier-3 regions, provide this text in regional languages.
-
-> **Verification Warning:**
-> PaySwift will never call you to ask for this OTP. If someone calls asking for this code, hang up immediately.
-> 
-> **सत्यापन चेतावनी:**
-> पे-स्विफ्ट आपको इस ओटीपी को पूछने के लिए कभी कॉल नहीं करेगा। यदि कोई इस कोड को मांगता है, तो तुरंत फोन काट दें।
-
-```
-+-----------------------------------------------------------+
-|                      Verify Your Account                  |
-+-----------------------------------------------------------+
-|                                                           |
-| Enter the 6-digit OTP sent to number ending in 3210.      |
-|                                                           |
-|                       [ 4 ][ 8 ][ 2 ][ _ ][ _ ][ _ ]      |
-|                                                           |
-|  WARNING: PaySwift will never call you to ask for this   |
-|  code. If someone asks for this OTP on a call, hang up    |
-|  immediately.                                             |
-|                                                           |
-|  चेतावनी: पे-स्विफ्ट आपको इस ओटीपी के लिए कभी कॉल नहीं    |
-|  करेगा। यदि कोई आपसे फोन पर यह ओटीपी मांगे, तो तुरंत      |
-|  कॉल काट दें।                                             |
-|                                                           |
-|                      [ Submit Code ]                      |
-+-----------------------------------------------------------+
+```text
+Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.
 ```
 
-### 3. Mask Destination Identifiers
+That is the whole message for every OTP sent through the API, as the [SMS OTP API reference](/docs/sms/send-sms) shows it. It has the do-not-share line and no link. It does not name your app, the action or an amount, and you cannot change the wording or the sender name; that fixed text is what lets you send without your own DLT registration. So on this API, context such as "a new payee is being added" cannot travel in the SMS. It has to reach the user through your app, which is what the alert in the build below is for. Our terms say that other SMS types, and sending on your own DLT header and templates, are available on request, and that is the route if the action must be in the message itself.
 
-Never print the full destination phone number on the OTP entry screen. If the screen displays `OTP sent to +91-98765-43210`, it confirms the user's phone number to an attacker who may be shoulder-surfing or viewing a shared screen. Instead, display only the final four digits: `OTP sent to number ending in 3210`.
+If you do write your own templates, three rules from the regulators' own texts apply (all read on 24 December 2026; this is informational content, not legal advice):
 
-### 4. Provide Session Context
+- **Banks must name the merchant.** The RBI's [Commercial Banks – Digital Payment Security Controls Directions, 2026](https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=13642&Mode=0) of 31 July 2026, whose parallel texts cover other banks and credit-card-issuing NBFCs, says in paragraph 47: "The alerts and OTPs received by the customer for online transactions shall identify the merchant name, wherever applicable, rather than the payment aggregator through which the transaction was effected." Paragraph 40 has account and card numbers masked in SMS and email. It does not ask for the amount or the payee in the OTP text.
+- **Links are restricted, not banned.** The RBI's [circular of 17 January 2025](https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=12770&Mode=0) on fraud through voice calls and SMS annexes TRAI's guidelines, which say "Senders shall ensure that only whitelisted URLs/Apks(Applications)/ OTT links/Call back numbers are there in the message Content Templates." Our advice goes further: put no link in an OTP message at all, so that a "verification" text with a link is always a fake. How links are registered is in our guide to the [TRAI SMS rules](/blog/trai-sms-rules-india).
+- **Bank calls come from the 1600 series.** The same circular tells regulated entities to make transactional and service calls "only using '1600xx' numbering series, when operationalized". If you are not a regulated entity the rule is simpler: you never call anyone for a code, and you say so wherever the user will see it.
 
-If the OTP was triggered by a login from a new device or an unusual location, display these details on the entry screen: `You are attempting to log in from a new Chrome browser on Linux in Delhi. OTP sent to registered device.` This context alerts users to unauthorized login attempts.
+A registered header is meant to carry only its registered sender's messages. TRAI's Third Amendment treats use by anyone else, and any use through compromised, stolen or leaked credentials, as misuse, and has the operator suspend a misused header or template within six hours; the sender's duties after that are in our [Third Amendment guide](/blog/tcccpr-third-amendment-sms-developer-guide).
 
----
+## What each control does against a code that is read out
 
-## Backend Rate Limiting and Session Controls
+Most of the usual OTP controls do not touch this attack, because the person who asked for the code is the person who enters it. This table sorts them.
 
-Social engineering scams often require the attacker to trigger multiple OTPs to find a code the victim has not noticed, or to overwhelm the user with notifications. Backend rate-limiting prevents this abuse.
+| Control | What it does in the call scam | Verdict |
+|---|---|---|
+| "Do not share" in the SMS | The victim reads it while the caller is talking | The only defence the victim always sees. Already in our fixed message |
+| A warning on the OTP entry screen | It is shown to whoever is typing, and that is the caller | No help in the call scam. Useful when the victim types |
+| The request id kept in the server session | The code works only in the session that asked for it | Needed, but that session is the caller's |
+| 3 tries, 5 minutes and a single use per code (the API enforces these) | The caller cannot guess, and has 5 minutes to get the code read out | Narrows the window |
+| 3 codes to one number in 5 minutes (the API answers `400 RATE_LIMIT_EXCEEDED`), plus your own resend wait | The caller cannot keep sending codes until one is read out | Limits repeated attempts |
+| A hold on risky actions from a new device | The caller is signed in but cannot add a payee, change the phone number or reset the password yet | The control that changes the outcome |
+| An alert to the old device and the email address | The victim hears about the sign-in from a channel the caller does not control | Gives the hold its purpose |
+| A second factor that cannot be read out, such as a passkey | There is nothing to read | The strongest, and the most work |
 
-Let's look at how to implement these controls using a [Node.js](/blog/send-otp-nodejs)/Express application with a Redis store. We will implement three backend defenses:
-1. **Per-Minute Cooldown:** 1 OTP request per phone number every 60 seconds.
-2. **Daily Limit:** A maximum of 5 OTP requests per phone number every 24 hours.
-3. **Immediate Invalidation:** OTP codes are deleted immediately upon verification to prevent replay attacks.
-4. **Device Fingerprint Binding:** Verification requests are rejected if they originate from a different device than the one that initiated the request.
+The API's limits come from the reference. Your own per-number and per-IP limits are in the [OTP rate limiting guide](/blog/otp-rate-limiting-guide), and the resend wait in the [OTP resend timer tutorial](/blog/otp-resend-cooldown-implementation). The rest of this post builds the two rows that matter most.
+
+## Build the new-device hold and the alert
+
+Recognise devices on the server, hold actions that are hard to undo until a device has been known for a set time, and tell the account's owner the moment a new device signs in. The sample below does all three in one Express file, with 24 hours as the starting value for the hold.
 
 ```javascript
-// rateLimiter.js
+// server.js: OTP login with a hold on new devices. Express 5, Node.js 18 or newer.
+import { randomUUID } from 'node:crypto';
 import express from 'express';
-import { createClient } from 'redis';
-import crypto from 'node:crypto';
+import session from 'express-session';
+
+const API = process.env.STARTMESSAGING_API_URL ?? 'https://api.startmessaging.com';
+const DAY = 24 * 60 * 60 * 1000;
+const HOLD_MS = Number(process.env.NEW_DEVICE_HOLD_HOURS ?? 24) * 60 * 60 * 1000;
+
+// phone -> Map(deviceId -> first seen, in ms). Stands in for a table in your database.
+const devices = new Map();
+
+// Replace with a push notification to the account's other devices and an email.
+async function alertAccount(phone, message) {
+  console.log('ALERT for the account ending %s: %s', phone.slice(-4), message);
+}
+
+async function callApi(path, body, headers = {}) {
+  const response = await fetch(`${API}${path}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-API-Key': process.env.STARTMESSAGING_API_KEY,
+      ...headers,
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15_000),
+  });
+  return { ok: response.ok, status: response.status, ...(await response.json()) };
+}
+
+const deviceIdFrom = (req) => /(?:^|;\s*)did=([0-9a-f-]{36})/.exec(req.headers.cookie ?? '')?.[1];
 
 const app = express();
 app.use(express.json());
+app.use(session({ secret: process.env.SESSION_SECRET, resave: false, saveUninitialized: false }));
 
-const redisClient = createClient({ url: process.env.REDIS_URL || 'redis://localhost:6379' });
-await redisClient.connect();
+app.post('/login/send', async (req, res) => {
+  const phone = String(req.body?.phone ?? '');
+  if (!/^\+91\d{10}$/.test(phone)) return res.status(400).json({ code: 'PHONE_INVALID' });
 
-const DAILY_LIMIT = 5;
-const OTP_EXPIRY_SECONDS = 300; // 5 minutes
+  const sent = await callApi('/otp/send', { phoneNumber: phone }, { 'X-Idempotency-Key': randomUUID() });
+  if (!sent.ok) {
+    // 400 RATE_LIMIT_EXCEEDED: this number has had 3 codes in 5 minutes.
+    const limited = sent.status === 400 && sent.error?.code === 'RATE_LIMIT_EXCEEDED';
+    return res.status(limited ? 429 : 502).json({ code: limited ? 'TOO_MANY_CODES' : 'OTP_SEND_FAILED' });
+  }
+  // The request id lives in this session. No other session can verify this code.
+  req.session.otpRequestId = sent.data.requestId;
+  return res.status(201).json({ code: 'OTP_SENT', expiresAt: sent.data.expiresAt });
+});
 
-/**
- * Middleware: Rate Limit OTP Generation
- * Limits requests to 1 per minute, and a maximum of 5 per day.
- */
-async function rateLimitOTP(req, res, next) {
-  const { phoneNumber } = req.body;
-  if (!phoneNumber) {
-    return res.status(400).json({ success: false, error: 'Phone number is required.' });
+app.post('/login/verify', async (req, res) => {
+  if (!req.session.otpRequestId) return res.status(400).json({ code: 'NO_CODE_REQUESTED' });
+
+  const checked = await callApi('/otp/verify', {
+    requestId: req.session.otpRequestId,
+    otpCode: String(req.body?.code ?? ''),
+  });
+  if (!checked.ok) {
+    return res.status(checked.status).json({ code: checked.error?.code, ...checked.error?.details });
+  }
+  delete req.session.otpRequestId;
+
+  // The verified number comes from the API's answer, not from the browser.
+  const phone = checked.data.phoneNumber;
+  const known = devices.get(phone) ?? new Map();
+  let deviceId = deviceIdFrom(req);
+  let isNewDevice = false;
+
+  if (!deviceId || !known.has(deviceId)) {
+    isNewDevice = known.size > 0; // the first device an account ever uses is not held
+    deviceId = randomUUID();
+    known.set(deviceId, isNewDevice ? Date.now() : 0);
+    devices.set(phone, known);
+    res.cookie('did', deviceId, { httpOnly: true, secure: true, sameSite: 'lax', maxAge: 400 * DAY });
+    if (isNewDevice) {
+      await alertAccount(
+        phone,
+        'Your account was just signed in on a new device. We never call to ask for a code. ' +
+          'If someone on a call asked you for one, open the app and choose "This was not me".',
+      );
+    }
   }
 
-  const phoneHash = crypto.createHash('sha256').update(phoneNumber).digest('hex');
-  const minuteKey = `otp:rate:min:${phoneHash}`;
-  const dailyKey = `otp:rate:day:${phoneHash}`;
+  req.session.user = { phone, deviceId };
+  return res.json({ code: 'SIGNED_IN', newDevice: isNewDevice });
+});
 
-  // 1. Enforce 60-second cooldown
-  const isBlockedMin = await redisClient.get(minuteKey);
-  if (isBlockedMin) {
-    return res.status(429).json({
-      success: false,
-      error: 'Too many requests. Please wait 60 seconds before requesting another OTP.'
+/** Refuses actions that are hard to undo until the device has been known for HOLD_MS. */
+function requireSeasonedDevice(req, res, next) {
+  const user = req.session.user;
+  if (!user) return res.status(401).json({ code: 'SIGN_IN_REQUIRED' });
+
+  const firstSeen = devices.get(user.phone)?.get(user.deviceId) ?? Date.now();
+  const availableAt = firstSeen + HOLD_MS;
+  if (Date.now() < availableAt) {
+    return res.status(403).json({
+      code: 'NEW_DEVICE_HOLD',
+      availableAt: new Date(availableAt).toISOString(),
     });
   }
-
-  // 2. Enforce daily limit of 5 requests
-  const dailyCountStr = await redisClient.get(dailyKey);
-  const dailyCount = dailyCountStr ? parseInt(dailyCountStr, 10) : 0;
-  if (dailyCount >= DAILY_LIMIT) {
-    return res.status(429).json({
-      success: false,
-      error: 'Daily limit exceeded. You can only request up to 5 OTPs per day for security reasons.'
-    });
-  }
-
-  next();
+  return next();
 }
 
-/**
- * Endpoint: Request OTP with Device Binding
- */
-app.post('/api/otp/request', rateLimitOTP, async (req, res) => {
-  const { phoneNumber, deviceToken, purpose, amount, payee } = req.body;
-  
-  if (!deviceToken) {
-    return res.status(400).json({ success: false, error: 'Device token is required for binding verification.' });
-  }
-
-  const phoneHash = crypto.createHash('sha256').update(phoneNumber).digest('hex');
-  const minuteKey = `otp:rate:min:${phoneHash}`;
-  const dailyKey = `otp:rate:day:${phoneHash}`;
-  const storageKey = `otp:store:${phoneHash}`;
-
-  const otpCode = crypto.randomInt(100000, 999999).toString();
-
-  // Save OTP code, binding token, and attempt counts
-  await redisClient.hSet(storageKey, {
-    code: otpCode,
-    deviceToken: deviceToken,
-    attempts: '0'
-  });
-  await redisClient.expire(storageKey, OTP_EXPIRY_SECONDS);
-
-  // Set minute cooldown and increment daily counter
-  await redisClient.set(minuteKey, '1', { EX: 60 });
-  await redisClient.incr(dailyKey);
-  
-  // Set daily TTL on first increment
-  const ttl = await redisClient.ttl(dailyKey);
-  if (ttl === -1) {
-    await redisClient.expire(dailyKey, 86400); // 24 hours
-  }
-
-  // Pick a transaction-specific template
-  let templateId = 'YOUR_LOGIN_TEMPLATE_ID'; // "Your PaySwift verification OTP is ..."
-  const variables = { otp: otpCode, appName: 'PaySwift' };
-  if (purpose === 'TRANSFER' && amount && payee) {
-    templateId = 'YOUR_TRANSFER_TEMPLATE_ID'; // "OTP for ₹{amount} transfer to {payee} is ... Do not share."
-    Object.assign(variables, { amount, payee }); // Custom placeholders in your template
-  }
-
-  try {
-    const response = await fetch('https://api.startmessaging.com/otp/send', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': process.env.STARTMESSAGING_API_KEY
-      },
-      body: JSON.stringify({
-        phoneNumber,
-        templateId,
-        variables
-      })
-    });
-
-    const result = await response.json();
-    if (!response.ok || !result.success) throw new Error('SMS delivery failed');
-
-    return res.status(200).json({
-      success: true,
-      otpRequestId: result.data.otpRequestId,
-      message: 'Verification challenge dispatched successfully.'
-    });
-  } catch (error) {
-    return res.status(500).json({ success: false, error: 'OTP delivery failed.' });
-  }
+// Example of a risky action. Put the same guard on password, phone number and payout changes.
+app.post('/account/payees', requireSeasonedDevice, (req, res) => {
+  res.status(201).json({ code: 'PAYEE_ADDED' });
 });
+
+app.listen(Number(process.env.PORT ?? 3003));
 ```
 
-### 3. Immediate Invalidation and Device Verification
+The file passes `node --check`. It was run on 25 December 2026 with Node.js 26.4 and Express 5.3 against a local stub of `POST /otp/send` and `POST /otp/verify` that returns the documented responses, so no SMS was sent. The run played both people:
 
-Here is the corresponding verification endpoint. It verifies that the incoming request originates from the same device that triggered the OTP, and deletes the key immediately upon completion of the verification check.
+| Request | Answer |
+|---|---|
+| The owner signs in on the account's first device and adds a payee | `200 SIGNED_IN`, then `201 PAYEE_ADDED` |
+| A wrong code | `400 OTP_INVALID` with `attemptsLeft: 2` |
+| A second browser asks for a code for the same number and enters the right one | `200 SIGNED_IN` with `newDevice: true`, and the alert is raised |
+| That browser adds a payee | `403 NEW_DEVICE_HOLD` with the time the hold ends |
+| That browser signs in again and retries | `403 NEW_DEVICE_HOLD` with the same time |
+| A third browser, which never asked for a code, submits the right code | `400 NO_CODE_REQUESTED` |
+| The owner's first device adds another payee during all this | `201 PAYEE_ADDED` |
+| A fourth code to the number inside 5 minutes | `429 TOO_MANY_CODES` |
 
-```javascript
-/**
- * Endpoint: Verify OTP & Enforce Binding + Invalidation
- */
-app.post('/api/otp/verify', async (req, res) => {
-  const { phoneNumber, code, deviceToken } = req.body;
-  const maxAttempts = 3;
+Five things to settle before you ship it:
 
-  if (!phoneNumber || !code || !deviceToken) {
-    return res.status(400).json({ success: false, error: 'Missing required parameters.' });
-  }
+1. **Store devices in your database.** The `Map` is lost on restart. Keep one row per account and device with the time it was first seen.
+2. **Seed existing users.** The sample does not hold the first device an account ever uses, which is right for a signup. On the day you release, every existing account has no devices yet, so fill the table from your sign-in history first, or the first sign-in after release, by whoever makes it, is not held.
+3. **Choose what is risky.** Password, phone number, email, payee, payout and withdrawal changes belong behind the guard. Reading data does not need it, though a new device can still read, so the alert must go out at once.
+4. **Send the alert where the caller is not.** A push to devices already bound to the account and an email. An SMS alert to the same number tells the victim something, but it arrives beside the code they were just asked for. The RBI direction quoted above expects the same of banks that register several devices: the user "must be notified of every new device registration on multiple channels such as registered mobile number, email or phone call".
+5. **Give "This was not me" real power.** It should sign out the new device, cancel anything pending and lock the risky actions until support has spoken to the owner.
 
-  const phoneHash = crypto.createHash('sha256').update(phoneNumber).digest('hex');
-  const storageKey = `otp:store:${phoneHash}`;
+A user who clears cookies becomes a new device and waits again. That is the cost of the control; a passkey or a key held in the phone's secure hardware removes it for users who enrol, which our guide to [passkeys and WebAuthn](/blog/passkeys-webauthn-migration-sms-otp-india) covers.
 
-  const storedState = await redisClient.hGetAll(storageKey);
-  if (!storedState || !storedState.code) {
-    return res.status(400).json({ success: false, error: 'OTP has expired or does not exist.' });
-  }
+## OTP screen copy for when the real user is typing
 
-  // 1. Enforce Device Fingerprint Binding
-  // Rejects validation if device token does not match the requesting device
-  if (storedState.deviceToken !== deviceToken) {
-    await redisClient.del(storageKey); // Proactively invalidate on mismatch
-    return res.status(403).json({
-      success: false,
-      error: 'Verification denied: Device mismatch. OTP must be verified on the device that requested it.'
-    });
-  }
+Write the screen for the second form of the scam, where the user enters the code while a caller guides them. Four pieces of copy do the work.
 
-  const currentAttempts = parseInt(storedState.attempts, 10);
-  if (currentAttempts >= maxAttempts) {
-    await redisClient.del(storageKey);
-    return res.status(403).json({ success: false, error: 'Maximum validation attempts exceeded.' });
-  }
+**Name the action above the code field.** "Enter the code to add a new payee" tells a user who was promised a refund that something else is happening. The words come from your server, from the action stored with the request, never from the page.
 
-  // 2. Validate Code and Invalidate Key
-  if (storedState.code !== code) {
-    await redisClient.hIncrBy(storageKey, 'attempts', 1);
-    return res.status(400).json({
-      success: false,
-      error: `Invalid verification code. Attempts remaining: ${maxAttempts - (currentAttempts + 1)}`
-    });
-  }
+**Say that you never call, in the user's language.** Put it beside the field, in the new-device alert and in onboarding:
 
-  // Success: Delete code immediately to prevent replay attacks
-  await redisClient.del(storageKey);
+> We will never call you to ask for this code. If someone on a call is asking for it, end the call.
+>
+> हम आपसे यह कोड मांगने के लिए कभी कॉल नहीं करेंगे। अगर कोई कॉल पर यह कोड मांग रहा है, तो कॉल काट दें।
 
-  return res.status(200).json({
-    success: true,
-    message: 'Identity verified successfully.'
-  });
-});
-```
+**Mask the number when the user did not type it.** If sign-in starts from an email address or a username, show "sent to the number ending 3210" and not the full number, so the screen does not hand a phone number to whoever is typing.
 
-This device binding flow ensures that if an attacker triggers an OTP on a victim's device (Device A), they cannot verify the code from their own device (Device B). The mismatch results in immediate invalidation, securing the session.
+**Say what the message looks like.** One line such as "The code arrives as a plain text with no link" makes any text that carries a link or a phone number look wrong.
 
----
+## How to test the flow before release
 
-## Infrastructure Decisions That Secure Authentication Channels
+Run these eight checks against a staging build, with two browsers and one phone.
 
-UX and API controls are only as secure as the underlying delivery channels. Security-aware product teams should evaluate their communication infrastructure against the following criteria:
+| Check | Expected result |
+|---|---|
+| Ask for a code in browser A and submit the right code from browser B | Refused: B's session holds no request |
+| Sign in on a new browser for an account that already has a device | Signed in, the alert is sent, a risky action answers `403` |
+| Sign in again on that browser | Still held until the original time |
+| Submit wrong codes until the tries run out | The API answers `OTP_ATTEMPTS_EXCEEDED` once all 3 tries are used, and the user must ask for a new code |
+| Submit the right code after 5 minutes | `410 OTP_EXPIRED` |
+| Submit a verified code a second time through the API | `409 OTP_ALREADY_VERIFIED` |
+| Ask for a fourth code inside 5 minutes | `400 RATE_LIMIT_EXCEEDED` from the API, shown to the user as a wait |
+| Read the SMS and the OTP screen | No link in the SMS, the action named on the screen, the never-call line present |
 
-### 1. Verified DLT Sender IDs
+The error codes in rows four to seven are the API's own, and our runbook for [OTP rate limit errors](/blog/otp-rate-limit-error-fix) explains the last of them.
 
-Always use a consistent, recognized DLT [sender ID](/blog/what-is-sms-sender-id) (e.g. `PRSWFT`) for all transactional messages. Consistently using the same sender ID helps users recognize legitimate communications. 
+## Frequently Asked Questions
 
-If your platform uses rotating sender IDs or generic transactional headers, users lose the ability to distinguish authentic messages from spoofed SMS alerts sent by scammers. StartMessaging provides a fixed, registered DLT sender ID across domestic routes to build brand consistency.
+**Q: What is OTP social engineering?**
 
-### 2. Avoid SMS Links in OTP Messages
+A: It is fraud in which a person is persuaded to hand over a one-time code, most often on a phone call from someone posing as a bank or a support agent. The code is real and was sent by the real app, because the caller started the login. Nothing is hacked; the user is.
 
-Do not include links (e.g. `Click here to verify`) in OTP messages. Including URLs conditions users to click links in verification messages, which mirrors the behavior targeted by smishing attacks. The RBI bans clickable links in transactional banking and payment OTPs. Extending this practice to all authentication messages improves user security.
+**Q: Can I put the transaction details in the OTP SMS?**
 
-### 3. Maintain Consistent Voice Caller IDs
+A: Not on the StartMessaging OTP API, where every code goes out as one fixed message with a do-not-share line and no app name, action or amount. Sending on your own DLT header and templates is available on request. Banks have a rule of their own: the RBI's 2021 direction says alerts and OTPs for online transactions must identify the merchant.
 
-If your platform uses voice-based OTP verification as a fallback channel, route outbound calls through a consistent caller ID. Inform users during onboarding of the outbound number used for verification calls. An incoming call from an unrecognized mobile number is an indicator of a potential vishing attack.
+**Q: Does binding an OTP to a device stop social engineering?**
 
-### 4. Monitor DLT Sender Reputation Scores
+A: Not alone. Keeping the request in the server session stops a code being used in any other session, but in the call scam the session that asked for the code is the caller's. Device recognition helps when it is used to hold risky actions on a new device and to alert the owner.
 
-Telecom operators evaluate DLT sender IDs for spam and abuse. If your sender ID’s reputation rating falls to "Yellow" or "Red" due to user spam reports or OTP pumping attacks, carriers will deprioritize your messages. 
+**Q: Are links allowed in OTP messages in India?**
 
-This drop in reputation results in delivery delays. When legitimate OTPs are delayed, users are more vulnerable to scammers who call and offer to "resend" codes to bypass network latency. Implementing rate-limiting prevents outbound spam and protects your sender score.
+A: Only whitelisted ones. TRAI's guidelines, annexed to the RBI's circular of 17 January 2025, say only whitelisted URLs, APKs, OTT links and call-back numbers may appear in a registered template. Our fixed OTP message has no link, and we advise the same for any template you write.
+
+**Q: Does StartMessaging detect scam calls or OTP fraud?**
+
+A: No. The API limits one number to 3 codes in 5 minutes, allows 3 tries per code, expires a code after 5 minutes, accepts it once and never returns it in a response. It has no fraud scoring and no device fingerprinting; recognising devices and holding risky actions is your server's work.
 
 ---
 
-## Checklist: Testing OTP Flow Social Engineering Resistance
-
-Product and security teams should evaluate their OTP implementations against this test checklist before deploying to production:
-
-- [ ] **Rate Limiting:** Can a client trigger more than one OTP request per minute for the same phone number? (Should be blocked by Redis middleware).
-- [ ] **Daily Cap:** Can a client trigger more than five OTP requests within a 24-hour window? (Should return a `429 Too Many Requests` error).
-- [ ] **Transaction Context:** Does the SMS body contain the transaction amount, payee details, or action description? (Verify copy is dynamic and contextual).
-- [ ] **Device Binding:** Can an OTP requested on Device A be successfully verified by sending a request from Device B? (Should result in verification failure and key invalidation).
-- [ ] **Immediate Invalidation:** Is the OTP key deleted from the cache database immediately upon verification? (Verify key is cleared on success).
-- [ ] **Warning Copy:** Does the OTP entry screen display a "we will never call you" warning in English and relevant regional languages?
-- [ ] **SMS Links:** Does the OTP SMS contain any clickable links? (Ensure there are no URLs).
-- [ ] **Expiration Window:** Is the OTP still valid if submitted 11 minutes after dispatch? (Ensure key has expired; recommended TTL is 5 minutes).
-
----
-
-By implementing these rate limits and updating the OTP screen copy, Priya resolved the merchant ticket escalations on PaySwift. The transaction-specific OTP text and device-binding logic reduced successful social engineering attacks to near zero. 
-
-Securing your authentication flows requires going beyond telling users not to share their codes—it requires designing systems that make fraud structurally difficult to execute. 
-
-StartMessaging helps developers build secure authentication systems, offering low-latency, direct-route OTP delivery, fixed DLT sender IDs, and a separate [WhatsApp API](/whatsapp/api) for sending OTPs with authentication templates. [Register for a StartMessaging account](https://app.startmessaging.com/register) to access secure OTP delivery in India for ₹0.25 per OTP.
+Start with the hold and the alert, because they still work after the code has been read out; then fix the copy. For the other weaknesses of SMS codes, see [is OTP secure?](/blog/is-otp-secure-strengths-weaknesses) and our [OTP security best practices](/blog/otp-security-best-practices). The same design applies to codes sent through our separate [WhatsApp API](/whatsapp/api). To build it on the OTP API at ₹0.25 per delivered code, [create a StartMessaging account](https://app.startmessaging.com/register).

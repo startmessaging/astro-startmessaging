@@ -1,86 +1,247 @@
 ---
 title: "International OTP Not Delivering? Diagnose and Fix"
-description: "Why OTPs fail outside India and how to fix them: per-country routing, GCC, Southeast Asia, US and EU quirks, voice fallback, and provider settings that matter."
+description: "International OTP not delivered? See why Indian SIMs miss OTP SMS on roaming, why foreign numbers reject Indian routes, and which channel works in each case."
 publishedAt: "2026-05-15"
-updatedAt: "2026-11-29"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "international otp not delivered"
-  - "overseas sms otp issue"
+  - "otp not received abroad"
+  - "otp not received on international roaming"
   - "nri otp not received"
-  - "gcc otp india"
-  - "us sms otp"
+  - "indian sim otp abroad"
+  - "send otp to international numbers"
+  - "reduce otp delivery delays overseas"
+  - "whatsapp otp for users abroad"
 relatedSlugs:
+  - "otp-sms-delivery-failure-india-debugging-guide-2026"
+  - "wifi-calling-vowifi-otp-delivery-india"
+  - "esim-dual-sim-otp-not-delivered-india"
   - "otp-not-received-india"
-  - "voice-otp-vs-sms-otp-india"
-  - "otp-delivery-rates-india"
 featured: false
-summary: "International OTPs fail because each country has its own SMS regulator, sender ID rules and routing: the UAE and Saudi Arabia need registered sender IDs, the US needs toll-free or 10DLC registration, and destination prices run 5 to 20 times domestic rates. Fix it with international coverage, pre-registered sender IDs and a voice fallback after 30 seconds."
+summary: "An OTP fails abroad for one of two reasons. An Indian SIM with roaming switched off, or left out of the phone, is not on any network, so no SMS can reach it. A foreign number needs an international route and a sender registered in that country. WhatsApp, email, TOTP and passkeys avoid both."
 ---
 
+The code that reaches a user in Mumbai in seconds never arrives once they land in Dubai, or you add a `+1` number and the API rejects it.
 
-An OTP that lands in Mumbai in seconds can vanish on the way to Dubai or Dallas.
+Most "international OTP not delivered" tickets are one of two problems. An Indian SIM abroad without international roaming, off by default under TRAI rules since 2020, is on no network and cannot receive SMS: send the code on WhatsApp or email. A non-Indian number needs an international route and a sender its country accepts, which an India-only OTP API lacks.
 
-International OTPs fail because each country has its own SMS regulator, sender ID rules and routing. The UAE and Saudi Arabia need registered sender IDs, the US needs toll-free or 10DLC registration, and destination prices run 5 to 20 times domestic rates. Fix it with a provider that covers the destination, pre-registered sender IDs and a voice fallback after 30 seconds.
+This runbook is for Indian apps whose users travel or live abroad, and for apps signing up people with foreign numbers. It lists the causes in the order to check them, with a decision table and dated TRAI and DoT readings. One limit up front: our [SMS OTP API](/otp-api) sends to Indian `+91` mobile numbers only, so for every other case the StartMessaging route is a [WhatsApp authentication template](/whatsapp/authentication).
 
+## Quick diagnosis: which international OTP problem is this?
 
-## Why Is an International OTP Not Delivered?
+Start with the country code of the number, then the delivery status: together they place almost every ticket in one row of this table.
 
+| Symptom | Most likely cause | Where to look |
+|---|---|---|
+| `+91` user is abroad; SMS status never becomes `delivered`: it ends `failed`, or is still `sent` with no final report from the operator | The SIM is not on any network: roaming never activated, SIM taken out, or the number has lapsed | Read `failureReason`, then ask whether the Indian SIM is in the phone and shows a network name |
+| Same user; the code arrives minutes late | The SMS waited at the operator until the handset was reachable on a foreign network | `createdAt` and `deliveredAt` from `GET /messages/:id` |
+| Same user; "code expired" or "wrong code" | The code landed after its 5-minute validity, or an older code landed after a resend | `410 OTP_EXPIRED` and `400 OTP_INVALID` in your verify logs |
+| Same user; Resend stops working | More than 3 OTPs to one number in 5 minutes | `400 RATE_LIMIT_EXCEEDED` in your send logs |
+| Send to `+1`, `+971` or `+65` fails at once | Your OTP provider is India-only | `400 VALIDATION_ERROR` in your send logs |
+| Foreign number accepted, nothing arrives, or it arrives under a strange sender | The sender is not registered in the destination country | Your international provider's delivery report |
+| WhatsApp code to any number fails | The number is not on WhatsApp | `422 MESSAGE_UNDELIVERABLE` |
 
-- Each country has its own SMS regulator.
-- Per-destination pricing is 5–20× domestic rates.
-- Sender ID requirements differ.
-- Some destinations require local registration.
+For a `+91` number, the status check is one request with the `messageId` from the send response.
 
+```bash
+curl https://api.startmessaging.com/messages/9fce002c-1519-422e-bff0-843a27dd3f0d \
+  -H "X-API-Key: sm_live_your_api_key_here"
+```
 
+In the response, `status` is `sent` once the SMS is handed to the operator and `delivered` only when it reaches the phone. `createdAt` and `deliveredAt` give you the delay, and a `failed` message carries a `failureReason`. For a user who is abroad, a message that ends `failed`, or is still `sent` because the operator has not reported a final state, points to the handset, not to your code.
 
-## GCC (UAE, Saudi, Oman)
+## Why does an Indian SIM stop receiving OTPs abroad?
 
+Because an SMS is delivered to wherever the SIM is registered at that moment, and abroad it is often registered nowhere. Under 3GPP TS 23.040, the specification for SMS, the operator's SMS centre asks the home network where the handset is and forwards the message to the switch serving it, "transiting other networks if necessary" (clause 5.2.1, read on 24 December 2026). If the handset cannot be reached, the centre keeps the message until its validity period runs out, and the home network alerts it when the phone reappears (clauses 3.2.1, 3.2.6 and 3.2.7).
 
-- UAE/TRA strict on registered sender IDs.
-- Saudi CITC requires alphanumeric sender pre-registration.
-- Voice OTP fallback is reliable.
+Your send call succeeds either way, because the handover to the Indian operator worked. The four causes below are in the order to check them. If the user is in India, use our [OTP delivery debugging guide](/blog/otp-sms-delivery-failure-india-debugging-guide-2026) instead.
 
+### 1. International roaming was never activated
 
+This is the default state of an Indian SIM. TRAI's [Telecom Consumers Protection (Eleventh Amendment) Regulations, 2020](https://www.trai.gov.in/sites/default/files/2024-10/Regulation_30092020.pdf), notified on 30 September 2020, say the international mobile roaming service must be "inactive by default for all consumers" and "activated only on the request of a consumer". A SIM without the service does not attach to a foreign network, so the SMS centre has nowhere to send the code.
 
-## SE Asia
+Activation rules differ by operator (terms read on 24 December 2026). Airtel's international roaming terms let a prepaid customer activate the service by paying a ₹118 activation fee, valid for 28 days, "which allows unlimited incoming SMS", or by buying a roaming pack. Vi's roaming page says postpaid users need to activate the service before leaving the country, and that it can also be activated from the Vi app after arrival.
 
-Singapore, Indonesia, Philippines have variable carrier-side
-        scrubbing. Test each operator.
+- **Confirm:** the message ends `failed`, or is still `sent` with no final report from the operator, and the user says the Indian SIM shows no network name.
+- **Fix:** nothing on your server brings the SIM online. Send the code on a channel that needs only internet, and tell the user that SMS needs roaming switched on in the operator's app.
 
+### 2. The Indian SIM is not in the phone
 
-## US
+Many travellers put a local SIM or a travel eSIM in the phone and leave the Indian SIM at home, or keep it in the second slot switched off to avoid charges. The number still exists, so your send succeeds, but no handset is listening.
 
-US carriers strictly classify long-code vs short-code traffic.
-        Toll-free numbers (TFN) work for OTP. 10DLC registration may be
-        required.
+WhatsApp's Help Center covers this case directly: "If you use a local SIM card while traveling, you can still use WhatsApp with your home number" ([About data roaming charges](https://faq.whatsapp.com/5315147411944059), read on 24 December 2026). The user's WhatsApp account on the `+91` number keeps receiving messages over the foreign SIM's data or hotel Wi-Fi. The same page says re-verifying an account needs the matching SIM in the device, so never ask a travelling user to reinstall WhatsApp.
 
+- **Confirm:** ask which SIM is active. Dual-SIM phones add their own confusion about which line received the SMS; our [eSIM and dual-SIM debugging guide](/blog/esim-dual-sim-otp-not-delivered-india) has those checks.
+- **Fix:** WhatsApp, email, TOTP or a passkey. SMS cannot work until the SIM is back in a phone and on a network.
 
-## EU
+### 3. Roaming is active, but the SMS arrives late
 
-GDPR applies. Sender IDs accepted but vary by country. [Voice OTP](/blog/voice-otp-india-developer-guide-when-to-use-build-2026)
-        often the safer fallback.
+With roaming on, the code makes an extra trip: from the Indian operator's SMS centre, through one or more other networks, to the foreign network the phone is attached to. The handset may be in flight mode, between partner networks or indoors without signal. The SMS centre then waits until the network reports the phone reachable, or retries on a schedule the operator sets. Neither you nor we control that schedule.
 
+A code that arrives after 5 minutes is useless on our API: verifying it returns `410 OTP_EXPIRED`.
 
-## How Do You Fix International OTP Delivery Failures?
+- **Confirm:** compare `createdAt` and `deliveredAt` for these users. Look for `OTP_EXPIRED`, and for `400 RATE_LIMIT_EXCEEDED` from repeated taps on Resend ([OTP rate limit errors](/blog/otp-rate-limit-error-fix) explains that code).
+- **Fix:** you cannot speed up the roaming leg, so stop depending on it. Show "Get the code on WhatsApp or email" beside Resend for a user who appears to be abroad and keep the resend timer at 30 to 60 seconds.
 
+A user on hotel Wi-Fi may still get SMS without mobile coverage. Jio's help page lists incoming SMS among the services available on Wi-Fi Calling while roaming internationally (read on 24 December 2026), and our post on [Wi-Fi calling and OTP delivery](/blog/wifi-calling-vowifi-otp-delivery-india) explains how that path behaves.
 
-- Provider with international footprint.
-- Voice OTP fallback after 30s.
-- Pre-registered sender IDs per destination.
-- Check provider DLR for failed-route errors.
+### 4. The number lapsed while the user was away
 
+A prepaid number kept only to receive OTPs can be deactivated. TRAI's [Telecom Consumers Protection (Sixth Amendment) Regulations, 2013](https://www.trai.gov.in/sites/default/files/2024-10/Sixth_Amedment_21_FEB_2013.pdf), notified on 21 February 2013, say a prepaid connection cannot be deactivated for non-usage for at least 90 days. Usage means a voice or video call (incoming or outgoing), an outgoing SMS, a data session, value-added services, or any other activity the operator chooses to count. An incoming SMS is not on the mandatory list; the explanatory note leaves it to each operator.
 
+The regulation also bars deactivation while "an amount exceeding twenty rupees", or a lesser amount the operator specifies, is in the account, though the operator may deduct up to ₹20 for each 30-day extension. The user has at least 15 days to reactivate it. The number is not given to a new subscriber for at least 90 days, according to TRAI's statement recorded in a Supreme Court order of 30 October 2023 (2023 INSC 968, read on 25 December 2026).
 
-## FAQ
+- **Confirm:** the user has been abroad for months without a recharge, and calls to the number fail.
+- **Fix:** this is account recovery, not delivery. Offer a change-number flow that proves identity through a verified email or an existing logged-in session, never through the old number.
 
-[StartMessaging](/dlt-free-otp) sends OTP SMS to Indian numbers only and does not offer voice OTP, so for
-        international destinations use a provider with coverage in those countries, and pair it with a
-        voice provider if you need a voice fallback.
+## Why do OTPs to non-Indian numbers fail?
 
-## Related reading
+Because OTP SMS in India is a domestic service: the API, the route and the sender registration usually stop at `+91`.
 
-- [OTP Not Received? Common Causes and Fixes (India 2026)](/blog/otp-not-received-india)
-- [Voice OTP vs SMS OTP in India: When Each Makes Sense](/blog/voice-otp-vs-sms-otp-india)
+### 1. Your OTP provider is India-only
+
+Check this first, because it fails loudly. Our API answers a foreign number with `400 VALIDATION_ERROR` before anything is sent.
+
+```json
+{
+  "success": false,
+  "statusCode": 400,
+  "requestId": "62d583b1-20dc-4ed7-a313-c618abb4ebea",
+  "timestamp": "2026-12-22T10:56:59.943Z",
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Phone number must be a valid Indian mobile in +91 format"
+  }
+}
+```
+
+If your logs show this code for `+1`, `+971` or `+65` numbers, no retry will change it.
+
+**Where we do not help.** The StartMessaging SMS OTP API accepts Indian `+91` mobile numbers only. It has no international SMS route and no voice OTP. For a non-Indian number the honest options are a WhatsApp authentication template through our WhatsApp API, if that user is on WhatsApp, or international SMS from another provider. The two APIs are separate and neither falls back to the other for you: your code chooses the channel.
+
+### 2. The destination country does not accept your sender
+
+An Indian DLT header and template mean nothing outside India. Each country decides which sender names and numbers its networks deliver, and you register through the international provider you use. These are the rules as published by the regulator, registry or industry body named in each row, read on 24 December 2026.
+
+| Destination | What the published rule says | Published by |
+|---|---|---|
+| United States | Business texts run on 10-digit numbers, toll-free numbers and 5 or 6 digit short codes; alphanumeric names are not among the senders described. Brands and campaigns on 10-digit numbers are registered with The Campaign Registry through a provider. | CTIA Messaging Principles and Best Practices (May 2023); The Campaign Registry |
+| Singapore | From 31 January 2023 every organisation using a sender ID must register it; non-registered IDs are marked "Likely-SCAM". Registration asks for a Singapore UEN and costs S$545 once plus S$218 a year per sender ID. | SGNIC, which runs the SMS Sender ID Registry (sgnic.sg/smsregistry) |
+| United Arab Emirates | The policy covers all text messages with a UAE link. Marketing texts carry an `AD-` code before the sender name and cannot be sent between 9 pm and 7 am. | TDRA, Regulatory Policy on Unsolicited Electronic Communications, Version 1.1 (13 June 2022) |
+
+An OTP is not marketing, but the table shows how closely sender names are controlled. Ask your provider how a transactional sender is approved in each country you need, and how long it takes, before you launch there.
+
+- **Confirm:** the provider's delivery report shows a rejection or a replaced sender, or the user sees a scam label or an unknown number.
+- **Fix:** register the sender for each destination, or use a channel with no SMS sender registry. On WhatsApp the code comes from your own business number in every country.
+
+### 3. You moved every OTP to a foreign platform
+
+This reverse mistake costs money instead of deliveries. To reach foreign numbers, teams sometimes move all OTP traffic, Indian users included, to a platform hosted outside India. TRAI's [recommendations of 10 December 2024](https://www.trai.gov.in/sites/default/files/2024-12/Recommendation_10122024.pdf) say an incoming A2P SMS "shall be treated as an international SMS message, if it cannot be generated, transmitted or received without the use or intervention of any electronic device, computer system or computer application located outside India". Termination charges for international SMS coming into India are left to operators, while domestic termination is fixed at 2 paise.
+
+- **Confirm:** ask the platform whether your `+91` traffic terminates on a domestic or an international route, and compare the price per SMS.
+- **Fix:** split by country code. Keep `+91` on a domestic OTP route and send only foreign numbers through the international one.
+
+## Which channel works for which user?
+
+The channel that works is the one that does not depend on what broke: the SIM's registration for travellers, the SMS route for foreign numbers.
+
+| User situation | What fails | Channel that works |
+|---|---|---|
+| `+91` SIM in the phone, roaming active | Nothing, but SMS can be late | SMS first; offer WhatsApp or email after 30 seconds |
+| `+91` SIM in the phone, roaming never activated | The SIM is on no network; the SMS waits and expires | WhatsApp or email over Wi-Fi; SMS over Wi-Fi calling where the operator supports it |
+| `+91` SIM left at home, local SIM or travel eSIM in use | No handset is listening on the number | WhatsApp on the same `+91` number, email, TOTP or a passkey |
+| `+91` number lapsed after a long stay abroad | The number is deactivated and, after the grace period, no longer the user's | Verified email or a logged-in session, then a change of number |
+| Foreign number, user on WhatsApp | An India-only SMS API refuses the number | WhatsApp authentication template to that number |
+| Foreign number, user not on WhatsApp | The SMS API refuses it and WhatsApp answers `422 MESSAGE_UNDELIVERABLE` | International SMS from another provider with a registered sender; email |
+
+For the WhatsApp rows, you connect your own WhatsApp Business Account and create an Authentication template in the dashboard. Meta writes the body text; you choose the copy-code button and the expiry line. Sending it is one request, with the code in `parameters`. The template name `login_otp` below is a sample.
+
+```bash
+curl -X POST https://waba-api.startmessaging.com/api/v1/messages \
+  -H "Authorization: Bearer sm_live_your_api_key" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: otp-7f3a2c" \
+  -d '{
+    "to": "+919876543210",
+    "type": "template",
+    "template": {
+      "name": "login_otp",
+      "language": "en_US",
+      "parameters": [{ "text": "482913" }]
+    },
+    "clientReference": "login-attempt-7f3a2c"
+  }'
+```
+
+Change `to` to any number in E.164 format for a foreign user. Three limits apply. You generate, store and verify the code yourself, because the WhatsApp API has no OTP or verify endpoint (see the [WhatsApp OTP recipe](/docs/whatsapp/message-templates#whatsapp-otp-with-an-authentication-template)). A number that is not on WhatsApp fails with `422 MESSAGE_UNDELIVERABLE`. And the user needs an internet connection, Wi-Fi or mobile data.
+
+On cost, StartMessaging charges a flat plan with no per-message fee, and Meta bills each delivered authentication template to your own account. Meta sets the rate by the country calling code of the recipient's number, so for an Indian business a `+91` user sitting in Dubai is billed at the India authentication rate. For numbers in markets such as the UAE and Saudi Arabia, Meta lists a separate [authentication-international rate](https://developers.facebook.com/docs/whatsapp/pricing/authentication-international-rates) for businesses based in another country that pass its volume threshold (read on 24 December 2026).
+
+## What do TRAI and DoT say about international SMS?
+
+They say three things that matter to an OTP sender: roaming is opt-in, a prepaid number unused for 90 days can be deactivated, and an OTP generated outside India counts as international traffic. The documents below were read on 24 December 2026.
+
+| Date | Document | What it says | What it means for OTPs |
+|---|---|---|---|
+| 21 February 2013 | TRAI Telecom Consumers Protection (Sixth Amendment) Regulations, 2013 | No prepaid deactivation for non-usage for at least 90 days, and none while more than ₹20 is in the account; incoming SMS is not a mandatory form of usage | A number that only receives OTPs can lapse |
+| 14 May 2013 | TRAI SMS Termination Charges Regulations, as quoted by TRAI in 2025 | Domestic SMS termination is Re 0.02; termination of international incoming SMS is under forbearance | SMS routes into India from abroad are priced by operators, not by rule |
+| 30 September 2020 | TRAI Telecom Consumers Protection (Eleventh Amendment) Regulations | International roaming is inactive by default and activated only on request | A traveller who never asked for roaming gets no SMS abroad |
+| 10 December 2024 | TRAI recommendations on the Definition of International Traffic | International SMS is international traffic delivered using SMS; an A2P SMS that needs a system outside India is international | Hosting your OTP system abroad changes the route and the price |
+| 13 February 2025 | DoT back-reference to TRAI, as quoted in TRAI's response | All recommendations "accepted in principle"; asks whether every international SMS must pass an ILD gateway | The direction is set; check your operator agreements for the binding wording |
+| 18 March 2025 | [TRAI response to DoT](https://www.trai.gov.in/sites/default/files/2025-03/Recommendation_18032025.pdf) | Outgoing international SMS should go through the ILD gateway; A2P SMS handed over by telemarketers in India should not | A domestic OTP route is not a route to foreign numbers |
+
+This is informational content, not legal advice.
+
+## How do you tell it is fixed?
+
+It is fixed when users abroad finish verification at about the same rate as users in India, whichever channel carries the code. Measure that; do not wait for the tickets to stop.
+
+1. Tag every OTP attempt with the number's country code and the country of the request's IP address. A `+91` number on a non-Indian IP is your traveller segment.
+2. For SMS, track per segment the share of messages reaching `delivered`, the gap between `createdAt` and `deliveredAt`, and the share of verify calls ending in `OTP_EXPIRED`.
+3. For WhatsApp, subscribe to the `message.delivered` and `message.failed` webhooks. The `clientReference` you sent ties each receipt to a login attempt.
+4. Record which channel finally verified the user. If travellers verify on WhatsApp or email and no longer loop on Resend, the fix is working even though SMS to them still fails.
+5. Test the three traveller states on a real phone before each release: roaming on, roaming off with Wi-Fi, and Indian SIM removed. You can reproduce the last two at your desk by switching the SIM off and staying on Wi-Fi.
+
+## How do you stop it recurring?
+
+Give every user a second way to get a code before they travel, and let them pick it on the OTP screen.
+
+- **Verify an email address at signup.** It is the one fallback every traveller can reach.
+- **Ask for WhatsApp consent for login codes** on the same number, so the template is ready when SMS is not.
+- **Offer TOTP or a passkey to frequent travellers.** A TOTP code is computed on the phone and a passkey is unlocked on it, so neither depends on the SIM; our comparison of [SMS OTP, email magic links and TOTP](/blog/sms-otp-vs-email-magic-link-vs-totp) covers the trade-offs.
+- **Issue backup codes** when a user turns on any second factor. Store them hashed and accept each one once.
+- **Put the choice on the OTP screen** ("SMS, WhatsApp or email") and remember the channel that last worked.
+- **Route by country code on the server:** `+91` to the domestic OTP API, everything else to WhatsApp or an international SMS provider.
+
+Do not build an automatic SMS retry for travellers. Each resend counts toward the limit of 3 OTPs to one number in 5 minutes, and on our API a message is charged when the operator confirms delivery, so three codes that all arrive late cost 3 × ₹0.25 = ₹0.75 for zero logins.
+
+Check your WhatsApp plan before you rely on it as the fallback. Developer Free includes 100 API messages a month and stops at 100, authentication templates included, with `402 PLAN_MESSAGE_LIMIT_REACHED`. The paid Developer plans never stop authentication templates.
+
+## Frequently Asked Questions
+
+**Q: Why am I not receiving OTP on my Indian number abroad?**
+
+A: Most often because international roaming is not active on the SIM, or the SIM is not in the phone. Under a TRAI regulation of 30 September 2020, roaming stays inactive until the customer asks for it, and a SIM that is not registered on a foreign network cannot be reached by SMS. Activate roaming in your operator's app, or ask the app for the code on WhatsApp or email.
+
+**Q: Can I receive OTP SMS abroad without an international roaming pack?**
+
+A: It depends on the operator, and the roaming service itself must be active. Airtel's terms, read on 24 December 2026, give prepaid users unlimited incoming SMS after a ₹118 activation fee valid for 28 days, without a full pack. Jio lists incoming SMS among its Wi-Fi Calling services while roaming internationally. Check your operator's current terms before you fly.
+
+**Q: How do I reduce OTP delivery delays for customers overseas?**
+
+A: Stop relying on the roaming SMS path, because you cannot speed it up from your server. Offer WhatsApp or email as soon as a `+91` user appears to be abroad, keep the resend timer at 30 to 60 seconds and never resend automatically. For foreign numbers, use an international route with a sender registered in the destination country.
+
+**Q: Can StartMessaging send OTP SMS to international numbers?**
+
+A: No. The SMS OTP API accepts Indian `+91` mobile numbers only and returns `400 VALIDATION_ERROR` for anything else. For a foreign number, send a WhatsApp authentication template through our WhatsApp API if the user is on WhatsApp, or use another provider's international SMS.
+
+**Q: Does a WhatsApp OTP work if the user has a foreign SIM in the phone?**
+
+A: Yes, as long as WhatsApp is still registered on the original number and the phone has internet. WhatsApp's Help Center says you can keep using WhatsApp with your home number on a local SIM. The catch is re-verification: if the user reinstalls WhatsApp abroad, it needs the home SIM in the device.
+
+---
+
+Stop debugging SMS once you know the user is abroad with the Indian SIM off the network: no setting on your side will deliver that message, so move the code to another channel. Contact your provider, with the `messageId` and the time, when a `+91` message shows `failed` or stays `sent` for a user who is in India or roaming with signal. To add the WhatsApp channel, connect your number at [waba.startmessaging.com](https://waba.startmessaging.com).

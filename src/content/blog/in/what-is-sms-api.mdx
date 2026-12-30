@@ -1,8 +1,8 @@
 ---
-title: "What is an SMS API? A Developer’s Guide (India, 2026)"
-description: "SMS API explained for developers: how it differs from an SMS gateway, typical request and response shapes, REST vs SMPP, OTP endpoints, and DLT considerations."
+title: "What is an SMS API? A Developer's Guide for India (2027)"
+description: "An SMS API lets your server send a text with one HTTPS call. See a real request and response, what the sent status means, which errors to retry, and DLT rules."
 publishedAt: "2026-04-24"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
@@ -16,203 +16,197 @@ keywords:
   - "sms api integration"
 relatedSlugs:
   - "what-is-sms-gateway"
-  - "what-is-otp"
-  - "send-otp-nodejs"
   - "best-sms-api-india"
+  - "send-otp-nodejs"
+  - "otp-delivery-status-polling-vs-webhooks"
 featured: false
+summary: "With an SMS API, your backend sends a text by calling a provider's web address over HTTPS. You pass a key and a mobile number, and get back a message id. That first reply only confirms the provider took the message, so you check the id again to learn whether the phone received it."
 ---
 
+An SMS API is a web address your server calls to send a text message. You post a phone number and an API key over HTTPS, and the provider answers with a message id and a status. That answer means "accepted", not "delivered": delivery is a second fact, which you read later with the same id.
 
-An SMS API is the cleanest way for an application to send a text
-        message. You make an HTTP call, receive a JSON response, and the
-        provider handles everything from telecom integration to delivery
-        receipts. Almost every product that needs OTPs, alerts, or
-        transactional notifications ends up integrating with an SMS API at
-        some point.
+If "what is SMS API" is your question because you are about to integrate one, this page shows the contract: what goes into a request, what comes back, what each status means and which errors are safe to retry. The worked example is our own [OTP API](/otp-api), which sends one-time passwords to Indian mobile numbers. What happens after the provider accepts the message, between its servers and the handset, is a separate subject covered in [what an SMS gateway is](/blog/what-is-sms-gateway).
 
+## What goes into an SMS API request?
 
-This guide covers **what an SMS API is**, what a typical
-        request looks like, what features distinguish good APIs from bad ones,
-        the India-specific quirks (DLT, sender IDs, scrubbing), and how to
-        pick a provider for an OTP workload.
+Five things: an address, a credential, a recipient, the content and a key that makes a retry safe. Providers name the fields differently, and the five parts stay the same.
 
+| Part | What it does | In the StartMessaging OTP API |
+|---|---|---|
+| Address and method | Says which action you want | `POST https://api.startmessaging.com/otp/send` |
+| Credential | Proves the request is yours, and decides whose wallet pays | `X-API-Key` header |
+| Recipient | The mobile number, with its country code | `phoneNumber`, in `+91` format |
+| Content | The text, or the values that fill a registered template | Nothing required. The message is fixed, and the API generates a 6-digit code unless you send your own as `variables.otp` |
+| Idempotency key | Lets you repeat a request without sending twice | `X-Idempotency-Key` header, any string up to 255 characters |
 
-## SMS API — Definition
+The credential belongs on your server. Anyone who reads the key out of a web page or a mobile app can send messages at your cost, so the app calls your backend and your backend calls the SMS API.
 
-For a side-by-side of ten providers, see the [best SMS API in India for 2027](/blog/best-sms-api-india).
+## What do the request and the response look like?
 
-An **SMS API** (Application Programming Interface) is an
-        HTTP-based service that accepts a request from your application and
-        sends an SMS to the phone number you specify. The API hides the
-        underlying complexity:
+Here is a complete request, as the [SMS OTP API reference](/docs/sms/send-sms) gives it.
 
-
-
-- The SMPP / HTTP plumbing to telecom operators.
-- Routing across multiple aggregators.
-- Failover when a route is down.
-- Delivery-status (DLR) collection.
-- India-specific DLT compliance.
-
-
-
-For OTP-specific workloads, the API can also generate the code, hash
-        and store it, enforce attempt limits, and provide a separate 
-        `/verify` endpoint — turning a multi-step problem into two
-        HTTP calls.
-
-
-## Anatomy of an SMS API Call
-
-A typical send request looks like this:
-
-      
+```bash
+curl -X POST https://api.startmessaging.com/otp/send \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -H "X-Idempotency-Key: $(uuidgen)" \
+  -d '{
+    "phoneNumber": "+919876543210"
+  }'
 ```
-POST https://api.example.com/sms/send
-Content-Type: application/json
-X-API-Key: sm_live_xxxxxxxxxxxxxxxx
 
+The answer is `201 Created` with a JSON body.
+
+```json
 {
-  "phoneNumber": "+919876543210",
-  "message":     "Your code is 482910. Valid for 10 min.",
-  "senderId":    "STMSGE",
-  "templateId":  "TEMPLATE-001"
-}
-```
-
-
-And the response:
-
-      
-```
-200 OK
-{
+  "success": true,
+  "statusCode": 201,
+  "requestId": "req_fe3d7ab51f4a40be",
+  "timestamp": "2026-12-22T10:56:59.898Z",
   "data": {
-    "messageId": "msg_01HQ5...",
-    "status":    "queued",
-    "submittedAt": "2026-04-24T08:01:42Z"
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "expiresAt": "2026-12-22T11:01:59.894Z",
+    "attemptsLeft": 3,
+    "messageId": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+    "status": "sent",
+    "phoneNumber": "+919876543210",
+    "createdAt": "2026-12-22T10:56:59.894Z"
   }
 }
 ```
 
+Three ids in one response confuse most people the first time. The top-level `requestId` names the HTTP call and is only useful to a support team. `data.messageId` names the SMS, and you use it to ask about delivery. `data.requestId` names the OTP, and you use it to check the code the user types. A general SMS API has no equivalent of that third id, because it does not know that your text contains a code.
 
-The status moves through `queued → submitted → delivered` 
-        (or `failed`). Delivery receipts arrive seconds to minutes
-        later via webhook or a polling endpoint. See 
-        [polling vs webhooks for OTP status](/blog/otp-delivery-status-polling-vs-webhooks) 
-        for trade-offs.
+The code itself is never in the response. An API that returned it would let anyone who can read your logs log in as your users.
 
+## What does the status "sent" mean?
 
-## Features Beyond Send
+It means the SMS was handed to the mobile operator. It does not mean a phone received it. Every SMS API has this gap, because the operator reports the outcome after your HTTP call has already ended.
 
-A production-grade SMS API does much more than dispatch one message:
+| Status in our API | What has happened | Are you charged? |
+|---|---|---|
+| `initiated`, `queued` | The message is being prepared | No |
+| `sent` | Handed to the operator | No |
+| `delivered` | Reached the phone | Yes, ₹0.25 |
+| `failed` | Not delivered. `failureReason` says why | No |
 
+Providers tell you the final status in one of two ways: they call an address on your server (a webhook), or you ask them (polling). Our SMS API has no webhooks, so you call `GET /messages/:id`. The trade-off between the two designs is worked out in [polling vs webhooks for delivery status](/blog/otp-delivery-status-polling-vs-webhooks).
 
+This script does both halves: one send, then a few status checks with growing gaps.
 
-- **Idempotency keys** — protect against duplicate sends on network retries. See  [our idempotency guide](/blog/idempotency-keys-otp).
-- **OTP send + verify endpoints** — the API generates and hashes the code; you only handle request IDs.
-- **Webhooks for DLR** — push delivery status to your backend in real time.
-- **Templates and variables** — pre-approved SMS bodies (mandatory in India) with safe variable substitution.
-- **Sender-ID management** — per-environment sender IDs (TXN-INFO, OTP-LIVE) and registration handling.
-- **Rate limiting** — server-side enforcement so an attacker cannot empty your wallet with a sign-up bot.
-- **Logs and analytics** — searchable history of every request with delivery status and cost.
+```javascript
+// send-sms.mjs: one call to send, then read the delivery status. Node.js 18 or newer, no packages.
+import { randomUUID } from 'node:crypto';
 
+const API = process.env.STARTMESSAGING_BASE_URL ?? 'https://api.startmessaging.com';
+const headers = {
+  'Content-Type': 'application/json',
+  'X-API-Key': process.env.STARTMESSAGING_API_KEY, // server-side only
+};
 
+async function call(method, path, body, extra = {}) {
+  const response = await fetch(`${API}${path}`, {
+    method,
+    headers: { ...headers, ...extra },
+    body: body && JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(`${response.status} ${result.error.code}`);
+  return result.data;
+}
 
-## SMS API vs OTP API
+const sent = await call(
+  'POST',
+  '/otp/send',
+  { phoneNumber: process.argv[2] ?? '+919876543210' },
+  { 'X-Idempotency-Key': randomUUID() }, // reuse the same key if you retry this send
+);
+console.log('accepted:', sent.status);
 
-An OTP API is a *specialised* SMS API:
-
-
-
-- **SMS API** sends arbitrary text. You generate, store, verify, and rate-limit OTPs yourself.
-- **OTP API** exposes `/otp/send` and  `/otp/verify`. The provider generates the code, hashes it, enforces attempt limits and expiry, and verifies on your behalf. You never see the plaintext code on your servers.
-
-
-
-For phone-verification flows, the OTP API model is strictly
-        better — fewer security mistakes, less code to maintain, automatic
-        protection against attempt-pumping. We have a side-by-side breakdown in 
-        [our OTP verification flow guide](/blog/otp-verification-flow)
-        .
-
-
-## SMS APIs in India
-
-Operating in India adds a thick compliance layer on top of the
-        familiar SMS API model:
-
-
-
-- **DLT registration** — your business must register as a Principal Entity on the operator DLT platforms.
-- **Templates** — every distinct message body must be pre-registered and approved.
-- **Sender IDs (headers)** — six-character IDs that identify your brand, also pre-registered.
-- **Scrubbing** — non-compliant messages are silently dropped before delivery.
-- **DPDP Act 2023** — personal-data obligations on top of the existing TRAI framework.
-
-
-
-The simplest way to deal with this is to pick a provider that has
-        already done the DLT work for you. With 
-        [StartMessaging](/dlt-free-otp) you skip the
-        registration and template-approval queue entirely.
-
-
-## A Sample Integration
-      
-```typescript
-// Node.js — send an OTP (your server generates the code)
-import { randomInt } from 'node:crypto';
-
-const otp = String(randomInt(100000, 1000000));
-const res = await fetch('https://api.startmessaging.com/otp/send', {
-  method: 'POST',
-  headers: {
-    'Content-Type': 'application/json',
-    'X-API-Key': process.env.STARTMESSAGING_API_KEY,
-  },
-  body: JSON.stringify({
-    phoneNumber: '+919876543210',
-    variables: { otp, appName: 'YourApp' },
-  }),
-});
-const { data } = await res.json(); // 201: { otpRequestId, messageId, status: 'queued' }
-console.log(data.otpRequestId);
-
-// later — verify
-const v = await fetch('https://api.startmessaging.com/otp/verify', {
-  method: 'POST',
-  headers: {
-    'Content-Type': 'application/json',
-    'X-API-Key': process.env.STARTMESSAGING_API_KEY,
-  },
-  body: JSON.stringify({ requestId: data.otpRequestId, otpCode: '482910' }),
-});
+// There are no webhooks on this API, so ask for the status until it is final.
+for (const waitSeconds of [2, 5, 10, 20, 40]) {
+  await new Promise((resolve) => setTimeout(resolve, waitSeconds * 1000));
+  const message = await call('GET', `/messages/${sent.messageId}`);
+  console.log(`after ${waitSeconds}s more:`, message.status, message.failureReason ?? '');
+  if (message.status === 'delivered' || message.status === 'failed') break;
+}
 ```
 
+We ran it on Node.js 26.4.0 on 25 December 2026 against a local stand-in that answers in the shapes of the API reference and was set to report `delivered` on the second check. Nothing was sent to the live API, so the timings below are the script's own waits and say nothing about real delivery.
 
-Step-by-step walk-throughs are in our tutorial library — see 
-        [Node.js](/blog/send-otp-nodejs), 
-        [Python](/blog/send-otp-python), 
-        [PHP/Laravel](/blog/send-otp-php-laravel), and many
-        more.
+```text
+accepted: sent
+after 2s more: sent
+after 5s more: delivered
+```
 
+A US number in place of the Indian one stopped the script with `400 VALIDATION_ERROR`, before any message existed.
 
-## How to Pick an SMS API Provider
+## Which errors should you retry?
 
+Retry when the request never got an answer, when the answer says to wait, or once when the send itself failed. Everything else needs a change first. The codes are ours; the pattern holds for any provider.
 
-- **Delivery latency.** Ask for P50 / P95 numbers.
-- **India-specific DLT handling.** Built-in beats self-service.
-- **Pricing.** Per-OTP cost matters more than per-SMS for high-volume verification flows. See  [our pricing comparison](/blog/otp-api-pricing-comparison-india) .
-- **OTP-specific endpoints.** Saves you from rolling your own crypto.
-- **Multi-provider failover.** Keeps your sign-ups working when one route is down.
-- **Documentation.** Tutorials, code samples, OpenAPI spec, postman collection — these are the difference between a 5-minute integration and a 5-hour one.
+| What you get | What it means | What to do |
+|---|---|---|
+| No answer, or a timeout | You cannot tell whether the SMS went | Repeat the request with the **same** idempotency key |
+| `429 RATE_LIMIT_EXCEEDED` | More than 200 requests in 10 seconds | Wait for the time in `Retry-After`, then repeat |
+| `409 IDEMPOTENCY_IN_PROGRESS` | Your first request is still running | Wait a few seconds, same key |
+| `400 OTP_SEND_FAILED` | The SMS could not be sent, and you are not charged | Try once more. A failed send frees its key |
+| `400 RATE_LIMIT_EXCEEDED` | More than 3 OTPs to this number in 5 minutes | Do not retry. Ask the user to wait |
+| `400 VALIDATION_ERROR` | The number or the code is in the wrong format | Fix the request |
+| `400 INSUFFICIENT_BALANCE` | The wallet holds less than one OTP costs | Top up |
+| `401 UNAUTHORIZED`, `403 FORBIDDEN` | The key is wrong, or KYC is not finished | Fix the account, not the code |
 
+Two rows share the name `RATE_LIMIT_EXCEEDED` and mean different things, so branch on the HTTP status and the code together. The first row is where money is lost: a blind retry after a timeout texts the user twice. With the same key, a repeat inside 24 hours returns the first response, sends nothing and costs nothing. [Idempotency keys for OTP APIs](/blog/idempotency-keys-otp) covers the edge cases.
 
+## Which kind of SMS API do you need in India?
 
-## FAQ
+It depends on whether you need your own words in the message. A general SMS API carries your text; an OTP API carries a code and checks it for you.
 
-StartMessaging is an OTP-specialised SMS API for the Indian market. 
-        [Sign up](https://app.startmessaging.com/register) 
-        and you have a working OTP integration in five minutes.
+| | General SMS API | OTP API |
+|---|---|---|
+| What you send | Your own text, matching a template you registered | A phone number |
+| Who creates and checks the code | You | The provider |
+| DLT registration | Yours: entity, header and content template | The provider's, where it sends on its own registered message, as ours does |
+| Whose name shows as the sender | Your registered header | The provider's |
+| Good for | Order updates, reminders, offers | Login, sign-up, password reset |
 
+DLT is the registration system that TRAI, the telecom regulator, requires for commercial SMS. TRAI's [consolidated regulations](https://www.trai.gov.in/sites/default/files/2026-11/CR_10112026.pdf) (file dated 10 November 2026, read on 25 December 2026) have every operator ensure that commercial communication on its network "takes place only using registered headers" or number series assigned for the purpose. So a general SMS API in India asks for the ids of your registered entity, header and template with each message. How to get them is in [what DLT registration is](/blog/what-is-dlt-registration-india).
+
+Our OTP API takes the other route. Every OTP goes out as one approved message, "Your OTP is 123456. Do not share this code with anyone. Powered by Start Messaging.", so you need [no DLT registration](/dlt-free-otp) of your own. In return you cannot change the wording or the sender, and your brand name does not appear in the text. Other SMS types, and sending on your own DLT header and templates, are available on request.
+
+## What should you ask before you pick one?
+
+Ask six questions, and get the answers from the provider's documentation rather than its home page.
+
+1. **What do I pay for, a message sent or a message delivered?** At a flat price the difference is the share of your messages that fail.
+2. **How do I learn that a message was delivered?** A webhook, a status endpoint or both, and how the failure reason is reported.
+3. **What happens if I send the same request twice?** Look for an idempotency key by name.
+4. **What are the limits, per second and per phone number?** And what the API answers when you cross them.
+5. **Whose DLT registration is used?** Yours or the provider's.
+6. **How long before the first live message?** With us, a one-time KYC review usually takes 1 to 2 business days.
+
+Delivery rates and speeds are missing from that list on purpose. They change with the operator, the hour and your own users, so measure them: send to numbers you hold on Jio, Airtel, Vi and BSNL, and record the time from the send call to `delivered`. The [best SMS API in India](/blog/best-sms-api-india) comparison puts most of these questions to ten providers.
+
+## Frequently Asked Questions
+
+**Q: What is the difference between an SMS API and an SMS gateway?**
+
+A: The API is the part you call: an HTTPS address with documented fields. The gateway is the system behind it that passes the message into the mobile network. A provider normally sells both as one product, so you write code against the API and never touch the gateway.
+
+**Q: Is there a free SMS API in India?**
+
+A: Not as a lasting arrangement, because every commercial SMS has to be carried by a mobile operator and somebody pays for that. On StartMessaging there is no monthly fee: a delivered OTP costs ₹0.25, a failed one costs nothing, and verifying a code is free. Razorpay's gateway fee is added when you top up the wallet.
+
+**Q: Do I need DLT registration to use an SMS API in India?**
+
+A: To send your own text under your own sender name, yes: you register an entity, a header and a template. To send login codes, you can use a provider that sends one fixed message on its own registration, as the StartMessaging OTP API does. You still complete that provider's KYC.
+
+**Q: Can I call an SMS API from a mobile app or a web page?**
+
+A: Call it from your server only. A key shipped inside an app or a page can be copied and used to send messages at your cost. Let the app call your backend, apply your own limits per user and per IP address there, and keep the key in an environment variable.
+
+---
+
+The next step is a working integration in your own stack, and the [Node.js tutorial](/blog/send-otp-nodejs) builds the send and verify routes in full. For the design around those two calls, read the [OTP verification flow](/blog/otp-verification-flow). To get a key, [create a StartMessaging account](https://app.startmessaging.com/register) and complete the one-time KYC.

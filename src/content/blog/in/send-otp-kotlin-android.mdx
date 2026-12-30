@@ -1,8 +1,8 @@
 ---
-title: "Send OTP from Kotlin (Android Backend / Ktor) — 2026 Guide"
-description: "Send and verify SMS OTPs from a Kotlin Ktor backend or Android app with the StartMessaging API: Ktor client, a Retrofit option, and Android security tips."
+title: "Send OTP in Kotlin on Android: Views, OkHttp and SMS Autofill"
+description: "Send and verify an SMS OTP from a Kotlin Android app built with Views: a Node backend that holds the API key, an OkHttp client, a resend timer and autofill."
 publishedAt: "2026-04-21"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
@@ -10,140 +10,681 @@ keywords:
   - "send otp kotlin"
   - "kotlin sms otp api"
   - "android phone verification kotlin"
-  - "ktor otp api"
-  - "retrofit otp india"
-  - "startmessaging kotlin"
-  - "kotlin backend otp"
+  - "android otp verification okhttp"
+  - "kotlin otp android example"
+  - "sms user consent api kotlin"
+  - "otp resend timer android"
   - "android otp without dlt"
-  - "kotlin coroutines otp"
-  - "sms otp api android india"
 relatedSlugs:
-  - "mobile-app-otp-backend-react-native-flutter"
+  - "send-otp-jetpack-compose"
   - "otp-autofill-android-ios-sms-retriever"
-  - "send-otp-java-spring-boot"
   - "android-17-otp-sms-withheld-sms-retriever-migration"
+  - "send-otp-java-spring-boot"
 featured: false
+summary: "A Kotlin Android app never calls the OTP API itself. It posts the phone number to your backend, which calls POST /otp/send with an idempotency key, keeps the requestId and later calls POST /otp/verify. This tutorial builds that backend in Node and the Views client with OkHttp, a 30-second resend timer and one-tap SMS autofill."
 ---
 
+To send an OTP from a Kotlin Android app, the app posts the phone number to your own backend, and the backend calls `POST /otp/send` and later `POST /otp/verify` with an API key that never ships in the APK. A delivered OTP costs ₹0.25, and the app needs no SMS permission.
 
-Kotlin powers both Android apps and a growing share of JVM backends.
-        This guide shows how to wire phone OTP through a Kotlin Ktor server
-        that proxies to the 
-        [StartMessaging OTP API](/otp-api), and how to call
-        that backend from an Android app.
+This tutorial builds both halves against the StartMessaging [OTP API](/otp-api): a Node backend with no packages to install, and one Activity written with Android Views (an XML layout, no Compose, no Fragments) that uses OkHttp, a 30-second resend timer and one-tap autofill. The same screen in Compose is a separate tutorial, [Send OTP in Jetpack Compose](/blog/send-otp-jetpack-compose). Plan an afternoon. The app here was built into a debug APK and the backend was run against a local stand-in for the API; nothing ran on a phone or against the live API, and the run section says exactly what was checked.
 
+## Setup: what you need before the first step
 
-## Where to Call StartMessaging From
+You need an API key that stays on a server, an Android project with five libraries, and the `INTERNET` permission.
 
-Always from your backend, never directly from the Android app. The
-        backend holds the API key, applies rate limiting, and stores the
-        request ID securely. For a deeper dive on mobile architecture see 
-        [mobile app OTP backend patterns](/blog/mobile-app-otp-backend-react-native-flutter)
-        .
+- **A StartMessaging API key, on the server only.** Sending answers `403 FORBIDDEN` until KYC and mobile verification are finished; our getting-started page says approval usually takes 1 to 2 business days.
+- **Node 18 or later** for the backend, because the code uses the built-in `fetch`. It was run on Node 26.4.0 for this post.
+- **An Android project that uses Views**, with `compileSdk` 37 and `minSdk` 24 or higher. Both floors were found by building: with `minSdk` 23 the manifest merger refused core 1.20.0, which declares 24, and with `compileSdk` 36 the AAR metadata check refused core 1.20.0 and OkHttp 5.5.1, which ask for 37.
+- **A phone with Google Play services and an Indian SIM** for the last test. The API sends to `+91` mobile numbers only.
 
+Add the libraries to the app module:
 
-## Ktor Server: Send and Verify
-      
+```kotlin
+// app/build.gradle.kts
+dependencies {
+    implementation("com.squareup.okhttp3:okhttp:5.5.1")
+    implementation("com.google.android.gms:play-services-auth-api-phone:18.3.1")
+    implementation("androidx.core:core-ktx:1.20.0")
+    implementation("androidx.activity:activity-ktx:1.13.1")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.1")
+}
 ```
-// build.gradle.kts (server)
-implementation("io.ktor:ktor-server-netty:2.3.12")
-implementation("io.ktor:ktor-client-okhttp:2.3.12")
-implementation("io.ktor:ktor-client-content-negotiation:2.3.12")
-implementation("io.ktor:ktor-serialization-kotlinx-json:2.3.12")
+
+Each version is the one its own page showed on 25 December 2026: OkHttp 5.5.1 in the [OkHttp README](https://github.com/square/okhttp), the three AndroidX libraries on their release pages at `developer.android.com/jetpack/androidx/releases`, and the Play services phone library on Google's SMS Retriever page, which was read a day earlier. OkHttp does the networking, the Play services library does the autofill in step 4, and the AndroidX libraries supply `lifecycleScope` and the compat helpers. JSON needs no library, because `org.json` is part of Android.
+
+The manifest needs one permission, and it is not an SMS permission:
+
+```xml
+<!-- AndroidManifest.xml -->
+<uses-permission android:name="android.permission.INTERNET" />
 ```
 
-      
-```typescript
-import io.ktor.client.*
-import io.ktor.client.engine.okhttp.*
-import io.ktor.client.plugins.contentnegotiation.*
-import io.ktor.client.request.*
-import io.ktor.client.statement.*
-import io.ktor.http.*
-import io.ktor.serialization.kotlinx.json.*
-import kotlinx.serialization.Serializable
-import java.security.SecureRandom
-import java.util.UUID
+Do not add `READ_SMS` or `RECEIVE_SMS`. Nothing in this tutorial uses them.
 
-@Serializable data class SendBody(
-    val phoneNumber: String,
-    val variables: Map<String, String>, // must contain "otp"
-    val idempotencyKey: String,
-)
-@Serializable data class VerifyBody(val requestId: String, val otpCode: String)
-@Serializable data class Envelope<T>(val data: T)
-@Serializable data class SendData(val otpRequestId: String, val messageId: String, val status: String)
-@Serializable data class VerifyData(val verified: Boolean)
+## Step 1: Build the backend that holds the API key
 
-object StartMessaging {
-    private val key = System.getenv("STARTMESSAGING_API_KEY")
-    private val random = SecureRandom()
-    private val client = HttpClient(OkHttp) {
-        install(ContentNegotiation) { json() }
+At the end of this step, two endpoints of your own stand between the app and the OTP API, and the app never sees the key or the `requestId`. A key inside an APK can be read by anyone who unpacks it, which is the whole reason for [keeping the provider call on the server](/blog/send-otp-any-framework#react-native-and-flutter).
+
+| Your endpoint | The app sends | Your backend calls | The app gets back |
+|---|---|---|---|
+| `POST /auth/otp/start` | `phone` | `POST /otp/send` with an `X-Idempotency-Key` header | `sessionId`, `expiresAt` |
+| `POST /auth/otp/check` | `sessionId`, `code` | `POST /otp/verify` with the stored `requestId` | `verified`, or one error word |
+
+The send call needs only the phone number. Leave out `variables` and the API generates a 6-digit code, texts it and answers `201 Created` with this body, copied from the API reference:
+
+```json
+{
+  "success": true,
+  "statusCode": 201,
+  "requestId": "req_fe3d7ab51f4a40be",
+  "timestamp": "2026-12-22T10:56:59.898Z",
+  "data": {
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "expiresAt": "2026-12-22T11:01:59.894Z",
+    "attemptsLeft": 3,
+    "messageId": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+    "status": "sent",
+    "phoneNumber": "+919876543210",
+    "createdAt": "2026-12-22T10:56:59.894Z"
+  }
+}
+```
+
+`data.requestId` is the id to verify with; the `requestId` at the top level only identifies the HTTP call. The code itself is never returned. Verifying sends that id and the code the user typed, and a correct code answers:
+
+```json
+{
+  "success": true,
+  "statusCode": 200,
+  "requestId": "req_2f0f6b0c1d2e4a55",
+  "timestamp": "2026-12-22T10:58:31.204Z",
+  "data": {
+    "verified": true,
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "phoneNumber": "+919876543210",
+    "verifiedAt": "2026-12-22T10:58:31.201Z"
+  }
+}
+```
+
+A code is valid for 5 minutes, allows 3 tries and works once, and verifying is free. Every error has the same shape, with the reason in `error.code`:
+
+```json
+{
+  "success": false,
+  "statusCode": 400,
+  "requestId": "62d583b1-20dc-4ed7-a313-c618abb4ebea",
+  "timestamp": "2026-12-22T10:56:59.943Z",
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Phone number must be a valid Indian mobile in +91 format"
+  }
+}
+```
+
+The whole backend is one file:
+
+```js
+// server.mjs: the only place the StartMessaging API key lives.
+// Needs Node 18 or later for the built-in fetch. No packages to install.
+import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
+
+const API = process.env.STARTMESSAGING_API_URL ?? 'https://api.startmessaging.com';
+const API_KEY = process.env.STARTMESSAGING_API_KEY;
+
+// sessionId -> requestId. The app only ever sees the sessionId.
+// In production keep this in Redis or your database, not in memory.
+const sessions = new Map();
+
+async function callApi(path, body, idempotencyKey) {
+  const headers = { 'Content-Type': 'application/json', 'X-API-Key': API_KEY };
+  if (idempotencyKey) headers['X-Idempotency-Key'] = idempotencyKey;
+  const res = await fetch(API + path, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  });
+  return { status: res.status, retryAfter: res.headers.get('retry-after'), json: await res.json() };
+}
+
+// One idempotency key per OTP. If the first try times out, the second try
+// carries the same key, so the API cannot send a second SMS.
+async function sendOtp(phoneNumber) {
+  const key = randomUUID();
+  try {
+    const out = await callApi('/otp/send', { phoneNumber }, key);
+    if (out.json.error?.code !== 'IDEMPOTENCY_IN_PROGRESS') return out;
+  } catch {
+    // no answer: fall through to the retry
+  }
+  await new Promise((resolve) => setTimeout(resolve, 2000));
+  return callApi('/otp/send', { phoneNumber }, key);
+}
+
+// What the app is told. Anything not listed is our problem, not the user's.
+function publicError(out) {
+  const code = out.json.error?.code;
+  if (code === 'VALIDATION_ERROR') return [400, { error: 'invalid_input' }];
+  if (code === 'RATE_LIMIT_EXCEEDED' && out.status === 400) return [429, { error: 'too_many_codes' }];
+  if (code === 'OTP_INVALID') {
+    return [400, { error: 'wrong_code', attemptsLeft: out.json.error.details?.attemptsLeft }];
+  }
+  if (['OTP_ATTEMPTS_EXCEEDED', 'OTP_EXPIRED', 'OTP_ALREADY_VERIFIED', 'NOT_FOUND'].includes(code)) {
+    return [410, { error: 'code_expired' }];
+  }
+  console.error('OTP API refused the request:', out.status, code);
+  return [503, { error: 'try_later', retryAfter: Number(out.retryAfter) || 30 }];
+}
+
+const server = createServer(async (req, res) => {
+  const reply = (status, body) => {
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(body));
+  };
+
+  try {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    let body;
+    try {
+      body = JSON.parse(raw || '{}');
+    } catch {
+      return reply(400, { error: 'invalid_input' });
     }
 
-    // Generated on the server, never in the Android app
-    private fun generateOtp(): String = (100000 + random.nextInt(900000)).toString()
+    if (req.method === 'POST' && req.url === '/auth/otp/start') {
+      const out = await sendOtp(String(body.phone ?? ''));
+      if (!out.json.success) return reply(...publicError(out));
+      const sessionId = randomUUID();
+      sessions.set(sessionId, out.json.data.requestId);
+      setTimeout(() => sessions.delete(sessionId), 5 * 60_000).unref();
+      return reply(200, { sessionId, expiresAt: out.json.data.expiresAt });
+    }
 
-    suspend fun sendOtp(phone: String): SendData =
-        client.post("https://api.startmessaging.com/otp/send") {
-            header("X-API-Key", key)
-            contentType(ContentType.Application.Json)
-            setBody(SendBody(phone, mapOf("otp" to generateOtp()), UUID.randomUUID().toString()))
-        }.body<Envelope<SendData>>().data // return data.otpRequestId to the app as requestId
+    if (req.method === 'POST' && req.url === '/auth/otp/check') {
+      const sessionId = String(body.sessionId ?? '');
+      const requestId = sessions.get(sessionId);
+      if (!requestId) return reply(410, { error: 'code_expired' });
+      const out = await callApi('/otp/verify', { requestId, otpCode: String(body.code ?? '') });
+      if (!out.json.success) return reply(...publicError(out));
+      sessions.delete(sessionId);
+      // The number is verified. Create your own login session or token here.
+      return reply(200, { verified: true, phone: out.json.data.phoneNumber });
+    }
 
-    suspend fun verifyOtp(rid: String, code: String): Boolean =
-        client.post("https://api.startmessaging.com/otp/verify") {
-            header("X-API-Key", key)
-            contentType(ContentType.Application.Json)
-            setBody(VerifyBody(rid, code))
-        }.body<Envelope<VerifyData>>().data.verified
+    reply(404, { error: 'not_found' });
+  } catch (err) {
+    console.error(err);
+    reply(503, { error: 'try_later', retryAfter: 30 });
+  }
+});
+
+server.listen(Number(process.env.PORT ?? 8080), () => {
+  console.log(`Auth backend on http://localhost:${server.address().port}`);
+});
+```
+
+Three decisions in that file are worth copying into whatever framework you use:
+
+1. **One idempotency key per OTP.** A request that times out tells you nothing about whether the SMS went. The retry carries the same key, so the API returns the first response and sends nothing new. [Idempotency keys in OTP APIs](/blog/idempotency-keys-otp) covers the rules.
+2. **The `requestId` stays on the server.** The app holds a random `sessionId` and nothing else, so it cannot verify against a request it did not start.
+3. **The app gets five error words, not the API's codes.** `publicError` is the only place that knows the provider's vocabulary.
+
+The mapping, with the status and code on the left taken from the API reference:
+
+| The OTP API answers | Your backend tells the app | The user reads |
+|---|---|---|
+| `400 VALIDATION_ERROR` | `400 invalid_input` | Enter a 10-digit mobile number and the 6-digit code |
+| `400 RATE_LIMIT_EXCEEDED`: more than 3 OTPs to the number in 5 minutes | `429 too_many_codes` | Too many codes for this number. Wait a few minutes |
+| `400 OTP_INVALID`, with `error.details.attemptsLeft` | `400 wrong_code` and `attemptsLeft` | Wrong code. Tries left: 2 |
+| `400 OTP_ATTEMPTS_EXCEEDED`, `410 OTP_EXPIRED`, `409 OTP_ALREADY_VERIFIED`, `404 NOT_FOUND` | `410 code_expired` | That code can no longer be used. Request a new one |
+| `429 RATE_LIMIT_EXCEEDED`, with a `Retry-After` header | `503 try_later` and `retryAfter` | Try again in 7 seconds |
+| `401 UNAUTHORIZED`, `403 FORBIDDEN`, `400 INSUFFICIENT_BALANCE`, `400 OTP_SEND_FAILED`, `409 IDEMPOTENCY_CONFLICT` | `503 try_later`, and a line in your server log | Try again in 30 seconds |
+
+The last row is your problem and not the user's: a wrong key, unfinished KYC or an empty wallet. Alert on that log line. The [Node.js tutorial](/blog/send-otp-nodejs) builds the same two calls in Express with a longer retry loop and a delivery check, and a JVM team can keep the same contract with [Spring Boot](/blog/send-otp-java-spring-boot).
+
+## Step 2: Call your backend from Kotlin with OkHttp
+
+At the end of this step the app has one class with two suspending functions, and nothing in it knows that StartMessaging exists. The class posts JSON to your two endpoints and turns each reply into a small sealed type:
+
+```kotlin
+// AuthApi.kt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+sealed interface StartResult {
+    data class Sent(val sessionId: String) : StartResult
+    data class Failed(val error: String, val retryAfterSeconds: Int = 0) : StartResult
+}
+
+sealed interface CheckResult {
+    data object Verified : CheckResult
+    data class Failed(val error: String, val attemptsLeft: Int? = null) : CheckResult
+}
+
+/** Talks to YOUR backend. The StartMessaging API key is not in the app. */
+class AuthApi(private val baseUrl: String) {
+
+    // One client for the whole app: it owns the connection pool.
+    private val client = OkHttpClient.Builder()
+        .callTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private val jsonType = "application/json; charset=utf-8".toMediaType()
+
+    suspend fun startOtp(phone: String): StartResult {
+        val reply = post("/auth/otp/start", JSONObject().put("phone", phone))
+            ?: return StartResult.Failed("network")
+        if (reply.status == 200) return StartResult.Sent(reply.body.getString("sessionId"))
+        return StartResult.Failed(
+            reply.body.optString("error", "try_later"),
+            reply.body.optInt("retryAfter", 0),
+        )
+    }
+
+    suspend fun checkOtp(sessionId: String, code: String): CheckResult {
+        val payload = JSONObject().put("sessionId", sessionId).put("code", code)
+        val reply = post("/auth/otp/check", payload)
+            ?: return CheckResult.Failed("network")
+        if (reply.status == 200 && reply.body.optBoolean("verified")) return CheckResult.Verified
+        return CheckResult.Failed(
+            reply.body.optString("error", "try_later"),
+            if (reply.body.has("attemptsLeft")) reply.body.getInt("attemptsLeft") else null,
+        )
+    }
+
+    private class Reply(val status: Int, val body: JSONObject)
+
+    /** Runs off the main thread. Returns null when no answer arrived. */
+    private suspend fun post(path: String, payload: JSONObject): Reply? =
+        withContext(Dispatchers.IO) {
+            val request = Request.Builder()
+                .url(baseUrl + path)
+                .post(payload.toString().toRequestBody(jsonType))
+                .build()
+            try {
+                client.newCall(request).execute().use { response ->
+                    val text = response.body.string()
+                    Reply(response.code, runCatching { JSONObject(text) }.getOrDefault(JSONObject()))
+                }
+            } catch (e: IOException) {
+                null
+            }
+        }
 }
 ```
 
+Four details are deliberate:
 
-## Calling Your Backend with Retrofit
-      
-```typescript
-interface AuthApi {
-    @POST("auth/send-otp")
-    suspend fun sendOtp(@Body req: SendOtpReq): SendOtpRes
+- **One `OkHttpClient` for the app.** The client owns the connection pool, so build it once and reuse it.
+- **`withContext(Dispatchers.IO)`.** Android's networking guide says a network call on the main thread throws `NetworkOnMainThreadException`, and OkHttp's `execute()` blocks until the reply arrives.
+- **A 30-second call timeout.** The backend can spend up to 22 seconds on a send: 10 for the first try, a 2-second pause and 10 for the retry.
+- **`null` for "no answer".** A dropped connection is not an API error, and the screen shows it differently.
 
-    @POST("auth/verify-otp")
-    suspend fun verifyOtp(@Body req: VerifyOtpReq): VerifyOtpRes
-}
+## Step 3: Build the screen with Views, a resend timer and error messages
 
-data class SendOtpReq(val phoneNumber: String)
-data class SendOtpRes(val requestId: String) // the otpRequestId from your backend
-data class VerifyOtpReq(val requestId: String, val otpCode: String)
-data class VerifyOtpRes(val verified: Boolean)
+At the end of this step one screen takes the number, asks for the code, counts down to a resend and shows a plain sentence for every error word. The layout, saved as `res/layout/activity_otp.xml`, is six views in a column, and three of them stay hidden until a code has been sent:
+
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="24dp">
+
+    <EditText
+        android:id="@+id/phone"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="10-digit mobile number"
+        android:inputType="phone"
+        android:autofillHints="phoneNational" />
+
+    <Button
+        android:id="@+id/send"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Send code" />
+
+    <EditText
+        android:id="@+id/otp_code"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="Code from SMS"
+        android:inputType="number"
+        android:autofillHints="smsOTPCode"
+        android:visibility="gone" />
+
+    <Button
+        android:id="@+id/verify"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Verify"
+        android:visibility="gone" />
+
+    <Button
+        android:id="@+id/resend"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Resend code"
+        android:enabled="false"
+        android:visibility="gone" />
+
+    <TextView
+        android:id="@+id/status"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingTop="12dp" />
+</LinearLayout>
 ```
 
+The Activity wires those views to `AuthApi`:
 
-## Auto-Read with SMS Retriever API
+```kotlin
+// OtpActivity.kt
+import android.os.Bundle
+import android.os.CountDownTimer
+import android.text.InputFilter
+import android.view.View
+import android.widget.Button
+import android.widget.EditText
+import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 
-On Android 17 this is the only auto-read path left, because the system withholds OTP SMS from non-default apps for three hours; see [why Android 17 withholds OTP SMS](/blog/android-17-otp-sms-withheld-sms-retriever-migration).
+class OtpActivity : ComponentActivity() {
 
-Configure your StartMessaging template to include the 11-character app
-        hash and Google's SMS Retriever API can autofill the code with
-        zero SMS permissions. See our deep-dive on 
-        [OTP autofill on Android & iOS](/blog/otp-autofill-android-ios-sms-retriever)
-        .
+    private val api = AuthApi("https://app-backend.example.com")
 
+    private lateinit var phoneField: EditText
+    private lateinit var codeField: EditText
+    private lateinit var sendButton: Button
+    private lateinit var verifyButton: Button
+    private lateinit var resendButton: Button
+    private lateinit var status: TextView
 
-## Best Practices
+    private var sessionId: String? = null
+    private var resendTimer: CountDownTimer? = null
 
+    // The class from the autofill guide. A property, so its result
+    // launcher is registered before the Activity is created.
+    private val otpReader = SmsConsentOtpReader(this) { code ->
+        codeField.setText(code)
+        verify(code)
+    }
 
-- Never embed the API key in the Android app.
-- Use OkHttp connection pooling on the server (Ktor + OkHttp engine).
-- Set a 10-second client timeout.
-- Reuse the HttpClient instance — do not create a new one per request.
-- Cancel verify coroutines on screen rotation with viewModelScope.
+    // Typed digits pass. A pasted SMS gives up its one six-digit run; a paste with none or two changes nothing.
+    private val codeOnly = InputFilter { source, start, end, dest, dstart, dend ->
+        val added = source.subSequence(start, end)
+        if (dest.replaceRange(dstart, dend, added).matches(Regex("[0-9]{0,6}"))) {
+            null // accept it as it is
+        } else {
+            Regex("(?<![0-9])[0-9]{6}(?![0-9])").findAll(added).singleOrNull()
+                ?.let { codeField.post { codeField.setText(it.value) } }
+            dest.subSequence(dstart, dend) // keep what was there
+        }
+    }
 
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_otp)
+        phoneField = findViewById(R.id.phone)
+        codeField = findViewById(R.id.otp_code)
+        sendButton = findViewById(R.id.send)
+        verifyButton = findViewById(R.id.verify)
+        resendButton = findViewById(R.id.resend)
+        status = findViewById(R.id.status)
+        codeField.filters = arrayOf(codeOnly)
 
+        sendButton.setOnClickListener { requestCode() }
+        resendButton.setOnClickListener { requestCode() }
+        verifyButton.setOnClickListener { verify(codeField.text.toString()) }
 
-## FAQ
+        sessionId = savedInstanceState?.getString(KEY_SESSION)
+        showCodeStep(sessionId != null)
+    }
 
-Curious about pricing? [Rs 0.25 per OTP](/pricing) 
-        with no DLT registration required.
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(KEY_SESSION, sessionId)
+    }
 
+    override fun onDestroy() {
+        resendTimer?.cancel()
+        super.onDestroy()
+    }
+
+    private fun requestCode() {
+        val phone = toIndianMobile(phoneField.text.toString())
+        if (phone == null) {
+            status.text = "Enter a 10-digit Indian mobile number starting 6 to 9."
+            return
+        }
+        setBusy(true)
+        resendButton.isEnabled = false
+        // Listen first, send second: an SMS that arrives before the
+        // listener has started is not forwarded to the app.
+        otpReader.listen {
+            lifecycleScope.launch {
+                when (val result = api.startOtp(phone)) {
+                    is StartResult.Sent -> {
+                        sessionId = result.sessionId
+                        status.text = "Code sent. It is valid for 5 minutes."
+                        showCodeStep(true)
+                        startResendTimer(30)
+                    }
+                    is StartResult.Failed -> {
+                        status.text = messageFor(result.error, result.retryAfterSeconds)
+                        // Refused: let the user ask again after a pause.
+                        startResendTimer(maxOf(30, result.retryAfterSeconds))
+                    }
+                }
+                setBusy(false)
+            }
+        }
+    }
+
+    /** Removes only spaces, dashes, dots and brackets. The + stays, so a foreign number is refused. */
+    private fun toIndianMobile(typed: String): String? =
+        Regex("""(?:\+91|91|0)?([6-9][0-9]{9})""")
+            .matchEntire(typed.replace(Regex("""[\s().-]"""), ""))
+            ?.let { "+91${it.groupValues[1]}" }
+
+    private fun verify(code: String) {
+        val id = sessionId ?: return
+        if (code.length != 6) {
+            status.text = messageFor("invalid_input")
+            return
+        }
+        setBusy(true)
+        lifecycleScope.launch {
+            when (val result = api.checkOtp(id, code)) {
+                CheckResult.Verified -> {
+                    resendTimer?.cancel()
+                    status.text = "Phone number verified."
+                    // Your backend has created the login session: move on.
+                }
+                is CheckResult.Failed -> {
+                    status.text = messageFor(result.error, attemptsLeft = result.attemptsLeft)
+                    if (result.error == "code_expired") {
+                        sessionId = null
+                        codeField.text.clear()
+                    }
+                }
+            }
+            setBusy(false)
+        }
+    }
+
+    private fun startResendTimer(seconds: Int) {
+        resendTimer?.cancel()
+        resendButton.isEnabled = false
+        resendTimer = object : CountDownTimer(seconds * 1000L, 1000L) {
+            override fun onTick(millisLeft: Long) {
+                resendButton.text = "Resend in ${millisLeft / 1000 + 1} s"
+            }
+
+            override fun onFinish() {
+                resendButton.text = "Resend code"
+                resendButton.isEnabled = true
+            }
+        }.start()
+    }
+
+    private fun showCodeStep(visible: Boolean) {
+        val visibility = if (visible) View.VISIBLE else View.GONE
+        codeField.visibility = visibility
+        verifyButton.visibility = visibility
+        resendButton.visibility = visibility
+    }
+
+    private fun setBusy(busy: Boolean) {
+        sendButton.isEnabled = !busy
+        verifyButton.isEnabled = !busy
+    }
+
+    private fun messageFor(error: String, retryAfter: Int = 0, attemptsLeft: Int? = null) =
+        when (error) {
+            "invalid_input" -> "Enter a 10-digit mobile number and the 6-digit code."
+            "wrong_code" ->
+                if (attemptsLeft != null) "Wrong code. Tries left: $attemptsLeft." else "Wrong code."
+            "code_expired" -> "That code can no longer be used. Request a new one."
+            "too_many_codes" -> "Too many codes for this number. Wait a few minutes."
+            "network" -> "No connection. Check the network and try again."
+            else ->
+                if (retryAfter > 0) "Try again in $retryAfter seconds."
+                else "Something went wrong. Try again shortly."
+        }
+
+    private companion object {
+        const val KEY_SESSION = "sessionId"
+    }
+}
+```
+
+The resend timer is `CountDownTimer`, the framework class whose reference page uses a 30-second countdown as its example. The button stays disabled for 30 seconds after each send, which matches the 30 to 60 second resend timer our API reference recommends, and it keeps an impatient user away from the limit of 3 OTPs to one number in 5 minutes. A timer in the app is a courtesy, not a control: anyone can call your endpoint directly, so the wait also has to be enforced by the [server-side cooldown](/blog/otp-resend-cooldown-implementation).
+
+The phone field keeps the `+` and has no `maxLength`. Without the `+`, a Singapore number, `+65 8123 4567`, is ten digits starting with 6 and passes as an Indian mobile, so a stranger gets the SMS. A limit of ten characters is no safer: it cuts a pasted `919876543210` to `9198765432`, which is someone else's number. Your backend cannot catch either one, because it only sees the changed number. The code field has no `maxLength` for the same reason: the first six digits of a pasted text can belong to a date or a phone number, so `codeOnly` takes the one run of exactly six.
+
+Two smaller points. `setBusy` disables Verify while a check is in flight, so an autofilled code and a tap cannot spend two of the three tries on one code. And `onSaveInstanceState` keeps the `sessionId` across a rotation, but not the countdown: after a rotation the Resend button stays disabled until the next send. If that matters, store the unlock time as well, or move the state into a ViewModel as the Compose tutorial does.
+
+## Step 4: Autofill the code with the SMS User Consent API
+
+At the end of this step an incoming OTP raises a Google Play services prompt, and one tap puts the code into the field and submits it. The Activity above already contains the wiring: the `otpReader` property, and `otpReader.listen` around the send call. What is missing is the class itself.
+
+`SmsConsentOtpReader` is one file, and it is printed in full in the [OTP autofill guide for Android, iOS and web](/blog/otp-autofill-android-ios-sms-retriever), so this post does not repeat it. Copy that file into the project unchanged. It registers a receiver that only Google Play services may send to, shows the consent prompt, and pulls a run of 4 to 6 digits out of the message.
+
+Two rules explain the shape of `requestCode()`:
+
+1. **Listen first, send second.** Google's [SMS User Consent overview](https://developers.google.com/identity/sms-retriever/user-consent/overview) says: "An SMS message received prior to starting SMS User Consent will not be forwarded to your app." That is why the backend call sits inside `listen`.
+2. **Start the listener again for every resend.** Google's request page gives the listener five minutes for one message, so each new code needs a new call.
+
+The zero-tap SMS Retriever API is not an option here. It hands over only a message that carries your app's 11-character hash, and every StartMessaging OTP is one fixed text: "Your OTP is 482913. Do not share this code with anyone. Powered by Start Messaging.", shown with a sample code. Reading the inbox with `RECEIVE_SMS` is not an option either: for most apps targeting API level 37 or higher, [Android 17 delays OTP messages by three hours](/blog/android-17-otp-sms-withheld-sms-retriever-migration).
+
+## Run it and check the result
+
+Start the backend with the key in the environment, then point the app at it:
+
+```bash
+STARTMESSAGING_API_KEY=sm_live_your_api_key_here node server.mjs
+```
+
+On an emulator, `localhost` is the emulator itself. Android's emulator networking page gives `10.0.2.2` as the alias for your development machine's loopback interface, so the base URL for a local backend is `http://10.0.2.2:8080`. That is plain HTTP, and the [network security configuration](https://developer.android.com/privacy-and-security/security-config) guide says cleartext is disabled by default from Android 9 (API level 28), so either allow it for debug builds only or put the backend behind HTTPS and use that address.
+
+For this post the backend was run against a local stand-in for the OTP API that returns the bodies shown in step 1. These are the replies your app would see, as the run printed them:
+
+```text
+POST /auth/otp/start  {"phone":"12345"}
+400  {"error":"invalid_input"}
+
+POST /auth/otp/start  {"phone":"+919876543210"}
+200  {"sessionId":"dbf598f9-147b-401a-8312-3e8c0cbbae35","expiresAt":"2026-12-22T11:01:59.894Z"}
+
+POST /auth/otp/check  the same sessionId with code 000000
+400  {"error":"wrong_code","attemptsLeft":2}
+
+POST /auth/otp/check  the same sessionId with code 482913
+200  {"verified":true,"phone":"+919876543210"}
+
+POST /auth/otp/check  the same sessionId again
+410  {"error":"code_expired"}
+```
+
+The stand-in also answered one send with `400 RATE_LIMIT_EXCEEDED` and one with `429` and `Retry-After: 7`; the backend turned them into `429 too_many_codes` and `503 try_later` with `retryAfter` 7.
+
+What was and was not checked, exactly:
+
+- **Built.** `AuthApi.kt`, `OtpActivity.kt`, the layout and the `SmsConsentOtpReader` class from the autofill guide were built into a debug APK with `assembleDebug` on 25 December 2026, using Gradle 9.4.1, Android Gradle plugin 9.2.1 with its built-in Kotlin 2.2.10, JDK 17, `compileSdk` 37 and `minSdk` 24 and the library versions in the setup section. The project was a fresh folder holding the code blocks from this page and the reader class, with only a `package` line added to each Kotlin file, a manifest and the `android` settings around the dependencies. The compiler printed no errors and no warnings.
+- **Run.** `server.mjs` passed `node --check` and was run on Node 26.4.0 against the stand-in. The app then ran on an Android 15 emulator (API level 35) against that backend, in a debug build with the local address and plain HTTP allowed. An instrumented test typed and pasted 15 phone numbers: the seven Indian forms, such as `+91 98765 43210` and `098765 43210`, all sent `+919876543210`, and the other eight, `+65 8123 4567` among them, sent nothing and showed the message. It also pasted SMS texts into the code field, and typed a code that verified.
+- **Not run.** Nothing was installed on a physical phone, no request went to the live API, and no SMS was sent. The consent prompt was not seen working.
+
+So do the last part yourself, with a real SMS on a real phone:
+
+1. Request a code. The consent prompt appears with the message; allow it, and the field fills and verifies.
+2. Request another and decline the prompt. Typing the code must still work.
+3. Type a wrong code. The message shows the tries left.
+4. Wait for the countdown, tap Resend, and check that the first code no longer matters to your flow.
+
+Each delivered test message costs ₹0.25, and a fourth OTP to the same number inside 5 minutes is refused.
+
+## Problems you will hit, and going to production
+
+Most failures in this flow come from the network path or from timing, not from the OTP itself.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Every send ends in `try_later`, and the server log shows `403 FORBIDDEN` | KYC or mobile verification is not finished on the account | Finish both in the dashboard |
+| The server log shows `401 UNAUTHORIZED` | The key is missing or wrong, or the server's IP is outside the key's allow list | Check the environment variable and the allow list |
+| The build stops with "uses-sdk:minSdkVersion 23 cannot be smaller than version 24 declared in library [androidx.core:core:1.20.0]" | `minSdk` is below what core 1.20.0 declares | Set `minSdk` to 24 or higher |
+| The build stops at `checkDebugAarMetadata`, asking to "compile against version 37 or later of the Android APIs" | `compileSdk` is below 37 | Set `compileSdk` to 37 |
+| The app crashes with `NetworkOnMainThreadException` | A network call ran on the main thread | Keep the call inside `withContext(Dispatchers.IO)` |
+| Calls fail on the emulator before reaching your machine | The base URL says `localhost`, or it is `http://` on Android 9 or later | Use `10.0.2.2`, and HTTPS or a debug-only cleartext rule |
+| The fourth code is refused | More than 3 OTPs to one number in 5 minutes answers `400 RATE_LIMIT_EXCEEDED` | Keep the timer, and tell the user to wait |
+| A user receives two SMS for one tap | A retry went out with a new idempotency key, or with none | One key per OTP, reused for the retry |
+| No consent prompt appears | The SMS arrived before the listener started, the sender is in the user's contacts, or the phone has no Google Play services | Send only from inside `listen`. Manual entry covers the rest |
+| The countdown is gone after a rotation | The Activity was recreated and the timer was not saved | Save the unlock time, or use a ViewModel |
+
+Before release, harden the parts this tutorial kept small:
+
+- **Move `sessions` out of memory.** Use Redis or your database with a 5-minute life, so a restart or a second server does not lose a pending code.
+- **Protect your two endpoints.** They are public and each start can cost ₹0.25, so rate limit them per IP and per device before the request reaches the API.
+- **Turn "verified" into a session.** The check endpoint is where your backend issues its own login token for the number.
+- **Check delivery when a user says nothing arrived.** There are no delivery webhooks on the SMS API; keep `data.messageId` and poll `GET /messages/:id`.
+- **Move the user-facing sentences into string resources** before you translate them.
+
+## Frequently Asked Questions
+
+**Q: Can I call the OTP API directly from my Android app?**
+
+A: No. The call needs your API key, and anything shipped inside an APK can be extracted. Keep the key on a backend, let the app call two endpoints of yours, and keep the `requestId` on the server against a session.
+
+**Q: Which networking library should I use to send an OTP from Kotlin?**
+
+A: Any HTTP client works, because the app only posts JSON to your own backend. This tutorial uses OkHttp 5.5.1 with coroutines and the `org.json` classes built into Android. There is no StartMessaging SDK to install.
+
+**Q: Does the app need the READ_SMS permission to autofill the code?**
+
+A: No. The SMS User Consent API shares one message with the app after the user taps Allow, and it needs no SMS permission. Inbox reading is also the path Android 17 delays by three hours for most apps targeting API level 37 or higher.
+
+**Q: How long should the resend timer be on Android?**
+
+A: Our API reference recommends 30 to 60 seconds, and this tutorial uses 30. The API itself refuses more than 3 OTPs to one number in 5 minutes with `400 RATE_LIMIT_EXCEEDED`, so a timer in the app should be backed by a cooldown on your server.
+
+**Q: Can the SMS Retriever API fill a StartMessaging OTP with no tap?**
+
+A: No. The Retriever needs your app's 11-character hash inside the SMS, and every StartMessaging OTP is one fixed message that cannot carry it. The SMS User Consent API works with that message and costs the user one tap.
+
+---
+
+Build the backend first and call it with `curl` before you open Android Studio; the app is the smaller half. The next things to build are the same screen in [Jetpack Compose](/blog/send-otp-jetpack-compose) and the [iOS counterpart in Swift](/blog/send-otp-any-framework#swift-on-ios). To get a key, [create an account](https://app.startmessaging.com/register).

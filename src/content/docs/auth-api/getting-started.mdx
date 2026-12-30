@@ -1,111 +1,58 @@
 ---
-title: "Getting Started with Auth API"
-description: "Integrate OTP verification into your app with StartMessaging's Auth API. Send and verify OTPs via SMS and WhatsApp with a single API call."
+title: "Add OTP Login to Your App"
+description: "Build OTP login with two calls: send a one-time password by SMS, then verify what the user typed."
 product: auth-api
 order: 1
 countries: ["in"]
 ---
 
-> **Coming soon.** The Auth API is not yet self-serve. Hosted OTP generate + verify is available on request: contact [support@startmessaging.com](mailto:support@startmessaging.com). To send OTPs today, use the [SMS OTP API](/docs/sms/send-sms).
+## How it works
 
-## Overview
+1. **Send:** `POST /otp/send` with the phone number. We create a 6-digit code, send it by SMS and return a `requestId`.
+2. **Your user types the code** on your page.
+3. **Verify:** `POST /otp/verify` with the `requestId` and the code. `verified: true` means that person has that phone.
 
-The Auth API provides a simple two-endpoint flow for OTP verification:
+We store the code only as a keyed hash and never return it. It is valid for 5 minutes, allows 3 tries and works once.
 
-1. **Send OTP** → `POST /v1/auth/send-otp`
-2. **Verify OTP** → `POST /v1/auth/verify-otp`
-
-We handle OTP generation, delivery (SMS or WhatsApp), rate limiting, and expiry automatically. No DLT registration required for OTP via SMS.
-
-## Quick Start
-
-### Send an OTP
+## Quick start
 
 ```bash
-curl -X POST https://api.startmessaging.com/v1/auth/send-otp \
-  -H "X-API-Key: sm_live_your_api_key_here" \
+curl -X POST https://api.startmessaging.com/otp/send \
   -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -H "X-Idempotency-Key: $(uuidgen)" \
   -d '{
-    "phone": "+919876543210",
-    "channel": "sms",
-    "otp_length": 6,
-    "expiry_seconds": 300
+    "phoneNumber": "+919876543210"
   }'
 ```
 
-### Response
-
-```json
-{
-  "success": true,
-  "request_id": "auth_abc123",
-  "channel": "sms",
-  "expires_at": "2026-01-15T10:35:00Z"
-}
-```
-
-### Verify the OTP
+Save `data.requestId` from the response in your user's session, then:
 
 ```bash
-curl -X POST https://api.startmessaging.com/v1/auth/verify-otp \
-  -H "X-API-Key: sm_live_your_api_key_here" \
+curl -X POST https://api.startmessaging.com/otp/verify \
   -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
   -d '{
-    "request_id": "auth_abc123",
-    "otp": "123456"
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "otpCode": "482913"
   }'
 ```
 
-### Response
+You need an API key from an account with a verified mobile number and approved KYC. See [Getting Started](/docs/sms/getting-started).
 
-```json
-{
-  "success": true,
-  "verified": true,
-  "phone": "+919876543210"
-}
-```
+## SMS or WhatsApp?
 
-## Configuration Options
+| | SMS | WhatsApp |
+|---|-----|----------|
+| Reaches | Indian mobile numbers | Anyone on WhatsApp |
+| Setup | API key only | Your own WhatsApp Business number and an approved authentication template |
+| Creates and checks the code | StartMessaging, or you | You |
+| Price | Rs 0.25 per delivered OTP, verifying is free | Charged by Meta to your WhatsApp Business Account |
+| How | [Send an OTP](/docs/auth-api/send-otp) | [WhatsApp OTP template](/docs/whatsapp/send-message#send-a-one-time-password) |
 
-| Parameter | Default | Options |
-|-----------|---------|---------|
-| `channel` | `"sms"` | `"sms"`, `"whatsapp"`, `"auto"` |
-| `otp_length` | 6 | 4, 6, or 8 digits |
-| `expiry_seconds` | 300 | 60 – 600 seconds |
-| `sender_name` | Your app name | Custom sender name |
+They are two separate APIs with separate keys. If you want one as a backup for the other, your server decides when to switch.
 
-### Auto Channel
+## Next steps
 
-When `channel` is `"auto"`, the system tries WhatsApp first (free), then falls back to SMS:
-
-```json
-{
-  "phone": "+919876543210",
-  "channel": "auto"
-}
-```
-
-## Pricing
-
-| Channel | Cost |
-|---------|------|
-| SMS OTP | ₹0.25 per OTP |
-| WhatsApp OTP | Free (first 1,000/month on Free plan) |
-| Auto (WhatsApp → SMS fallback) | WhatsApp free, SMS ₹0.25 if fallback |
-
-## Next Steps
-
-- [Send OTP](/docs/auth-api/send-otp) — Detailed API reference for the send-otp endpoint
-- [Verify OTP](/docs/auth-api/verify-otp) — Detailed API reference for the verify-otp endpoint
-
-## FAQ
-
-**Do I need DLT registration for OTP SMS?**
-No — OTP messages sent via StartMessaging's Auth API use our pre-registered non-DLT route. No DLT registration required.
-
-**What's the OTP delivery speed?**
-Average SMS delivery is under 3 seconds. WhatsApp OTP delivery is under 2 seconds.
-
-**Is there rate limiting on OTP sends?**
-Yes. To prevent abuse, each phone number is limited to 3 OTP requests per 5 minutes. Higher limits are available on request.
+- [Send an OTP](/docs/auth-api/send-otp)
+- [Verify an OTP](/docs/auth-api/verify-otp)

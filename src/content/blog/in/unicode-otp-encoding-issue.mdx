@@ -1,79 +1,215 @@
 ---
-title: "Unicode OTP Not Sending? Encoding Issue Fix"
-description: "Unicode OTPs in Hindi, Tamil and other languages failing to send: GSM-7 vs UCS-2 encoding, DLT template language registration, and why one character breaks it."
+title: "Unicode OTP Not Sending or Garbled? Encoding Issue Fix"
+description: "Unicode OTP not working? Match what the phone shows, question marks, broken letters or empty boxes, to the encoding fault behind it, then run a Node.js check."
 publishedAt: "2026-05-16"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "unicode otp not working"
   - "hindi otp sms issue"
-  - "regional sms otp india"
+  - "sms showing question marks"
   - "sms encoding error"
+  - "regional sms otp india"
   - "ucs2 sms india"
 relatedSlugs:
   - "unicode-regional-language-sms-india"
   - "otp-160-character-limit-fix"
-  - "dlt-template-approval-guide"
+  - "trai-message-scrubbing-india"
+  - "dlt-template-rejected-fix"
 featured: false
+summary: "What the phone shows names the fault. Question marks mean the text was sent as plain instead of Unicode. Broken letters mean UTF-8 was read as a Western character set. Boxes mean the phone has no font for the script. An SMS that never arrives often differs from its DLT template by one invisible character, which a short script can find."
 ---
 
+If a Unicode OTP is not working, look at what the phone shows. Question marks mean your provider sent the text as plain SMS, so set its Unicode option. Broken letters such as `à¤†à¤ª` mean something read UTF-8 text as a Western character set. If nothing arrives, compare the text with its DLT template, character by character.
 
-A single non-GSM-7 character can break your OTP delivery. This
-        guide explains the encoding rules and the registration step that
-        most teams miss.
+This runbook is for teams that send their own templates in Hindi, Tamil or another Indian script, and for English senders whose OTP suddenly costs double. It has a symptom table, the fix for each fault, and a script we ran that finds the character at fault. If you only need a login code in English, a [DLT-free OTP API](/dlt-free-otp) sends one fixed message with no encoding to manage.
 
+## What does the phone show? Match the symptom to the fault
 
-## Why Unicode OTPs Fail
+Ask one affected user for a screenshot, or send the message to your own phone. The first Hindi word in these examples is आपका, "your".
 
+| The phone shows | The fault | Where to look |
+|---|---|---|
+| `???? OTP 482913 ???` | The text was converted to a character set that has no Hindi letters | The Unicode option in your provider's API |
+| `à¤†à¤ªà¤•à¤¾ OTP 482913` | UTF-8 bytes were read as Windows-1252 or Latin-1 | A database column, a file import or a missing charset |
+| `\u0906\u092a\u0915\u093e OTP 482913` | The text was escaped twice | JSON built by hand, or encoded two times |
+| Empty boxes in place of letters | The phone has no font for that script | The handset, not your code |
+| Two SMS, or the end arrives first | The message is over one part | Its length |
+| Nothing, and the report says the template did not match | One character differs from the registered text | The script below |
+| An English OTP that looks right and is billed as two parts | One character outside the SMS alphabet | The script below |
 
-- Template registered as GSM-7 but body has Unicode chars.
-- Operator scrubber rejects on encoding mismatch.
-- Multi-part fragmentation drops on some carriers.
+Notice that the code survives in the first three rows. The digits 0 to 9 have the same value in all of these character sets, so people can still log in and may never report it. Do not wait for support tickets: send yourself every template after each release that touches messages.
 
+## Why does one character change the whole SMS?
 
+An SMS is sent either in a 7-bit alphabet or in Unicode, and the choice covers the whole message. The alphabet is defined in [3GPP TS 23.038](https://www.etsi.org/deliver/etsi_ts/123000_123099/123038/19.00.00_60/ts_123038v190000p.pdf), read on 25 December 2026. It has the English letters, digits, common punctuation and a few European letters. It has no Indian script, and no ₹ sign.
 
-## GSM-7 vs UCS-2
+One character from outside that list moves the message to Unicode, where a part holds 70 characters instead of 160. Two things then go wrong at once. The message may split into more parts, and the text may no longer match the template you registered.
 
+These are the usual culprits in a message that looks like plain English:
 
-- GSM-7: 160 chars, basic Latin.
-- UCS-2: 70 chars, full Unicode.
-- One Unicode char anywhere = whole SMS becomes UCS-2.
+| Character | How it gets in | Use instead |
+|---|---|---|
+| Curly quotes and apostrophes | Pasted from Word, Docs or a design file | Straight `'` and `"` |
+| En dash or long dash | Auto-correct | A hyphen |
+| `…` as one character | Auto-correct | Three full stops |
+| ₹ | Typed on purpose | `Rs` |
+| Non-breaking space | Copied from a web page or PDF | A normal space |
+| Zero-width space or joiner | Copied from a chat or web page | Delete it |
+| Backtick or tab | Copied from code or a sheet | An apostrophe or a space |
 
+The last three rows are the hard ones, because you cannot see them.
 
+## Find the character with a script
 
-## DLT Language Registration
+The script below reports which encoding a text needs, lists each character outside the 7-bit alphabet, and shows the first place it differs from the registered template. It has no dependencies.
 
-Hindi / Tamil / regional templates need a separate [DLT registration](/blog/what-is-dlt-registration-india).
-        See [our regional-language SMS guide](/blog/unicode-regional-language-sms-india).
+```javascript
+// inspect-sms.mjs: finds the characters that change an SMS's encoding,
+// and the first place it differs from the registered template text.
+const GSM =
+  '@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !"#¤%&\'()*+,-./0123456789:;<=>?' +
+  '¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà' +
+  '^{}\\[~]|€';
 
+const code = (ch) => 'U+' + ch.codePointAt(0).toString(16).toUpperCase().padStart(4, '0');
 
-## Invisible Unicode Characters
+export function inspect(text) {
+  const odd = [];
+  let at = 0;
+  for (const ch of text) {
+    if (!GSM.includes(ch)) odd.push(`${code(ch)} at ${at}`);
+    at += ch.length;
+  }
+  return { encoding: odd.length ? 'Unicode' : 'GSM 7-bit', characters: text.length, odd };
+}
 
+export function firstDifference(registered, sent) {
+  const max = Math.max(registered.length, sent.length);
+  for (let i = 0; i < max; i += 1) {
+    if (registered[i] !== sent[i]) {
+      const show = (s) => (i < s.length ? code(s[i]) : 'end of text');
+      return `position ${i}: registered ${show(registered)}, sent ${show(sent)}`;
+    }
+  }
+  return 'identical';
+}
+```
 
-- Curly quotes from copy-paste.
-- Em dashes from auto-correct.
-- Zero-width joiners.
-- Non-breaking spaces.
+Call it with the text your code produces, not the text in your source file. This is the test we ran beside it.
 
+```javascript
+// demo.mjs
+import { inspect, firstDifference } from './inspect-sms.mjs';
 
+const plain = "Your OTP is 482913. Don't share it.";
+const curly = 'Your OTP is 482913. Don\u2019t share it.';
+const nbsp = 'Your OTP is\u00A0482913. Don\'t share it.';
+console.log(inspect(plain));
+console.log(inspect(curly));
+console.log(inspect(nbsp));
+console.log(firstDifference(plain, curly));
 
-Run your template through a GSM-7 validator before submission.
+// The Hindi word for "read", stored two ways that look the same on screen.
+const typed = 'पढ\u093Cें';
+const stored = 'प\u095Dें';
+console.log(typed.length, stored.length, firstDifference(typed, stored));
+console.log(firstDifference(typed, stored.normalize('NFC')));
+```
 
+On Node.js 26.4 it printed this:
 
-## Fixes
+```text
+{ encoding: 'GSM 7-bit', characters: 35, odd: [] }
+{ encoding: 'Unicode', characters: 35, odd: [ 'U+2019 at 23' ] }
+{ encoding: 'Unicode', characters: 35, odd: [ 'U+00A0 at 11' ] }
+position 23: registered U+0027, sent U+2019
+5 4 position 1: registered U+0922, sent U+095D
+identical
+```
 
+The three English messages look the same on a screen. Positions count from zero, so `at 23` is the apostrophe in "Don't" and `at 11` is the space before the code. For a Hindi message every letter will be listed as outside the alphabet, which is expected; use `firstDifference` there. Put the real code in place of the tag in the registered text first, or the first difference will always be the tag. Symbols such as `[` and `€` count twice in an SMS, so use the [counter](/blog/otp-160-character-limit-fix) for length.
 
-- Replace curly quotes with straight quotes.
-- Use ASCII-only template body if possible.
-- For Hindi templates, register them explicitly under regional category.
+## The fix for each fault
 
+Fix the fault where the text first goes wrong, not at the last step. Print the text after each stage: when you build it, when you read it from storage, and in the request body.
 
+### Question marks: the message went out as plain text
 
-## FAQ
+Tell your provider the message is Unicode. Some detect it and some need an option, so read its reference. Exotel's, for one, has an `EncodingType` field with the values "plain (default, auto-detected if not set) or unicode" (`developer.exotel.com/docs/sms-api/api-reference/send-sms`, read on 25 December 2026). If a wrapper in your code always sets `plain`, automatic detection never runs.
 
-[StartMessaging](/dlt-free-otp) handles encoding
-        consistency on the template side; your body stays GSM-7 unless you
-        explicitly opt into Unicode.
+If the option is right, the letters were lost earlier. A database column or a log export that cannot hold Hindi also writes question marks, and once that happens the original text is gone. Restore it from your source file.
 
+### Broken letters: UTF-8 read as something else
+
+Make every step UTF-8. The usual places are a request with no charset, a database connection opened with a Western default, and a CSV file. Send `Content-Type: application/json; charset=utf-8`, or percent-encode the text with `encodeURIComponent` if your provider takes it in a URL.
+
+Excel deserves its own warning, because Vi's and BSNL's DLT portals now ask you to edit a CSV file to move old templates to typed variables. Microsoft's help page on UTF-8 CSV files (read on 25 December 2026) says Excel opens one normally "if it was saved with BOM (Byte Order Mark)"; otherwise, use Data, Get Data, From Text/CSV. Open a Hindi template file the wrong way, save it, and you have changed fixed text that has to stay identical.
+
+### Escape codes on the screen: encoded twice
+
+`\u0906` inside a JSON request is correct, and the receiver turns it back into आ. It is wrong only when the phone shows it. That means the text was turned into JSON and then placed inside JSON again as a string. Build the body once, from an object, with your language's JSON function.
+
+### Not delivered: the text does not match the template
+
+Compare what you sent with what the portal holds. Amazon's guide for India lists this cause: a message "can be rejected if it contains characters that look similar to the characters in your registered template, but are actually different" (`docs.aws.amazon.com/sms-voice/latest/userguide/registrations-sms-senderid-india-template-issues.html`, read on 25 December 2026).
+
+Indian scripts add a case that English does not have. Letters with a dot below, such as ढ़, ड़ and फ़ in Hindi or য় in Bengali, can be stored as one character or as two. They look the same. The last two lines of the test show it: one word, five characters or four. Unicode's own normalisation always splits these letters in two, as its [composition exclusion list](https://www.unicode.org/Public/UCD/latest/ucd/CompositionExclusions.txt) sets out.
+
+So decide on one form before you register. Run the text through `normalize('NFC')`, register that output, and send that output. If your template is already registered in the other form, send it exactly as registered and skip the step.
+
+### Boxes: the phone has no font
+
+You cannot fix this from the server. If it happens on one or two old phones, offer those users English. If the SMS does not arrive at all on some networks, that is a delivery fault, and the [OTP delivery debugging guide](/blog/otp-sms-delivery-failure-india-debugging-guide-2026) is the place to start. If it happens on every phone, the characters themselves are wrong, so go back to the script.
+
+### Two parts, or a doubled bill
+
+Remove the odd character if the message is meant to be English. If it is meant to be Hindi, shorten it to 70 characters. [OTP over 160 characters](/blog/otp-160-character-limit-fix) has the part lengths and a counter, and the [regional language OTP guide](/blog/unicode-regional-language-sms-india) has nine texts that fit.
+
+## What to check on the DLT side
+
+An encoding fault can also start on the portal, when the template was registered under the wrong message type or pasted from a document.
+
+1. **Message type.** Vi's and BSNL's manuals offer Text for "Standard English characters" and Regional for "local language characters or Unicode". Register a Hindi template as Regional. The same goes for an English one with a ₹ sign in it, or replace the sign with `Rs`.
+2. **The registered text.** Copy it out of the portal and run it through `inspect`. If it has a curly quote in it, your code has to send that curly quote.
+3. **The template ID.** Each language has its own. The Hindi text under the English ID fails the match, and it looks like an encoding fault.
+
+If the registered text is the problem, correct it with a new template: Jio's FAQ says a template "cannot be edited once it is registered". [DLT template rejected](/blog/dlt-template-rejected-fix) covers resubmission, and the [scrubbing runbook](/blog/trai-message-scrubbing-india) lists the error codes for a mismatch.
+
+## How do you know it is fixed, and keep it fixed?
+
+It is fixed when the SMS on a real phone equals the registered text and your provider reports the number of parts you expect. Then add three guards.
+
+- **A test per template.** Fail the build if an English message contains any character outside the 7-bit alphabet, or if a message differs from its registered text.
+- **An alert on parts.** Record the part count your provider returns. A jump from one to two is the earliest sign of a stray character.
+- **One source file.** Keep message text in the repository, saved as UTF-8, and copy it to the portal from there.
+
+## Can this happen with StartMessaging OTPs?
+
+No, because you do not supply the text. Every OTP from the [OTP API](/otp-api) is one approved English message, `Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.` With a 6-digit code it is 83 characters, and our script finds none outside the 7-bit alphabet, so it is one part. The API accepts only a 4 to 6 digit code from you.
+
+That also means it cannot send Hindi or any other language. For your own text you need your own DLT registration, and our terms of use say sending on your own header and templates is available on request.
+
+## Frequently Asked Questions
+
+**Q: Why does my Hindi SMS show question marks?**
+
+A: The text was converted to a character set that has no Hindi letters, usually because it was sent as plain SMS. Set the Unicode option in your provider's API. If it is already set, check whether your database or export had replaced the letters before the message was sent.
+
+**Q: Why is my English OTP billed as two SMS?**
+
+A: It probably contains one character outside the SMS alphabet, such as a curly apostrophe, a ₹ sign or a non-breaking space. That moves the whole message to Unicode, where one part holds 70 characters. Run the text through the script on this page to find it.
+
+**Q: Is the rupee sign allowed in an SMS?**
+
+A: Yes, but it is not in the 7-bit SMS alphabet, so it makes the whole message Unicode and cuts one part from 160 to 70 characters. Write `Rs` instead. If the sign is in your registered DLT template, you must keep sending it until you register a new one.
+
+**Q: Why does my regional language template not match when it looks identical?**
+
+A: Some letters can be stored in two ways that look the same, such as ढ़ as one character or as two. Your code and the portal may hold different forms. Compare the two texts by character code, then send the exact form you registered.
+
+---
+
+Start with the screenshot, then run the script on the text your code actually sends. If the text is right, the option is right and the SMS is still garbled on every phone, send your provider the message ID and the character codes. If an English code will do, [create a StartMessaging account](https://app.startmessaging.com/register).

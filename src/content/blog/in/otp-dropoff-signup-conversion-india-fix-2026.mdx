@@ -1,7 +1,8 @@
 ---
-title: "OTP Drop-Off in India: Signup Funnel Optimisation (2026)"
-description: "Losing users at signup verification? Learn how to measure your OTP conversion funnel, reduce user abandonment, and configure compliant, high-converting UX."
+title: "OTP Drop-Off in India: Signup Funnel Optimisation (2027)"
+description: "OTP drop-off at signup in India: find where users leave with five events, then fix number entry, slow SMS, resends and code entry. Node.js code included."
 publishedAt: "2026-07-06"
+updatedAt: "2026-12-25"
 category: "guides"
 country: "in"
 author: "StartMessaging Team"
@@ -17,240 +18,225 @@ keywords:
   - "improve otp delivery india"
   - "otp funnel india developer"
 relatedSlugs:
-  - "sms-otp-slow-delivery-fix-india"
+  - "otp-failing-jio-airtel-vi"
+  - "webhooks-otp-delivery-status-guide"
   - "direct-route-vs-grey-route-sms-india-otp-delivery"
   - "cash-on-delivery-otp-verification-india-ecommerce-cod-fraud"
 featured: false
-image: "/blog/images/otp-dropoff-signup-conversion-india-fix-2026.webp"
+summary: "Signup OTP drop-off hides in four places: a mistyped number, an SMS that is slow or fails, a Resend button that makes things worse, and a code that expires or is typed wrongly. Log five events per OTP, read the four ratios between them, and fix the step that is losing the most people."
 ---
 
-Karthik sat in the weekly growth review meeting at his Bengaluru-based fintech startup, staring at a Mixpanel dashboard that revealed a worrying trend. The company's user acquisition team had successfully driven a 20% increase in app store installs, but the net signup conversion rate remained completely flat. As he mapped the onboarding sequence, he found the culprit: a massive drop-off at the verification screen. Out of every hundred users who entered their phone number and requested a verification code, twenty-seven abandoned the flow before completing verification. The engineering team assumed that the SMS gateway provider was experiencing carrier downtime, but the vendor's dashboard reported a perfect 100% gateway delivery rate. The startup was losing thousands of potential customers to a silent bottleneck. It was a classic sign of OTP drop-off, a friction point that hurts signup conversion rates in Indian applications because of unoptimized user experience design and hidden delivery latency.
+People enter a phone number, ask for a code and never finish signing up. That OTP drop-off sits in one of four places: a mistyped number, an SMS that arrives late or fails, a Resend button that makes it worse, or a code that expires or is typed wrongly. Record five events per OTP and the four ratios between them name the step.
 
-For product managers, developers, and startup founders in India, user onboarding is the most critical segment of the application funnel. While marketing teams invest heavily in paid search and social campaigns to drive user acquisition, minor inefficiencies in the verification step can wipe out these gains. SMS OTP is often treated as a background security function rather than a customer conversion channel. In practice, a single design correction in the verification layout can recover a significant portion of abandoned signups. Resolving this issue requires teams to move beyond basic dispatch logs, establish proper analytical tracking across the verification sequence, and implement best practices for mobile interface design.
+This runbook is for product managers and developers whose Indian app verifies a mobile number at signup. It gives a diagnosis table, the five events with the code that records them, each cause with a way to confirm it and a fix, and a checklist. Every fix is one you can ship on a plain [OTP API](/otp-api) that sends a fixed SMS: number validation, delivery-status polling, a resend timer, autofill attributes and the SMS User Consent API on Android. It quotes no benchmark conversion rate, because we found no primary source for one in India; the worked example uses made-up inputs and shows its arithmetic.
 
----
+## Quick diagnosis: where in the OTP funnel are users leaving?
 
-## The OTP Funnel Most Indian Apps Are Getting Wrong
+Compare the counts of the five events described in the next section; the largest gap names the step. Then find the matching row here.
 
-To optimize signup conversions, product teams must analyze the verification sequence as a structured multi-step funnel. A standard verification flow consists of five sequential steps:
-1. The user inputs their phone number on the signup page.
-2. The user taps the "Send OTP" button.
-3. The server validates the number format and calls the SMS gateway API.
-4. The user waits for the carrier network to deliver the SMS to their device.
-5. The user reads the code, enters it into the input fields, and submits it.
+| What you see | Likely cause | Where to look |
+|---|---|---|
+| Taps on Send OTP that end in an error before any SMS goes out | The number is in the wrong format: 9 or 11 digits, a leading 0, +91 typed twice, a landline | Your send route's error log, for `400 VALIDATION_ERROR` |
+| Sends succeed, but many messages end `failed` | A well-formed number that is wrong, unreachable or barred | `status` and `failureReason` from `GET /messages/:id` |
+| Messages are delivered, but slowly at some hours or on one operator | Queueing on the route into that operator | Delivery time (`deliveredAt` minus `createdAt`) by hour, and by operator where you can label it (see cause 2) |
+| Delivered quickly, yet no code is ever submitted | The user left the screen, or the screen gave no sign that anything was happening | The gap between `otp_delivered` and `otp_entered`; resend taps |
+| Several sends to one number inside a minute, then `400 RATE_LIMIT_EXCEEDED` | A Resend button with no timer | Sends per number per 5 minutes |
+| Codes are submitted and rejected | Typing mistakes, an older code typed after a resend, or the 5-minute validity ran out | Counts of `OTP_INVALID`, `OTP_EXPIRED` and `OTP_ATTEMPTS_EXCEEDED` |
+| Codes verify, but accounts are not created | Not an OTP problem | The step after verification |
 
-Each step in this sequence has a distinct friction point where users drop out. In typical, unoptimized Indian mobile apps, the conversion funnel looks like this:
-*   **Phone Number Entered:** 100 users.
-*   **OTP Sent (API Call):** 97 users (3% lost due to input format errors).
-*   **Code Received and Entered:** 78 users (19% lost due to delivery delays, carrier blocks, or user impatience).
-*   **Verification Completed:** 73 users (5% lost due to expired codes or manual typing mistakes).
+## How do you measure OTP drop-off? Five events per OTP
 
-This represents a total funnel loss of 27%. The startup loses more than a quarter of its warm leads at the final step of the signup flow.
+Record five events for every OTP: requested, sent, delivered, entered and verified. Most teams record only the first and the last, which shows that people leave and hides where.
 
-```
-Unoptimised Funnel (27% Loss):
-[Input: 100] -> (Errors) -> [API: 97] -> (Delay/Impatience) -> [Entered: 78] -> (Expiry/Typo) -> [Verified: 73]
-```
+1. **`otp_requested`:** the user taps Send OTP. Record a keyed hash of the number and the platform.
+2. **`otp_sent`:** `POST /otp/send` answered `201`. Keep `data.requestId` for verifying and `data.messageId` for delivery status.
+3. **`otp_delivered`:** `GET /messages/:id` returned `delivered`. The delivery time is `deliveredAt` minus `createdAt`. A message that ends `failed` gets its own event with the `failureReason`.
+4. **`otp_entered`:** the user submits a code. Record the try number and the seconds since delivery.
+5. **`otp_verified`:** `POST /otp/verify` answered with `data.verified` set to `true`.
 
-This drop-off carries direct financial consequences. For a startup acquiring 1,00,000 users monthly with an average customer acquisition cost (CAC) of ₹150, a 27% loss at the verification step means ₹40,50,000 in marketing spend is wasted on users who never complete onboarding. Recovering half of these lost users through optimization adds 13,500 verified accounts monthly without requiring any new marketing investment. Since verification codes are essential to reduce fraudulent signups and secure payment pipelines—such as [verifying orders to prevent cash-on-delivery fraud](/blog/cash-on-delivery-otp-verification-india-ecommerce-cod-fraud)—teams cannot simply remove the step. They must optimize it to minimize drop-off.
-
----
-
-## The Four Drop-Off Points and Their Specific Fixes
-
-Resolving conversion bottlenecks requires identifying where users exit the funnel. Each failure point has a specific root cause and a corresponding solution.
-
----
-
-### Drop-off Point 1: Phone Number Entry and Format Errors
-
-Approximately 3% to 5% of users fail verification because they enter an invalid mobile number. Common mistakes in the Indian market include entering a landline number, typing 9 or 11 digits instead of 10, or getting confused by country code prefixes (such as typing `+91` twice or prefixing a local number with a single `0`). When these errors occur, the backend server triggers an API request to an invalid destination. The message is sent to a dead route, leaving the user waiting indefinitely for a code they will never receive.
-
-To resolve entry errors, implement real-time input validation on the client side:
-*   **Length Constraints:** Restrict the text field to accept exactly 10 digits when the country code is pre-selected. Prevent users from typing letters or special characters.
-*   **Prefix Scrubbing:** Automatically detect and strip leading `0` or duplicate `+91` entries as the user types.
-*   **Confirmation Prompts:** Before calling the API, display the formatted number back to the user: *"We'll send an OTP to +91-XXXXX-XXXXX. Is this correct?"* provide a one-tap option to edit the number to prevent verification delays.
-*   **Landline Blocking:** Indian mobile numbers begin with digits `9`, `8`, `7`, or `6`. If a user enters a number starting with a landline area code (such as `011` or `022`), block the input and display a clear guidance message.
-
----
-
-### Drop-off Point 2: Delivery Latency and Impatience
-
-Indian consumer behavior is defined by a low tolerance for friction. Research indicates that 60% of users who wait more than 20 seconds for an SMS verification code will either close the app or tap the "Resend" button repeatedly, creating duplicate requests that clog carrier queues. Slow delivery is driven by cheap routing channels. Low-cost vendors route traffic through multi-hop aggregators or international grey routes, causing delivery times to stretch to 30 or 45 seconds. We have explained these issues in our guide on [Direct vs Grey Route SMS in India](/blog/direct-route-vs-grey-route-sms-india-otp-delivery).
-
-```
-Direct SMPP Route (Low Latency):
-[API Request] ---> [Direct Connection] ---> [Carrier SMSC] ---> [Delivery: 2-5 Seconds]
-
-Grey Route (High Latency):
-[API Request] ---> [Overseas Loop] ---> [SIM Box Network] ---> [Blocked / Delayed: 30s+]
-```
-
-Fixing delivery delays requires changes to both infrastructure and interface design:
-*   **Infrastructure:** Connect to a direct carrier gateway like StartMessaging. Direct SMPP links with Jio, Airtel, and Vi ensure p50 delivery under 5 seconds, beating grey routes.
-*   **UI Countdown Timers:** Show a visual progress indicator. A countdown timer stating *"Your verification code will arrive in 25 seconds"* keeps the user engaged and prevents them from abandoning the page.
-*   **Resend Constraints:** Disable the resend option for the first 30 seconds. Activating the resend button immediately leads to duplicate API requests, raising costs and causing template blocks.
-*   **Voice Fallback:** Show a "Call me instead" option after 45 seconds. This triggers a voice OTP, delivering the code via an automated phone call to bypass network congestion.
-
----
-
-### Drop-off Point 3: Rigid Code Expiration Timelines
-
-Many developer tutorials recommend setting an OTP expiration limit of 60 seconds to maximize security. In the Indian market, this short window causes high signup failure rates. Users in rural areas or Tier 2/3 cities often face fluctuating cellular coverage, causing SMS delivery to take 90 seconds. In other cases, users multitask, switching to another app to copy their phone details and returning after the 60-second window has expired. When they enter the delayed code, they see an "OTP Expired" error and must restart the process.
-
-To improve conversion, extend the signup verification expiration to 10 minutes. The security risk of a longer signup window is minimal if paired with strict rate limits:
-*   **Limit Resends:** Block requests after 3 attempts per phone number within a 10-minute window.
-*   **Limit Daily Attempts:** Lock the phone number for 24 hours after 5 total failures.
-*   **Display Expiry:** Show the time remaining on screen (e.g., *"Code valid for 9:45"*) to reduce user anxiety.
-
----
-
-### Drop-off Point 4: Code Entry Errors and Typos
-
-Entering a 6-digit code manually introduces typing errors, especially on small screens or for users with low technical literacy. If your validation script expires the session after a single incorrect entry, you force the user to request a new code.
-
-To resolve entry errors:
-*   **Allow Multiple Attempts:** Set your backend validation logic to allow 3 incorrect attempts before invalidating the transaction.
-*   **Interface Autofills:** Configure the HTML input field with the attribute `textContentType="oneTimeCode"` to trigger iOS QuickType keyboard suggestions.
-*   **Android SMS Retriever API:** Implement the SMS Retriever API in Android apps. This SDK allows your application to read the incoming verification SMS automatically and complete verification with zero user typing.
-*   **Split-field Autofocus:** If using a split-field UI (separate boxes for each digit), ensure the cursor advances to the next box automatically as the user types, and shifts backward on backspaces.
-
----
-
-## How to Instrument Your OTP Funnel Correctly
-
-Most product teams treat verification as a binary check: they track only when an OTP is requested and when verification succeeds. This creates a blind spot. If your signup rate drops, you cannot tell if the failure is caused by carrier latency, DLT template blocks, or UX friction.
-
-To track funnel metrics effectively, your telemetry system must record five distinct events:
-
-```
-[otp_requested] ---> [otp_sent] ---> [otp_delivered] ---> [otp_entered] ---> [otp_verified]
-```
-
-1.  `otp_requested`: Triggered when the user clicks the "Send OTP" button. Log the hashed phone number, browser client, and device OS.
-2.  `otp_sent`: Triggered when the provider API returns a success code. Log the response code and the routing channel used.
-3.  `otp_delivered`: Triggered when the telecom operator returns a delivery receipt (DLR) webhook to your server. Calculate the latency as `delivered_time - requested_time`.
-4.  `otp_entered`: Triggered when the user submits a code. Log the attempt count and time elapsed since delivery.
-5.  `otp_verified`: Triggered when the code is confirmed as correct.
-
-The Node.js analytics helper function below demonstrates how to structure this telemetry, sending events asynchronously to prevent blocking the user's login response:
+There are no delivery webhooks on the SMS API, so step 3 is a poll. The module below logs one JSON line per event and follows one message to its final status; it needs Node.js 18 or later and nothing else.
 
 ```javascript
-// otpTelemetry.js
-import axios from 'axios';
-import crypto from 'crypto';
+// otp-events.js
+import { createHmac } from 'node:crypto';
 
-function hashPhoneNumber(number) {
-  return crypto.createHash('sha256').update(number).digest('hex');
+const API = 'https://api.startmessaging.com';
+
+// One JSON line per event. Point your log shipper or analytics tool at stdout.
+export function logOtpEvent(event, fields = {}) {
+  const { phoneNumber, ...rest } = fields;
+  const phoneHash = phoneNumber
+    ? createHmac('sha256', process.env.EVENT_HASH_KEY).update(phoneNumber).digest('hex')
+    : undefined;
+  console.log(JSON.stringify({ event, at: new Date().toISOString(), phoneHash, ...rest }));
 }
 
-export async function logOtpEvent(eventName, payload) {
-  const eventData = {
-    event: eventName,
-    properties: {
-      distinct_id: payload.userId,
-      token: process.env.ANALYTICS_API_TOKEN,
-      phone_hash: hashPhoneNumber(payload.phoneNumber),
-      timestamp: Date.now(),
-      device_platform: payload.platform || 'web',
-      delivery_channel: payload.channel || 'sms',
-      latency_ms: payload.latencyMs || null,
-      attempt_count: payload.attemptCount || 1,
-      elapsed_seconds: payload.elapsedSeconds || null
-    }
-  };
+// Follow one message to its final status. Call it without awaiting it.
+export async function trackDelivery(messageId, meta = {}) {
+  const waits = [2000, 3000, 5000, 10000, 20000, 40000]; // 80 seconds in all
 
-  // Dispatch event asynchronously in the background
-  axios.post('https://api.mixpanel.com/track', eventData)
-    .catch(error => {
-      console.error(`Telemetry error for ${eventName}:`, error.message);
+  for (const wait of waits) {
+    await new Promise((resolve) => setTimeout(resolve, wait));
+
+    const response = await fetch(`${API}/messages/${messageId}`, {
+      headers: { 'X-API-Key': process.env.STARTMESSAGING_API_KEY },
     });
+    if (!response.ok) continue;
+    const { data } = await response.json();
+
+    if (data.status === 'delivered') {
+      const deliveryMs = new Date(data.deliveredAt) - new Date(data.createdAt);
+      logOtpEvent('otp_delivered', { messageId, deliveryMs, ...meta });
+      return;
+    }
+    if (data.status === 'failed') {
+      logOtpEvent('otp_failed', { messageId, failureReason: data.failureReason, ...meta });
+      return;
+    }
+  }
+
+  logOtpEvent('otp_delivery_pending', { messageId, ...meta });
 }
 ```
 
-By logging these five events, product managers can calculate three critical conversion metrics:
-*   **Delivery Rate (`delivered / sent`):** Reveals network quality and carrier blocks.
-*   **Abandonment Rate (`delivered / entered`):** Identifies UX issues. If delivery is fast but users do not enter the code, the screen design is confusing.
-*   **Accuracy Rate (`entered / verified`):** Pinpoints expired codes or typing errors.
+Three notes on that code. The hash is keyed (HMAC), because a plain SHA-256 of a ten-digit number can be reversed by trying every number. A message is `sent` at first and ends as `delivered` or as `failed`; one with no final status after 80 seconds is logged as pending, so check those ids again later. And every poll counts toward the limit of 1,200 requests a minute per IP in the [API reference](/docs/sms/send-sms), so at high volume follow a sample of messages, not all of them.
 
----
+The five counts give four ratios, and each one points at a different owner.
 
-## The OTP Screen UX Checklist for Indian Apps
+| Ratio | What a low value means |
+|---|---|
+| sent ÷ requested | The request never became an SMS: number format, an empty wallet or a rate limit |
+| delivered ÷ sent | The SMS did not arrive: a wrong number or a delivery problem |
+| entered ÷ delivered | The SMS arrived and the user did not type a code: the screen or the wait |
+| verified ÷ entered | A code was typed and rejected: typing, expiry or an old code |
 
-To optimize signup conversions, verify that your verification interface includes the following design details.
+Here is how to read them. Say 10,000 people tap Send OTP in a month and the events count as below. The numbers are made up to show the reading; they are not a benchmark.
 
-*   [ ] **Masked Number Display:** Show the target number as `+91-XXXXX-XX34`. This confirms the destination to the user while protecting privacy.
-*   [ ] **Client-side Validation:** Prevent submission of numbers that do not fit the 10-digit Indian mobile format.
-*   [ ] **Progress Timers:** Show a countdown timer of at least 30 seconds before activating the resend button.
-*   [ ] **Conditional Resend Button:** Keep the resend button disabled during the initial countdown to prevent carrier queue congestion.
-*   [ ] **Voice Fallback Link:** Display a *"Call me instead"* button 45 seconds after the initial dispatch.
-*   [ ] **Autofocus Input:** Automatically focus the text input when the screen loads so users do not have to tap the field manually.
-*   [ ] **Autofill Attributes:** Set `autocomplete="one-time-code"` on web inputs and configure the native SDKs for SMS autofill support.
-*   [ ] **Multi-attempt Tolerance:** Allow up to 3 entry attempts before expiring the session to accommodate typos.
-*   [ ] **Friendly Error Copy:** Avoid generic warnings like *"System Error."* Instead, use clear copy: *"Incorrect code entered. You have 2 attempts remaining."*
+| Event | Count | Ratio to the event before | Lost at this step |
+|---|---|---|---|
+| `otp_requested` | 10,000 | | |
+| `otp_sent` | 9,700 | 97.0% | 300 |
+| `otp_delivered` | 8,900 | 91.8% | 800 |
+| `otp_entered` | 7,800 | 87.6% | 1,100 |
+| `otp_verified` | 7,300 | 93.6% | 500 |
 
----
+The total loss is 2,700 in 10,000, or 27%, and the largest part of it, 1,100, sits between delivered and entered. In this made-up case the screen and the resend behaviour come before any conversation with the provider.
 
-## Funnel Benchmark: Unoptimised vs. Fully Optimised India App OTP Conversion
+The money is on the acquisition side, not the SMS side. If it cost ₹150 to bring each of those 10,000 people to the screen, also an illustrative figure, the 2,700 who left represent 2,700 × ₹150 = ₹4,05,000 of spend. The codes themselves cost 8,900 × ₹0.25 = ₹2,225, because an OTP is charged only when the operator confirms delivery, at the flat rate on the [pricing page](/pricing). The same five events work for any OTP step after signup, such as [confirming cash on delivery orders](/blog/cash-on-delivery-otp-verification-india-ecommerce-cod-fraud).
 
-To understand the business impact of these changes, we can compare signup conversion rates before and after optimization. The benchmark data below is based on telemetry metrics from Indian startups that optimized their verification funnels.
+## The four causes, each with a way to confirm it and a fix
 
-### The Baseline (Unoptimised Funnel)
-A typical startup uses a budget SMS provider (relying on cheap grey routes) and a standard 60-second expiration script. It has no input validation and displays the resend button immediately.
-*   **Out of 100 users:** 97 trigger an API request, 78 receive the code before leaving, and 73 complete verification.
-*   **Net Conversion:** 73%.
-*   **Funnel Loss:** 27%.
+No public data ranks these causes for Indian apps, so they are in the order a user meets them. Your own four ratios give the real ranking.
 
-### Step 1: Infrastructure Upgrade
-The startup switches from a cheap aggregator to StartMessaging's direct Tier-1 carrier route. Average delivery latency drops from 18 seconds to 3.2 seconds. Because users receive the code quickly, cart abandonment from impatience drops.
-*   **Net Conversion rises to:** 79%.
-*   **Funnel Loss drops to:** 21%.
+### 1. The number was typed wrong
 
-### Step 2: UX and Expiration Optimisations
-The startup adds input validation, disables the resend button for 30 seconds, extends the expiration limit to 10 minutes, and allows 3 attempts.
-*   **Net Conversion rises to:** 88%.
-*   **Funnel Loss drops to:** 12%.
+Confirm it with the first two ratios. A badly formed number never becomes an SMS: the API answers `400 VALIDATION_ERROR` with the message "Phone number must be a valid Indian mobile in +91 format". A well-formed number that belongs to nobody, or to somebody else, is sent and then ends `failed` or is delivered to a stranger, and the user waits for a code that will never reach them.
 
-### Step 3: Platform Autofill Integration
-The startup implements the SMS Retriever API for Android and QuickType matching for iOS, eliminating manual typing errors for most users.
-*   **Net Conversion rises to:** 91%.
-*   **Funnel Loss drops to:** 9%.
+- **Fix the prefix.** Show +91 beside the field and accept ten digits. Strip spaces, a leading 0 and a pasted +91 or 91 before you validate.
+- **Validate on both sides.** An Indian mobile number is ten digits starting with 6 to 9, so check `^[6-9]\d{9}$` in the browser and again on the server before calling the API.
+- **Use the right keyboard.** `type="tel"`, `inputmode="numeric"` and `autocomplete="tel-national"` on the number field.
+- **Show the number back.** On the code screen write "Code sent to +91 98765 43210" with an Edit link beside it. A wrong digit is then caught before the user asks for a second code.
 
+### 2. The SMS is slow or fails
+
+Confirm it with delivered ÷ sent and with `deliveryMs` from the module above, grouped by hour and by operator. The operator label is yours to add: the `GET /messages/:id` response names no operator, and a lookup on the leading digits of a number only says which operator first held that number series, so every ported number is mislabelled. Treat the grouping as an approximation, good enough to spot a large gap, as the [runbook for OTPs failing on Jio, Airtel or Vi](/blog/otp-failing-jio-airtel-vi) explains. A gap between operators in the same hour is the signal. Compare operators with each other on your own traffic, not against a number from a blog post; we publish no delivery-time figure of our own here.
+
+What you can fix on your side is the wait:
+
+- **Say what is happening.** "Sending a code to +91 98765 43210" with a visible countdown to the resend keeps a user on the screen who would otherwise assume nothing was sent.
+- **Do not resend automatically.** A second SMS behind a slow first one gives the user two codes and you two charges.
+- **Read the failure reason.** A message that ends `failed` carries a `failureReason`. Unreachable and barred numbers end here, so show the reason and the Edit link instead of resending in a loop.
+- **Offer another channel after a wait.** Email is the usual one for signup.
+
+What you cannot fix is the route, which is the provider's side. If one operator stands out, the Jio, Airtel and Vi runbook linked above has the causes in order. If codes go missing on every operator, start with the developer section of [OTP not received? Common causes and fixes](/blog/otp-not-received-india). The production version of the polling above, a seven-check schedule with a cap on status requests, is in the [OTP delivery status tracking guide](/blog/webhooks-otp-delivery-status-guide), and what a provider's routing choice means is in [direct versus grey routes](/blog/direct-route-vs-grey-route-sms-india-otp-delivery).
+
+### 3. The Resend button makes it worse
+
+Confirm it by counting sends per number. More than one send inside a minute, `400 RATE_LIMIT_EXCEEDED` in the send log, or `OTP_INVALID` on codes typed straight after a resend all point here. Each send is a new OTP with its own `requestId`, so a code from the first SMS, checked against the request your app stored last, is rejected.
+
+- **Put a timer on Resend and enforce it on the server.** The API reference advises 30 to 60 seconds. The [resend cooldown tutorial](/blog/otp-resend-cooldown-implementation) builds it with one Redis command and a countdown that survives a refresh.
+- **Cap sends at 3 per number in 5 minutes.** That is the API's own limit, so your user meets a countdown where they would otherwise meet an error. The [rate limit error runbook](/blog/otp-rate-limit-error-fix) covers what each limit returns.
+- **Send once per tap.** Disable the button while the request is in flight and use one idempotency key per OTP, which is the cure for [duplicate OTPs](/blog/duplicate-otp-issue-fix).
+- **Tell the user which code counts.** After a resend, say "Use the newest code".
+
+Each delivered resend also costs ₹0.25, so this fix lowers the bill as well as the drop-off.
+
+### 4. The code is hard to enter, or has expired
+
+Confirm it with verified ÷ entered and with the error codes from `POST /otp/verify`: `OTP_INVALID` (wrong code, with `error.details.attemptsLeft`), `OTP_ATTEMPTS_EXCEEDED` (all 3 tries used), `OTP_EXPIRED` (more than 5 minutes since it was sent) and `OTP_ALREADY_VERIFIED`. The mix tells you whether people mistype, run out of time or submit twice.
+
+Typing is the part the platform can remove. On the web it is one input with three attributes:
+
+```html
+<input id="otp" name="otp" type="text" inputmode="numeric"
+       autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
 ```
-Conversion Progression:
-Baseline (73%) -> Tier-1 Infrastructure (79%) -> UX & Expiry Fixes (88%) -> Autofill (91%)
-```
 
-By applying these three changes, the startup recovers 18 lost users out of every 100 registration attempts. This represents a 24% relative increase in signup conversion with zero increase in marketing spend. For any platform trying to scale, optimizing the onboarding step is the most cost-effective way to drive growth. For a deeper look at managing delivery quality, see our guide on [analyzing OTP delivery rates](/blog/otp-delivery-rates-india) and review our troubleshooting steps for [resolving delayed SMS delivery](/blog/sms-otp-slow-delivery-fix-india).
+Google's [SMS OTP form guidance on web.dev](https://web.dev/articles/sms-otp-form) (read on 24 December 2026) recommends exactly this: `type="text"` and not `number`, `inputmode="numeric"` for the keypad, and `autocomplete="one-time-code"` so the browser can offer the code from the SMS.
 
----
+In apps the choice depends on the message. Every StartMessaging OTP arrives as one fixed SMS, "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.", and that decides the Android API:
+
+| Platform | What to use | What the user does |
+|---|---|---|
+| Android app | The SMS User Consent API. It needs no SMS permission and nothing special in the message | One tap on a system prompt |
+| Android app, not available here | The SMS Retriever API. It needs a hash that identifies your app inside the SMS, which a fixed message cannot carry | Nothing |
+| iOS app | The `oneTimeCode` content type on a single text field | One tap above the keyboard |
+| Web | `autocomplete="one-time-code"` | One tap where the browser supports it |
+
+Google's page [Which API should I use?](https://developers.google.com/identity/sms-retriever/choose-an-api) (read on 24 December 2026) makes the same split: SMS User Consent is the one for a message whose contents you do not control. It looks for a 4 to 10 character code with at least one number and ignores senders saved in the user's contacts. The [OTP autofill tutorial for Android and iOS](/blog/otp-autofill-android-ios-sms-retriever) has the full code for each platform.
+
+Expiry is the part you cannot tune. On `POST /otp/verify` a code is valid for 5 minutes, allows 3 tries and works once, so design the screen around those numbers:
+
+- Show the time left, counted down from `data.expiresAt` in the send response.
+- On `OTP_INVALID`, show the tries left from `attemptsLeft` and keep what the user typed.
+- On `OTP_EXPIRED` or `OTP_ATTEMPTS_EXCEEDED`, offer a new code on the same screen. Do not send the user back to the phone number step.
+- Keep one field for the whole code. Six separate boxes break paste and autofill unless they are drawn over a single input.
+
+## How to tell it is fixed
+
+It is fixed when the ratio for the step you changed moves on comparable weeks and the other three stay where they were.
+
+Ship one fix at a time, or you will not know which one worked. Compare the same weekdays, because a festival sale or a payday changes who signs up. If volume allows, keep a share of users on the old screen for two weeks and compare the two groups directly.
+
+Watch the cost ratio as well: delivered OTPs ÷ verified signups. In the made-up funnel above it is 8,900 ÷ 7,300 = 1.22 OTPs per verified signup, or about ₹0.30. A resend timer and autofill should pull it toward 1.
+
+To size a change before you build it, use the same table. Moving entered ÷ delivered from 87.6% to 93% in that example would add 8,900 × (0.93 − 0.876) = 481 entries a month, and at the same 93.6% verify rate about 450 more verified signups. That is a what-if on invented inputs, so run it on your own counts.
+
+## How to stop it recurring
+
+Keep the five events running and put an alert on each ratio, then hold the screen to a short checklist on every release.
+
+| Check | Why it is on the list |
+|---|---|
+| The number is shown back with an Edit link | A wrong digit is caught before a second send |
+| Ten-digit validation in the browser and on the server | Badly formed numbers never reach the API |
+| A server-enforced resend timer of 30 to 60 seconds with a visible countdown | It keeps users under 3 sends in 5 minutes |
+| `autocomplete="one-time-code"`, `oneTimeCode` and SMS User Consent are in place | Fewer codes are typed by hand |
+| Tries left and time left are on the screen, and expiry offers a new code | An expired code is one tap from a fresh one |
+| An alert fires when any of the four ratios drops below its own recent average | A route problem shows up within the hour, not in the monthly review |
 
 ## Frequently Asked Questions
 
 **Q: What is a good OTP conversion rate for Indian apps?**
 
-A: A well-optimized onboarding funnel in India should achieve a conversion rate between 88% and 92% (from initial OTP request to successful verification). Rates below 80% indicate issues with carrier routing latency or confusing user interfaces.
+A: We found no primary source that publishes one for India, and vendor figures measure different things, so treat any single number with suspicion. The useful comparison is your own: the four ratios week on week, and one operator against another in the same hour. Fix the largest gap first.
 
-**Q: How long should an OTP be valid before expiry in India?**
+**Q: How long should an OTP be valid before it expires?**
 
-A: For signup and onboarding flows, set the expiration window to 10 minutes. A 60-second window is too short because cellular network fluctuations can delay delivery, locking out legitimate users. Protect the longer window by limiting requests to 3 per 10 minutes.
+A: On the StartMessaging API a code checked with `POST /otp/verify` is valid for 5 minutes, allows 3 tries and works once, and those values are fixed. Show the countdown and offer a new code the moment the old one expires. A longer window means sending your own code and checking it yourself, and a code that lives longer is easier to guess or reuse.
 
-**Q: Why should I wait 30 seconds before showing the Resend OTP button?**
+**Q: Why wait 30 seconds before showing the Resend OTP button?**
 
-A: Disabling the resend button for 30 seconds prevents users from triggering duplicate requests when a message is slightly delayed. Duplicate requests increase API costs and confuse users when multiple codes arrive out of order.
+A: Because the first SMS may still be on its way. A resend is a new OTP with a new code, so an impatient tap leaves the user holding two codes, costs ₹0.25 more once delivered, and counts toward the limit of 3 OTPs to one number in 5 minutes. A visible countdown tells the user the wait is expected.
 
-**Q: Does SMS Retriever autofill work on all Indian Android phones?**
+**Q: Does SMS Retriever autofill work with a fixed OTP message?**
 
-A: The SMS Retriever API works on all Android devices that run Google Play Services, which covers over 90% of the active Android phone market in India. It does not require special permissions, making it a secure choice for developers.
+A: No. The SMS Retriever API reads only a message that contains a hash identifying your app, and a fixed message has no room for it. Use the SMS User Consent API on Android: it needs no SMS permission, works with the message as it is, and costs the user one tap.
 
 **Q: How do I track OTP drop-off separately from signup drop-off?**
 
-A: Track five distinct events (`otp_requested`, `otp_sent`, `otp_delivered`, `otp_entered`, `otp_verified`). If users drop off between `delivered` and `entered`, the issue is screen UX. If they drop off between `sent` and `delivered`, the issue is carrier routing.
-
-**Q: What is the biggest single change that improves OTP conversion in India?**
-
-A: The most effective change is switching to a direct, low-latency Tier-1 route provider to bring delivery times under 5 seconds. If the code does not arrive before the user loses patience, frontend interface tweaks cannot recover the conversion.
+A: Record `otp_requested`, `otp_sent`, `otp_delivered`, `otp_entered` and `otp_verified` for every OTP. A loss between sent and delivered is a number or delivery problem; between delivered and entered it is the screen or the wait; between entered and verified it is typing or expiry. Whatever is lost after `otp_verified` belongs to the rest of signup.
 
 ---
 
-Karthik deployed the optimized hybrid controller and user interface updates to production. Within a week, the startup's onboarding telemetry showed a dramatic shift: the median delivery latency dropped to 2.8 seconds, and the signup conversion rate rose from 73% to 90.4%. The checkout support ticket queue cleared, and the marketing team saw their CAC yield increase without any change to ad spend. If your startup is losing users at the onboarding stage, you can optimize your funnel metrics and secure your verification flow. Learn more about the [StartMessaging API features](/features) or review our [developer pricing](/pricing) to start recovering your lost conversion revenue today.
+Stop debugging on your side once sends succeed, the screen passes the checklist and delivery is still slow or failing on your own measurements: send your provider five message ids with timestamps and ask about the route. To see what the OTP API covers before you switch anything, read the [features page](/features), then [create an account](https://app.startmessaging.com/register).

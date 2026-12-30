@@ -4,8 +4,8 @@
  * A post whose `publishedAt` is in the future is not built: no page, no card on
  * the blog index or category pages, no feed entry, no sitemap entry. Links to it
  * from other posts are rendered as plain text until it goes live, so nothing
- * points at a 404. A Vercel Cron job calls /api/cron/publish at
- * 09:00 IST; when a held-back post has come due it triggers a production build,
+ * points at a 404. A daily job (Vercel Cron calling /api/cron/publish, or the cron
+ * in cloudflare/worker.mjs) runs at 09:00 IST; when a held-back post has come due it triggers a production build,
  * and that build picks the post up. .github/workflows/publish-scheduled-posts.yml
  * is the backup: it rebuilds if a due post still answers 404.
  *
@@ -16,17 +16,13 @@
  */
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { isDue } from './go-live.mjs';
 
 const PREVIEW = process.env.SHOW_SCHEDULED === '1' || process.argv.includes('dev');
 
-// Frontmatter dates parse as 00:00 UTC. A post goes live at 09:00 IST on its
-// date, which is 03:30 UTC, the same time the publish workflow runs.
-const GO_LIVE_OFFSET_MS = (3 * 60 + 30) * 60 * 1000;
-
 /** True when a post dated `publishedAt` should be on the site at `now`. */
 export function isLive(publishedAt, now = new Date()) {
-  if (PREVIEW) return true;
-  return new Date(publishedAt).getTime() + GO_LIVE_OFFSET_MS <= now.getTime();
+  return PREVIEW || isDue(publishedAt, now);
 }
 
 /**

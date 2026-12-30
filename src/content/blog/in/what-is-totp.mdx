@@ -2,7 +2,7 @@
 title: "What is TOTP? Time-Based OTP Explained for Developers"
 description: "TOTP, the time-based one-time password, explained: how the RFC 6238 algorithm generates six-digit codes, how it differs from SMS OTP, and when to use it."
 publishedAt: "2026-04-23"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
@@ -19,192 +19,143 @@ relatedSlugs:
   - "what-is-hotp"
   - "what-is-2fa"
   - "sms-otp-vs-email-magic-link-vs-totp"
-  - "otp-security-best-practices"
 featured: false
+summary: "TOTP is the RFC 6238 algorithm behind authenticator apps. A server and an app share a secret once, and each computes a 6-digit code from that secret and the current 30-second time step, so nothing is sent at login. It needs enrolment first, proves a device and not a phone number, and is not phishing-resistant."
 ---
 
+TOTP (time-based one-time password) is an algorithm, defined in RFC 6238, that turns a secret shared once between a server and an authenticator app into a short code that changes every 30 seconds. Both sides compute the code from the secret and the clock, so nothing travels over a network when the user signs in.
 
-If you have ever scanned a QR code into Google Authenticator and
-        watched it spit out a fresh 6-digit code every 30 seconds, you have
-        used TOTP. It is the most widely deployed second factor on the
-        internet, the algorithm that powers virtually every authenticator app,
-        and a deserved alternative to SMS OTP for users who want a faster, free
-        and offline-capable verification step.
+If you came here asking what is TOTP, that is the whole idea; the rest is detail. It works only for a user who enrolled a device beforehand, which makes it a second factor and not a way to verify a phone number: for that you still need a code sent by SMS through an [OTP API](/otp-api). This explainer works one code out by hand from the RFC's own test data, lists what a server must check, and shows where TOTP breaks. It is one of several kinds of [one-time password](/blog/what-is-otp).
 
+## How does TOTP work?
 
-This explainer answers **what TOTP is**, how the algorithm
-        actually generates codes, where it shines compared to SMS, and how to
-        implement it (or layer it on top of an existing SMS-OTP flow).
+TOTP feeds two inputs into a keyed hash: a secret that the server and the app both hold, and the number of 30-second steps since 1 January 1970. [RFC 6238](https://www.rfc-editor.org/rfc/rfc6238) (May 2011, read on 24 December 2026) writes it as TOTP = HOTP(K, T), where K is the secret and T is the step count.
 
+The calculation has five steps:
 
-## TOTP — Definition
+1. **Count the time steps.** T is the current Unix time divided by 30, rounded down. Sixty seconds after the epoch, T is 2.
+2. **Write T as 8 bytes,** most significant byte first.
+3. **Compute HMAC-SHA-1** of those 8 bytes with the secret as the key. The result is 20 bytes.
+4. **Truncate.** Take the low 4 bits of the last byte as an offset from 0 to 15, read 4 bytes starting there, and clear the top bit. That leaves a 31-bit number.
+5. **Keep the last 6 digits** of that number, padded with zeros on the left.
 
-**TOTP (Time-based One-Time Password)** is an algorithm
-        that derives a short numeric code from a shared secret and the current
-        time. It is defined in 
-        [RFC 6238](https://datatracker.ietf.org/doc/html/rfc6238) 
-        and is a time-based variant of HOTP (RFC 4226).
+Here is the first test case from Appendix B of the RFC, worked through. The secret is the 20 ASCII bytes `12345678901234567890` and the time is 59 seconds after the epoch.
 
+| Step | Value |
+|---|---|
+| T = floor(59 ÷ 30) | 1 |
+| T as 8 bytes | `0000000000000001` |
+| HMAC-SHA-1 | `75a48a19d4cbe100644e8ac1397eea747a2d33ab` |
+| Last byte, and its low 4 bits | `ab`, so the offset is 11 |
+| 4 bytes at offset 11, top bit cleared | `c1397eea` becomes 1094287082 |
+| Last 8 digits (the RFC's table) | 94287082 |
+| Last 6 digits (what an app shows) | 287082 |
 
-The defining properties:
+The same steps fit in one function in Node.js, with no package to install.
 
+```javascript
+// totp.mjs: RFC 6238 with node:crypto. Node.js 18 or newer, no packages.
+import { createHmac } from 'node:crypto';
 
-
-- A shared secret is exchanged once, at enrolment (usually via QR code).
-- Both server and client derive the current code by hashing  *secret + current_time_window*.
-- The code rotates automatically — typically every 30 seconds — without any further communication.
-
-
-
-## How TOTP is Generated
-
-The full RFC 6238 derivation, step by step:
-
-
-
-- Take the shared secret K (a base32-encoded byte string, usually 20 bytes).
-- Compute T = floor((current_unix_time - T0) / X), where T0 = 0 and X = 30 (the standard time-step).
-- Compute HMAC = HMAC-SHA1(K, T) — an 8-byte big-endian counter.
-- Take the last 4 bits of the HMAC as an offset; extract 31 bits starting at that offset.
-- Modulo by 10^d (where d is the desired digit count, usually 6) and zero-pad.
-
-
-      
-```
-// Pseudocode
-T = floor(unixTime / 30)
-HMAC = HMAC-SHA1(secret, T)
-offset = HMAC[19] & 0x0F
-truncated = (HMAC[offset] & 0x7F) << 24
-          | HMAC[offset+1] << 16
-          | HMAC[offset+2] << 8
-          | HMAC[offset+3]
-code = truncated % 1000000
+// RFC 6238 defaults: a 30-second time step and HMAC-SHA-1. Six digits is the RFC 4226 minimum.
+export function totp(secret, unixSeconds = Date.now() / 1000, { step = 30, digits = 6, algorithm = 'sha1' } = {}) {
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(unixSeconds / step))); // T, as 8 bytes
+  const mac = createHmac(algorithm, secret).update(counter).digest();
+  const offset = mac[mac.length - 1] & 0x0f; // low 4 bits of the last byte
+  const binary = mac.readUInt32BE(offset) & 0x7fffffff; // 31 bits from that offset
+  return (binary % 10 ** digits).toString().padStart(digits, '0');
+}
 ```
 
+On 25 December 2026, on Node.js 26.4.0, this function returned `287082` for the case above and matched all 18 values in the RFC's table, across SHA-1, SHA-256 and SHA-512 at six timestamps. The app on the user's phone runs the same arithmetic with the same secret, which is why the two codes agree, and why the phone needs no signal at all.
 
-Real implementations use battle-tested libraries — Python 
-        `pyotp`, Node `otplib`, Go `otp`, etc.
-        Roll your own only as a learning exercise.
+## Which TOTP settings can you change?
 
+Very few, in practice: the defaults are what authenticator apps expect. Each default comes from a document you can check.
 
-## TOTP vs SMS OTP
-      <div>
-        <table>
-          <thead>
-            <tr>
-              <th></th>
-              <th>TOTP</th>
-              <th>SMS OTP</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>Cost per code</td>
-              <td>Free</td>
-              <td>Rs 0.10–0.30</td>
-            </tr>
-            <tr>
-              <td>Latency</td>
-              <td>Instant</td>
-              <td>Seconds (carrier dependent)</td>
-            </tr>
-            <tr>
-              <td>Works offline</td>
-              <td>Yes</td>
-              <td>No</td>
-            </tr>
-            <tr>
-              <td>SIM swap risk</td>
-              <td>None</td>
-              <td>High</td>
-            </tr>
-            <tr>
-              <td>User onboarding</td>
-              <td>Needs app install + QR scan</td>
-              <td>Just enter phone</td>
-            </tr>
-            <tr>
-              <td>Lost-device recovery</td>
-              <td>Hard — need backup codes</td>
-              <td>Easy — re-issue OTP</td>
-            </tr>
-            <tr>
-              <td>Phishing resistance</td>
-              <td>Same as SMS (proxy-attackable)</td>
-              <td>Same as TOTP</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+| Setting | Default | What the documents say |
+|---|---|---|
+| Hash | HMAC-SHA-1 | RFC 6238 allows HMAC-SHA-256 and HMAC-SHA-512 as well |
+| Time step | 30 seconds | "We RECOMMEND a default time-step size of 30 seconds" (RFC 6238). NIST requires the value to change at least every two minutes |
+| Digits | 6 | RFC 4226 requires at least 6 |
+| Secret | 20 random bytes | RFC 4226: at least 128 bits, with 160 recommended. One unique secret for each user |
+| Start of time | The Unix epoch | T0 is 0 by default in RFC 6238 |
 
-## When to Choose TOTP
+The secret reaches the app as a QR code that holds a URI, in a format documented by Google Authenticator. Its [Key URI Format](https://github.com/google/google-authenticator/wiki/Key-Uri-Format) page (read on 25 December 2026) gives this shape:
 
-Strong candidates for TOTP:
+```text
+otpauth://totp/Example:user@example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Example
+```
 
+`Example` and the address are made-up sample values, and the secret is the RFC's public test secret in Base32, so never use it for a real account. The page also lists `algorithm`, `digits` and `period` parameters, then notes that the algorithm and period are "ignored by the Google Authenticator implementations". That is the practical reason to stay on SHA-1, 6 digits and 30 seconds: a server set to anything else will disagree with one of the most common apps.
 
+TOTP is the time-based member of a pair. [HOTP](/blog/what-is-hotp), from RFC 4226, uses a counter that goes up by one on each use in place of the clock. TOTP avoids HOTP's main operational problem, a counter on the device that runs ahead of the counter on the server.
 
-- Internal admin dashboards.
-- B2B SaaS where users are technically inclined.
-- High-volume login flows where SMS cost dominates.
-- Markets with poor cellular coverage where SMS delivery is unreliable.
+## How should a server verify a TOTP code?
 
+By computing the code itself for the current time step and comparing, under four rules. The first two are from RFC 6238 and the third from NIST.
 
+1. **Accept the current step and one step back, no more.** The RFC recommends "that at most one time step is allowed as the network delay". A code is then usable for 30 to 60 seconds.
+2. **Accept each step once.** The verifier "MUST NOT accept the second attempt of the OTP after the successful validation". Store the last step you accepted for each user and refuse anything at or before it.
+3. **Limit failed attempts.** [NIST SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html) (revision 4, section 3.1.4.2, read on 24 December 2026) requires a limit whenever the code is shorter than 64 bits, and a 6-digit code is about 20.
+4. **Use a clock you trust.** The server's own synchronised time, never a time sent by the client.
 
-Stick with SMS OTP when:
+The attempt limit matters more here than it looks. With two steps accepted, two codes are valid at any moment, so each blind guess has a 2 in 1,000,000 chance. Three tries come to 0.0006%. NIST's ceiling of 100 consecutive failed attempts on an account comes to 0.02%, and with no limit at all a script simply keeps going.
 
+The RFC also plans for drift between the two clocks. It recommends a fixed limit on how many steps a device may be out of step, and gives the arithmetic: accept two steps back and you tolerate about 89 seconds of drift. A tested verifier with these rules, and the SMS calls beside it, is in our comparison of [SMS OTP, email magic links and TOTP](/blog/sms-otp-vs-email-magic-link-vs-totp).
 
+## Where does TOTP break?
 
-- You serve mass-market consumer users in India.
-- Sign-up frequency is low and SMS cost is negligible.
-- Your users are unlikely to install an authenticator app or back up recovery codes.
+At enrolment, at recovery and at the server's secret store; the algorithm itself is rarely the problem.
 
+| Problem | Why it happens | What to do |
+|---|---|---|
+| A lost or reset phone locks the user out | The secret lived only on that phone | Issue recovery codes at enrolment and keep a second method. NIST says services "SHOULD encourage subscribers to maintain at least two separate means of authentication" |
+| A leaked secret table exposes every future code | The server must read each secret back to compute codes, so it cannot be hashed | Encrypt the secrets, with the key held elsewhere, as RFC 6238 recommends. The decision table in [should you hash OTPs in your database](/blog/should-you-hash-otp-in-database) sets this beside SMS codes |
+| A phishing site collects a code and uses it | The user types the code into whatever page asks | Nothing in TOTP prevents it. NIST states that "OTP authentication is not phishing-resistant" |
+| Every code is rejected | The server's clock or the phone's clock is wrong | Synchronise the server, and tell the user to set the phone's time to automatic |
+| It cannot be the first step for a new user | The app needs the secret before it can show a code | Verify a phone number or an email at sign-up, and offer TOTP afterwards |
+| It does not prove a phone number | The code proves a device that holds the secret | Use an SMS code where the number itself matters |
 
+The second row is the one teams underrate. An SMS code that leaks is dead in minutes. A TOTP secret that leaks works until the user enrols again.
 
-## Implementing TOTP
+## TOTP or SMS OTP: which fits your case?
 
-The integration usually has three pieces:
+Use TOTP as a second factor for people who sign in often, and an SMS code where you must reach anyone with a phone or prove the number. Under NIST's rules either one counts as the "something you have" beside a password, which is the usual shape of [two-factor authentication](/blog/what-is-2fa).
 
+| Your situation | Better fit | Reason |
+|---|---|---|
+| An admin panel or a B2B product, daily logins | TOTP | No cost per code and no dependence on a SIM |
+| A consumer app in India, sign-up by mobile number | SMS OTP | Nothing to install, and it proves the number |
+| Account recovery after a lost phone | SMS OTP or recovery codes | TOTP is the thing that was lost |
+| Users who are often without mobile signal | TOTP | The code is computed on the device |
+| A regulated product such as [fintech](/blog/otp-fintech-india) | Often both | Enrol with SMS, then add TOTP as a second factor |
 
+The costs differ in kind. A TOTP code costs nothing to produce; its price is the enrolment screen and the support work when a phone is lost. An SMS OTP through StartMessaging costs ₹0.25 when it is delivered, sent on a [DLT-free route](/dlt-free-otp), so you do not go through [DLT registration](/blog/what-is-dlt-registration-india) yourself. The full comparison, with email magic links, a decision table and the standards quoted line by line, is in the post linked in the section above.
 
-- **Enrolment.** Generate a random 20-byte secret, store it server-side, encode it in a  `otpauth://totp/...` URL, render the URL as a QR code, and have the user scan it with Google Authenticator / Authy.
-- **Verification.** Receive the 6-digit code, recompute the expected codes for time-windows T-1, T, and T+1 (to allow ±30s clock drift), and compare in constant time.
-- **Replay protection.** Store the highest accepted time-window per user; reject any code from the same or earlier window.
+## Frequently Asked Questions
 
+**Q: What does TOTP stand for?**
 
+A: Time-based one-time password. It is the algorithm in RFC 6238, published by the IETF in May 2011, that computes a short code from a shared secret and the current time. Authenticator apps such as Google Authenticator and Microsoft Authenticator are implementations of it.
 
-For most teams, the right call is to keep using SMS OTP via 
-        [StartMessaging](/otp-api) for primary enrolment and
-        recovery, and add a TOTP enrolment screen as an optional speed-up. The
-        TOTP code itself is a few lines with a library; the harder problem is
-        always recovery.
+**Q: How long is a TOTP code valid?**
 
+A: The code changes every 30 seconds by default. RFC 6238 recommends that a server also accept the previous time step to allow for delay, so a code works for 30 to 60 seconds, and it must be accepted only once.
 
-## Backup Codes and Recovery
+**Q: Is TOTP more secure than SMS OTP?**
 
-Lost phones break TOTP-only setups. The standard mitigations:
+A: Against attacks on the phone network, yes: there is no SIM to swap and no message to intercept. Against phishing, no, because a fake page can relay either kind of code. TOTP also gives you a long-lived secret to protect on your server.
 
+**Q: Does TOTP work without an internet connection?**
 
+A: Yes, on the user's side. The app needs only the secret and the phone's clock to compute the code. The phone does need roughly the right time, and the device that submits the code still needs a connection to your server.
 
-- **Backup codes.** 10 single-use codes generated at enrolment, displayed once, encouraged to print or store in a password manager.
-- **SMS fallback.** Allow users to receive an SMS OTP if they lose their authenticator. This pulls security back to the weakest factor, but is the right UX trade-off for most consumer apps.
-- **Identity-bound recovery.** Manual support flow with KYC verification. Required by many regulators for [fintech](/blog/otp-fintech-india).
+**Q: Can I use TOTP to verify a phone number?**
 
+A: No. A TOTP code proves possession of a device that holds the secret, and says nothing about which number that device uses. To verify a number, send a code to it by SMS and check what the user types.
 
+---
 
-## Pitfalls
-
-
-- **Server clock drift.** If your servers are off by more than 30s, every code will appear invalid. Run NTP.
-- **Storing the secret in plaintext.** Encrypt at rest using KMS or libsodium.
-- **No replay protection.** A code from window T can be replayed inside the 30s window unless you track the last accepted T.
-- **Logging the code.** Even a TOTP code in your access log is a 30-second window of vulnerability.
-
-
-
-## FAQ
-
-Want SMS OTP as your primary factor with TOTP as an upgrade later? 
-        [StartMessaging gets you sending OTPs in five minutes](/dlt-free-otp) 
-        — at Rs 0.25 each, with no [DLT registration](/blog/what-is-dlt-registration-india) to deal with.
-
+Add TOTP as an optional second factor once sign-up and recovery work, and keep a second method for the day a phone is lost. For the SMS side, [create a StartMessaging account](https://app.startmessaging.com/register).

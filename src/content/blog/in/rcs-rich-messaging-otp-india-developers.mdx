@@ -1,8 +1,8 @@
 ---
 title: "RCS Rich Messaging for OTP in India: Developer Guide"
-description: "How RCS differs from SMS for OTP in India: coverage on Jio and Airtel, fallback architecture, branded verified senders, pricing, and when RCS is worth it."
+description: "Build an RCS OTP sender for India with an SMS fallback: Google's capability check, message expiry and webhook events in tested Node.js, plus autofill notes."
 publishedAt: "2026-05-14"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
@@ -21,160 +21,260 @@ relatedSlugs:
   - "otp-sms-deliverability-checklist"
   - "voice-otp-vs-sms-otp-india"
 featured: false
+summary: "An RCS OTP for India is three calls to Google's RCS Business Messaging API and one webhook: a capability check, a send with a 15-second expiry, and a delivered or revoked event. When RCS does not deliver, your own code sends the same OTP by SMS. This tutorial has that code in Node.js, run against local stand-ins."
 ---
 
-Indian users are conditioned to expect SMS OTP. Every login, every bank transfer, every food delivery signup — a 6-digit code arrives in a plain text SMS thread. RCS (Rich Communication Services) changes the presentation layer of that experience: instead of an anonymous string from a short code, the user receives a branded card with your company logo, a clear explanation of the verification purpose, and interactive action buttons — all rendered inside the default messaging app on supported Android devices.
+An RCS OTP in India takes three pieces of code: a capability check, a send with an expiry, and a webhook that hears whether the message was delivered or revoked. This tutorial builds them in Node.js against Google's RCS Business Messaging API and sends the same code by SMS through our [OTP API](/otp-api) whenever RCS does not deliver. The code is about 120 lines in two files.
 
-For product teams evaluating whether "rich OTP" justifies the integration complexity, this guide frames the engineering trade-offs without vendor hype. RCS does not replace SMS OTP in India today — it adds a richer delivery channel on top of SMS, with a mandatory fallback to plain SMS for every send. Understanding where that richness creates real value and where it adds cost without benefit is the core question.
+This page has one job, the build. Whether RCS belongs in your flow, where it works in India and what it costs are in the [RCS decision guide](/blog/rcs-business-messaging-india-sms-otp-alternative-developer-guide), which also holds the `otp-fallback.js` function reused here. StartMessaging does not offer RCS: the RCS side needs your own RCS for Business agent. Two facts to start from, both in Google's documentation: RCS does not fall back to SMS on its own, and it does support autofill.
 
-## What RCS Actually Changes for OTP Delivery
+## What you need before you start
 
-The fundamental OTP mechanism does not change with RCS. Your backend still generates a random code, stores it with an expiry, and sends it to the user's phone number. The user still enters the code in your app to complete verification. What changes is how the code is presented to the user on their device.
+You need an approved agent on the RCS side and an API key on the SMS side. Everything about the RCS API below is from Google's RCS for Business documentation, read on 25 December 2026.
 
-### Plain SMS OTP vs RCS OTP: The User Experience Difference
+1. **Node.js 20 or later**, with `"type": "module"` in `package.json`, and `npm install express google-auth-library`.
+2. **An RCS for Business agent with the OTP use case**, launched on the operators you want to reach. You need its agent ID, its region and a service account key. Google says its own launches take 1 to 3 business days once the brand details are in order, and that some carriers run their own approval.
+3. **A public HTTPS address for the webhook**, and a client token that you choose when you set the webhook up.
+4. **A StartMessaging API key.** A one-time KYC of 1 to 2 business days comes before live sending.
+5. **The `otp-fallback.js` file** from the decision guide, saved beside the two files below.
 
-A plain SMS OTP is a string of digits in a thread full of other messages — bank alerts, delivery notifications, promotional spam. The sender appears as a 6-digit short code or an alphanumeric sender ID like "STRMSG". There is no visual indication of who sent it beyond the header text, which can be spoofed.
+If you buy RCS through an operator or an RCS provider and not from Google directly, their API will differ from the one shown here. The three pieces stay the same, so write the same adapter against their endpoints.
 
-An RCS OTP is a structured message with your company's verified logo, brand colours, a clear message body, and optional action buttons. The sender identity is verified by Google — users see a verified badge confirming the message is from your business, not from a fraudster impersonating your sender ID. For high-value flows like wallet loads, device authorisation, or investment confirmations, this visual trust signal measurably reduces the success rate of phishing attacks that rely on fake OTP messages.
+| Variable | What it holds |
+|---|---|
+| `RBM_REGION` | Your agent's region, as it appears in the API host name |
+| `RBM_AGENT_ID` | The agent's ID |
+| `GOOGLE_APPLICATION_CREDENTIALS` | Path to the service account key file |
+| `RBM_CLIENT_TOKEN` | The client token you typed for the webhook |
+| `STARTMESSAGING_API_KEY` | Your `sm_live_...` key |
+| `OTP_PEPPER` | A long random secret used to hash codes before storing them |
 
-### Technical Differences That Affect Your Architecture
+The service refuses to start unless `STARTMESSAGING_API_KEY`, `OTP_PEPPER`, `RBM_AGENT_ID` and `RBM_CLIENT_TOKEN` are set. Put all six in a `.env` file and start it with `node --env-file=.env server.js`.
 
-| Aspect | SMS OTP | RCS OTP |
-|---|---|---|
-| Transport | CSMS (circuit-switched) | IP-based (data connection required) |
-| Sender identity | Short code or alphanumeric ID | Google-verified brand profile |
-| Message format | Plain text, 160 chars | Rich card with logo, text, buttons |
-| Delivery confirmation | Delivery receipt (carrier-level) | Read receipt (user opened message) |
-| Autofill support | SMS Retriever API (Android) | No equivalent autofill mechanism |
-| Fallback | None — message arrives or does not | Automatic SMS fallback built into protocol |
+## Step 1: write the RCS adapter and its webhook
 
-The read receipt capability is particularly relevant for support workflows. With SMS, when a user says "I never received my OTP," you can only confirm that the carrier accepted the message. With RCS, you can confirm whether the user actually opened and saw the message, which fundamentally changes how you debug delivery complaints.
+At the end of this step you have an object with two methods, `reachable` and `send`, and a webhook route that settles each send. Three facts from Google's pages shape the code.
 
-### Latency Considerations
+The capability check is a `GET` on `/v1/phones/PHONE_NUMBER/capabilities`. A `200` carries a list of features. A `404` means the user is not reachable, or has RCS on a network where your agent is not launched, and Google's [capabilities page](https://developers.google.com/business-communications/rcs-business-messaging/guides/build/capabilities) says you can then use "other services, such as SMS/MMS".
 
-RCS can be faster than SMS on Wi-Fi connections because it does not go through the carrier's SMSC (Short Message Service Centre). However, RCS can also queue longer on congested mobile data connections, particularly in tier-2 and tier-3 cities where data speeds are variable. Always measure end-to-end verify latency (time from API call to user entering the code), not just send API latency. If RCS delivery takes 8 seconds but SMS delivery takes 3 seconds, the faster channel wins for OTP — user patience for verification codes is measured in single-digit seconds.
+The send is a `POST` on `/v1/phones/PHONE_NUMBER/agentMessages` with a `messageId` you generate, which must be a UUID. The `ttl` field is a duration such as `"15s"`. Google's [send messages page](https://developers.google.com/business-communications/rcs-business-messaging/guides/build/messages/send) recommends 15 seconds or more for OTP messages, extends any shorter positive `ttl` to 6 seconds, and recommends setting `messageTrafficType`, which is `AUTHENTICATION` for an OTP.
 
-## Operator Coverage and Handset Reality in India (2026)
-
-RCS support in India has expanded significantly, but coverage is not universal. Understanding the real-world gaps helps you design a fallback architecture that does not leave users stranded.
-
-### Carrier Support
-
-- **Jio** — Full RCS support. Jio's 4G/5G-only network means every subscriber has a data-capable connection, which is ideal for RCS delivery. Jio is the largest Indian carrier by subscriber count.
-- **Airtel** — Full RCS support with carrier-level spam filtering added through the March 2026 Google AI partnership. Strong urban coverage, reliable RCS delivery in metro cities.
-- **Vi (Vodafone Idea)** — RCS support available but coverage aligns with Vi's 4G footprint, which is less extensive than Jio or Airtel in rural areas.
-- **BSNL** — Limited RCS support. BSNL's 4G rollout is ongoing, and RCS availability depends on circle-specific infrastructure. Plan for 100% SMS fallback on BSNL subscribers.
-
-### Handset and App Requirements
-
-RCS on Android requires Google Messages as the default messaging app. While Google Messages is the default on Pixel, Samsung (in most markets), and many other OEMs, some Indian manufacturers ship custom messaging apps that do not support RCS. Users who have switched to a third-party SMS app (like Truecaller's messaging feature) may not receive RCS messages.
-
-Apple added RCS support in iOS 18, but the interactive button and rich card features are not fully supported in the same way as on Android's Google Messages. iOS users receive a simplified version of your RCS message without the branded card layout.
-
-Before committing UI copy to "Open Messages to see your branded OTP," run a cohort study on your own user base. Query your analytics for Android version distribution, device manufacturer, default messaging app, and carrier. The percentage of your users who can actually receive and render RCS messages is your RCS eligibility rate — and it determines how much engineering investment is justified.
-
-### The Dual-SIM Complexity
-
-India has one of the highest dual-SIM adoption rates globally. Many users have Jio on SIM 1 and Airtel on SIM 2 (or Vi, BSNL). RCS delivery targets the phone number, but the RCS client may be registered on only one of the two SIMs. If you send an RCS OTP to the user's Airtel number but their default messaging app is configured for Jio RCS, the message may fall back to SMS. This is handled transparently by the protocol, but it means your RCS delivery rate will be lower than the carrier's claimed RCS support percentage.
-
-## Architecture: RCS First, SMS Fallback
-
-Every RCS OTP implementation in India requires mandatory SMS fallback. No exceptions. The architecture pattern is straightforward: attempt RCS delivery, monitor delivery status within a tight SLA, and fall back to SMS if RCS does not deliver.
-
-### Implementation Pattern
+The result arrives later at your webhook. `DELIVERED` means the phone has the message. `TTL_EXPIRATION_REVOKED` means the platform withdrew it, and `TTL_EXPIRATION_REVOKE_FAILED` means it expired and could not be withdrawn. For an OTP, Google says to start the fallback on anything except a delivery.
 
 ```javascript
-async function sendOtpWithRcsFallback(phoneNumber, otpCode) {
-  // Step 1: Generate a single verification ID for both channels
-  const verificationId = generateVerificationId();
+// rcs-adapter.js: the `rcs` adapter that otp-fallback.js expects, written against Google's RCS Business Messaging API.
+// Node.js 20 or later, "type": "module" in package.json, npm install express google-auth-library.
+import crypto from 'node:crypto';
+import express from 'express';
+import { GoogleAuth } from 'google-auth-library';
 
-  // Step 2: Attempt RCS delivery
-  const rcsResult = await sendRcsOtp({
-    to: phoneNumber,
-    code: otpCode,
-    brandProfile: 'your-verified-brand',
+const BASE_URL = process.env.RBM_BASE_URL || `https://${process.env.RBM_REGION}-rcsbusinessmessaging.googleapis.com`;
+const AGENT_ID = process.env.RBM_AGENT_ID;
+const CLIENT_TOKEN = process.env.RBM_CLIENT_TOKEN; // the client token you typed when you set up the webhook
+
+// Reads the service account key named in GOOGLE_APPLICATION_CREDENTIALS.
+const auth = new GoogleAuth({ scopes: 'https://www.googleapis.com/auth/rcsbusinessmessaging' });
+const accessToken = async () => process.env.RBM_ACCESS_TOKEN || (await auth.getAccessToken());
+
+const waiting = new Map(); // messageId -> the function that settles rcs.send(). One process only: see the notes below.
+
+async function call(method, path, body) {
+  return fetch(`${BASE_URL}${path}`, {
+    method,
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${await accessToken()}` },
+    body: body ? JSON.stringify(body) : undefined,
   });
-
-  // Step 3: Wait for RCS delivery confirmation (tight SLA)
-  const rcsDelivered = await waitForDelivery(rcsResult.messageId, 3000);
-
-  if (rcsDelivered) {
-    return { channel: 'rcs', verificationId, status: 'delivered' };
-  }
-
-  // Step 4: Fall back to SMS OTP (same code, same expiry)
-  const smsResult = await fetch('https://api.startmessaging.com/otp/send', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-API-Key': process.env.STARTMESSAGING_API_KEY,
-    },
-    body: JSON.stringify({
-      phoneNumber,
-      templateId: 'YOUR_TEMPLATE_ID',
-      variables: { otp: otpCode, appName: 'YourApp' },
-    }),
-  });
-
-  return { channel: 'sms', verificationId, status: 'sent' };
 }
+
+export const rcs = {
+  // 200 means the number is reachable. 404 means it is not, or your agent is not launched on its network.
+  async reachable(phoneNumber) {
+    const query = `requestId=${crypto.randomUUID()}&agentId=${AGENT_ID}`;
+    const response = await call('GET', `/v1/phones/${phoneNumber}/capabilities?${query}`);
+    return response.status === 200;
+  },
+
+  // Sends with an expiry, then resolves with the final event the webhook receives for this message.
+  async send(phoneNumber, text, ttlSeconds) {
+    const messageId = crypto.randomUUID();
+    const finalEvent = new Promise((resolve) => {
+      waiting.set(messageId, resolve);
+      setTimeout(() => resolve('NO_EVENT'), (ttlSeconds + 5) * 1000).unref();
+    });
+    const response = await call('POST', `/v1/phones/${phoneNumber}/agentMessages?messageId=${messageId}&agentId=${AGENT_ID}`, {
+      contentMessage: { text },
+      messageTrafficType: 'AUTHENTICATION',
+      ttl: `${ttlSeconds}s`,
+    });
+    if (!response.ok) {
+      waiting.delete(messageId);
+      return `HTTP_${response.status}`;
+    }
+    return finalEvent.finally(() => waiting.delete(messageId));
+  },
+};
+
+const FINAL = ['DELIVERED', 'TTL_EXPIRATION_REVOKED', 'TTL_EXPIRATION_REVOKE_FAILED'];
+
+export const webhook = express.Router();
+webhook.post('/rbm/webhook', (req, res) => {
+  // Setting up the webhook: Google posts a clientToken and a secret, and expects the secret back.
+  const body = req.body ?? {};
+  if (body.secret) {
+    return body.clientToken === CLIENT_TOKEN ? res.status(200).send(body.secret) : res.sendStatus(401);
+  }
+  // Every later call: check X-Goog-Signature, an HMAC-SHA512 of the decoded payload keyed with the client token.
+  const payload = Buffer.from(body.message?.data ?? '', 'base64');
+  const expected = Buffer.from(crypto.createHmac('sha512', CLIENT_TOKEN).update(payload).digest('base64'));
+  const given = Buffer.from(req.get('X-Goog-Signature') ?? '');
+  if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) return res.sendStatus(401);
+
+  res.sendStatus(200); // answer first: anything but 200 counts as a failed delivery and is retried
+  const event = JSON.parse(payload);
+  if (FINAL.includes(event.eventType)) waiting.get(event.messageId)?.(event.eventType);
+});
 ```
 
-The critical design decisions in this pattern:
+The webhook does two different jobs. When you save the webhook address, Google posts a `clientToken` and a `secret` and expects the secret back with a `200`. After that, each event arrives base64-encoded in `message.data` with an `X-Goog-Signature` header, and Google's [webhooks page](https://developers.google.com/business-communications/rcs-business-messaging/guides/integrate/webhooks) gives the check used here: an HMAC-SHA512 of the decoded payload, keyed with your client token and base64-encoded. `RBM_BASE_URL` and `RBM_ACCESS_TOKEN` exist only so that a test can point the adapter at a local stand-in.
 
-- **Single verification ID server-side.** Do not generate separate IDs for RCS and SMS. One logical verification, one code, one expiry — regardless of which channel delivers it.
-- **Same code, same TTL, same rate limits.** The user should enter the same code whether it arrived via RCS or SMS. Do not generate a new code for the SMS fallback.
-- **Tight RCS SLA.** 2–3 seconds is the maximum wait time for RCS delivery confirmation before falling back. Users expect OTPs within 5 seconds. If RCS takes longer than 3 seconds, the SMS fallback must fire immediately.
-- **No dual delivery.** If RCS succeeds, do not also send SMS. Receiving two messages with the same code is confusing and wasteful.
+## Step 2: wire the fallback and check the code yourself
 
-## Branding, Trust, and Phishing Resistance
+At the end of this step two routes send and check an OTP on whichever channel delivered it. `sendOtp` from the decision guide generates one code, asks the adapter, and sends the same code by SMS as `variables.otp` when RCS does not deliver. The check is local, because a code that arrived over RCS has no request on our side for `POST /otp/verify` to find.
 
-RCS verified sender profiles are the strongest anti-phishing mechanism available in the messaging channel. When your brand is verified through Google's RCS Business Messaging programme, every message you send displays your company logo, brand name, and a verification badge. Users can tap the badge to see your verified business details.
+```javascript
+// server.js: the adapter, the fallback function and a local check of the code, behind two routes.
+import crypto from 'node:crypto';
+import express from 'express';
+import { sendOtp } from './otp-fallback.js'; // the function from the RCS decision guide
+import { rcs, webhook } from './rcs-adapter.js';
 
-This is a meaningful improvement over SMS sender IDs, which can be spoofed. In India, [SMS phishing (smishing)](/blog/otp-smishing-phishing-prevention) is a significant problem — fraudsters send fake OTP messages from sender IDs that impersonate banks, e-commerce platforms, and payment apps. RCS verification badges make it visually obvious that a message is from the real business, not a spoof.
+// Fail at start-up, not at the first request, when a required variable is missing.
+for (const name of ['STARTMESSAGING_API_KEY', 'OTP_PEPPER', 'RBM_AGENT_ID', 'RBM_CLIENT_TOKEN']) {
+  if (!process.env[name]) throw new Error(`${name} is not set. Set it before you start the service.`);
+}
 
-However, verified sender profiles do not replace other security measures. They do not provide device binding (the code can still be entered on a different device), they do not provide step-up authentication (additional factors for high-risk transactions), and they do not prevent social engineering attacks where the user is tricked into sharing the code verbally. RCS branding is one layer in a multi-layer authentication stack, not a complete solution.
+const app = express();
+app.use(express.json());
+app.use(webhook);
 
-## DLT, Templates, and Regulatory Alignment
+const otps = new Map(); // otpId -> { hash, expiresAt, triesLeft }. Use Redis or your database beyond one process.
+const hash = (code) => crypto.createHmac('sha256', process.env.OTP_PEPPER).update(String(code)).digest();
 
-SMS OTP to Indian numbers sits under TRAI's DLT framework. Every commercial SMS must match a pre-approved template registered on a DLT portal. RCS onboarding is a separate compliance track that goes through Google's agent verification process — it does not use DLT portals, does not require template registration with telecom operators, and does not go through TRAI's scrubbing infrastructure.
+app.post('/otp', async (req, res) => {
+  try {
+    const { phoneNumber } = req.body ?? {}; // Express 5 leaves req.body undefined when no JSON was sent
+    if (typeof phoneNumber !== 'string') return res.status(400).json({ error: 'VALIDATION_ERROR' });
+    const { code, channel, sms } = await sendOtp({ phoneNumber, rcs });
+    const otpId = crypto.randomUUID();
+    otps.set(otpId, { hash: hash(code), expiresAt: Date.now() + 5 * 60_000, triesLeft: 3 });
+    return res.status(201).json({ otpId, channel, smsMessageId: sms?.messageId ?? null });
+  } catch (error) {
+    return res.status(502).json({ error: error.message }); // RCS did not deliver and the SMS was refused
+  }
+});
 
-If you operate a hybrid stack (RCS primary + SMS fallback), you need compliance coverage for both paths. Your RCS agent must be verified through Google, and your SMS fallback must have approved DLT templates. Many teams start with SMS-only APIs like [StartMessaging's DLT-free OTP](/dlt-free-otp) to ship quickly, and add RCS later once product metrics justify the additional compliance and integration work.
+app.post('/otp/check', (req, res) => {
+  const { otpId, code } = req.body ?? {};
+  const otp = otps.get(otpId);
+  if (!otp || Date.now() > otp.expiresAt) return res.status(410).json({ error: 'OTP_EXPIRED' });
+  if (otp.triesLeft === 0) return res.status(400).json({ error: 'OTP_ATTEMPTS_EXCEEDED' });
+  otp.triesLeft -= 1;
+  if (!crypto.timingSafeEqual(hash(code), otp.hash)) {
+    return res.status(400).json({ error: 'OTP_INVALID', attemptsLeft: otp.triesLeft });
+  }
+  otps.delete(otpId); // a code works once
+  return res.json({ verified: true });
+});
 
-For teams that have dealt with [DLT template rejections](/blog/dlt-template-rejected-fix), the RCS approval process is comparatively straightforward — Google reviews your brand identity and business documents, not individual message templates. Approval typically takes 1–3 weeks.
+const port = Number(process.env.PORT) || 3000;
+app.listen(port, () => console.log(`OTP service on http://localhost:${port}`));
+```
 
-## When to Prioritise RCS Over SMS for OTP
+The store keeps a keyed hash, a 5-minute expiry and three tries, the same limits our API applies to its own codes. The SMS itself is our one fixed message, "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.", so the branded text and buttons exist only on the RCS leg. The [SMS OTP API reference](/docs/sms/send-sms) lists the send fields and error codes.
 
-RCS is not a universal upgrade over SMS for OTP. It adds value in specific scenarios and adds cost without benefit in others. Use this framework to decide whether RCS OTP integration is worth the engineering investment for your product.
+## Run it and check the result
 
-### RCS Is Worth It When
+Start the service and send to two numbers, one that your agent can reach and one that it cannot. The transcript is from our run against local stand-ins; your ids will differ.
 
-- **High-value transactions** where branded UI reduces user anxiety and drop-off. Wallet loads above ₹10,000, investment confirmations, insurance policy verifications — flows where the user actively questions "Is this message really from [company name]?"
-- **Measured phishing exposure** in your user research. If your support team handles frequent "I got a suspicious OTP" tickets, RCS verification badges directly address that problem.
-- **Android-heavy urban user base** with measured RCS reach above 70% of your users. Below that threshold, the engineering investment does not justify the incremental improvement because most users will receive the SMS fallback anyway.
+```bash
+curl -s -X POST http://localhost:3000/otp -H "Content-Type: application/json" \
+  -d '{"phoneNumber": "+919876543210"}'
+# {"otpId":"791d100f-21f3-4151-a546-4eb05ea7e474","channel":"rcs","smsMessageId":null}
 
-### Stick With SMS When
+curl -s -X POST http://localhost:3000/otp -H "Content-Type: application/json" \
+  -d '{"phoneNumber": "+919876543211"}'
+# {"otpId":"e7ac2fbe-a4f5-4f69-92cf-bb32a5fb1d21","channel":"sms","smsMessageId":"71586bbf-c902-43dd-ba31-7ca67b8cb69b"}
 
-- **Rural or tier-3 user base** where BSNL is common and data connectivity is inconsistent. SMS works over the signalling channel, independent of data connectivity.
-- **Cost sensitivity is paramount.** RCS adds per-message cost on top of your SMS fallback infrastructure. For products at startup-stage volumes (under 50,000 OTPs/month), the cost-benefit does not work.
-- **OTP autofill is critical to conversion.** SMS Retriever API on Android enables zero-touch OTP autofill. RCS does not have an equivalent. If your funnel analytics show that autofill drives meaningful conversion improvement, SMS is the better primary channel.
+curl -s -X POST http://localhost:3000/otp/check -H "Content-Type: application/json" \
+  -d '{"otpId": "791d100f-21f3-4151-a546-4eb05ea7e474", "code": "000000"}'
+# {"error":"OTP_INVALID","attemptsLeft":2}
 
-For cost and control today, most Indian startups still ship SMS OTP first. [StartMessaging's OTP API](/otp-api) gives you ₹0.25-per-message delivery with [no DLT registration required](/dlt-free-otp) and built-in rate limiting — the reliable foundation that every RCS implementation needs as its fallback. RCS becomes the next layer once your analytics show incremental completion rates on your target cohort. [Sign up free](https://app.startmessaging.com/register).
+curl -s -X POST http://localhost:3000/otp/check -H "Content-Type: application/json" \
+  -d '{"otpId": "791d100f-21f3-4151-a546-4eb05ea7e474", "code": "<code from the message>"}'
+# {"verified":true}
+```
+
+**What was checked.** We hold no RCS agent, so nothing here ran against Google's API. All three files passed `node --check` and ran on Node.js 26.4.0 with Express 5.3.0 and google-auth-library 11.4.1 against two local stand-ins: one for Google's API, written from the request and event shapes on the pages cited above, and the stub of our API from the [Node.js OTP tutorial](/blog/send-otp-nodejs). No RCS message and no SMS were sent. These are the six cases and what the service did:
+
+| Case in the stand-in | Channel used | Time to answer |
+|---|---|---|
+| Reachable, `DELIVERED` after 0.3 seconds | RCS | 0.4 s |
+| Capability check answers `404` | SMS | 0.1 s |
+| `TTL_EXPIRATION_REVOKED` after 1 second | SMS | 1.1 s |
+| `TTL_EXPIRATION_REVOKE_FAILED` after 1 second | SMS | 1.1 s |
+| No event at all | SMS | 20.1 s |
+| `DELIVERED` with a wrong signature (webhook answered `401`) | SMS | 20.1 s |
+
+The webhook set-up call returned the secret for the right client token and `401` for a wrong one. Started without a required variable, the service stopped with a message naming it, and a POST with no JSON body answered `400`, `410` or `401` on the three routes, not a stack trace. The last two rows show the cost of silence: with a 15-second expiry and a 5-second margin, a user waits 20 seconds for the SMS when no event arrives. On a real agent, repeat the test with a phone in aeroplane mode.
+
+## Problems you will hit
+
+Most failures are a status code from Google or a missing event. The causes in this table are from Google's send messages, events and webhooks pages.
+
+| What you see | Cause | What to do |
+|---|---|---|
+| `404 NOT_FOUND` on the check or the send | The phone has no RCS, or your agent is not launched on that network | Send the SMS. This is the normal path for many numbers |
+| `400 INVALID_ARGUMENT` on the send | A `ttl` of zero or less, or a feature the phone does not support | Send plain text with a positive `ttl` |
+| `503 UNAVAILABLE` on the send | The platform is overloaded and has not queued the message | Google says to retry with the same `messageId` and exponential backoff before falling back. For an OTP, fall back at once |
+| Webhook calls are retried again and again | Your endpoint answered something other than `200` | Answer `200` first and process afterwards |
+| Every event fails the signature check | The client token in your environment is not the one saved with the webhook | Save the webhook again and copy the token |
+| The user gets the code on RCS and on SMS | A late delivery after a failed revocation | Nothing: both carry the same code. Google's events page accepts duplicates for an OTP as the price of reaching the user |
+| The SMS arrives about 15 seconds after the tap | The expiry had to run out first | Shorten `ttl` towards the 6-second minimum, or keep login codes on SMS |
+| A send late at night is refused or never delivered | Google's rules for India let a business start a conversation only between 7AM and 10PM, and do not say whether OTP agents are exempt | Ask your provider, and send the SMS |
+
+## Going to production
+
+Four changes turn the sketch into a service.
+
+1. **Share the state.** `waiting` and `otps` live in one process. Behind a load balancer the webhook can land on a different instance from the one that sent, so move both to Redis and publish each final event to the instance that waits.
+2. **Take the event off the request.** Google asks that events be processed asynchronously so the webhook can return `200` quickly. Put the decoded event on a queue.
+3. **Add autofill.** For Android apps registered with the SMS Retriever API, Google's page says an RCS for Business message with the OTP and your app hash is processed "just like it would an SMS OTP", and gives the format "Your code is 123456 M8tue43FGT." Append your hash to the RCS text. The SMS leg cannot carry it, because our message is fixed, so use the SMS User Consent API there, as the [OTP autofill guide](/blog/otp-autofill-android-ios-sms-retriever) shows.
+4. **Respect the SMS limits.** Our API refuses a fourth OTP to one number within 5 minutes with `400 RATE_LIMIT_EXCEEDED`, and accepts 200 send requests in 10 seconds before answering `429`. Add a [resend cooldown](/blog/otp-resend-cooldown-implementation) of 30 to 60 seconds.
+
+A verified sender changes who the user sees, not what the code proves. An OTP over RCS is still one possession check within [multi-factor authentication](/blog/what-is-mfa), and a user can still be talked into reading it out, which is what the notes on [OTP social engineering](/blog/otp-social-engineering-smishing-prevention-india-developer-2026) deal with. For the place of each method, start from [what an OTP is](/blog/what-is-otp); [silent authentication](/blog/what-is-silent-authentication) is the route with no code at all, and we do not offer it.
 
 ## Frequently Asked Questions
 
-**Q: Does RCS OTP work on iPhones in India?**
+**Q: Does RCS fall back to SMS automatically?**
 
-A: Partially. Apple added RCS support in iOS 18, but the rich card features (branded logo, interactive buttons, suggested actions) are not rendered the same way as on Android's Google Messages. iOS users receive a simplified version of your RCS message. For OTP delivery specifically, the code itself will arrive on iOS, but the branded trust experience is reduced. Plan for the majority of your trust-improving UX to target Android users, who represent 95%+ of the Indian smartphone market.
+A: Not on Google's platform. Its documentation says expiry "serves as a trigger for your fallback messaging strategy" and tells you to treat a revoked message as undelivered and proceed with your own fallback. Some providers sell an automatic fallback as their own feature, so ask what they send and what it costs.
 
-**Q: Is RCS OTP delivery faster than SMS in India?**
+**Q: Can an RCS OTP autofill on Android and iOS?**
 
-A: It depends on the network conditions. On Wi-Fi, RCS can deliver faster because it bypasses the carrier's SMSC. On congested mobile data (common in tier-2 cities during peak hours), RCS can be slower than SMS because it competes with other data traffic. For OTP, where delivery speed directly affects user experience, always set a 2–3 second SLA on RCS delivery and fall back to SMS if the SLA is not met.
+A: Yes, according to Google's send messages page. On Android the SMS Retriever API handles an RCS for Business message that contains the OTP and your app hash, and on iOS the system's built-in OTP handling suggests the code. There is no separate API for reading OTPs that arrive over RCS.
 
-**Q: Do I need DLT registration for RCS OTP in India?**
+**Q: Do I need DLT registration for an RCS OTP in India?**
 
-A: Not for the RCS channel itself. RCS onboarding goes through Google's agent verification, which is separate from TRAI's DLT framework. However, you still need DLT compliance for your SMS fallback, because every RCS implementation requires SMS as a fallback channel. If you use [StartMessaging for your SMS layer](/dlt-free-otp), DLT compliance is handled on your behalf — you only need to manage the Google RCS agent verification.
+A: Google's documentation describes brand verification and a launch on each operator and does not mention DLT. Operators add their own checks, and we could not confirm from TRAI's text how its rules treat RCS, so ask your operator. The SMS fallback through our [DLT-free OTP](/dlt-free-otp) API needs no DLT registration by you.
 
-**Q: What is the cost of sending OTP via RCS compared to SMS?**
+**Q: What does an RCS OTP cost in India?**
 
-A: RCS messaging costs approximately ₹0.11 per message on Airtel's published pricing. SMS OTP costs ₹0.12–0.25 per message depending on the provider. However, the total cost of RCS OTP is higher because you must maintain both the RCS integration and SMS fallback infrastructure. At volumes above 1,00,000 OTPs/month, the per-message savings on RCS-delivered messages can offset the integration costs. At lower volumes, SMS-only via StartMessaging at ₹0.25 per OTP is more cost-effective.
+A: We found no published per-message price on Google's, Airtel's, Jio's or Vi's pages. Google says each carrier's rate card decides the charge. The decision guide shows how to compare a quote with ₹0.25 per delivered SMS OTP, counting the SMS for every message that falls back.
+
+**Q: Can I use StartMessaging to send RCS messages?**
+
+A: No. We do not offer RCS. Our self-serve API sends SMS OTPs to Indian mobile numbers in one fixed message, which is why it appears here only as the fallback leg.
+
+---
+
+Build the adapter against a test agent first, and measure how many of your own users the capability check reaches before you put RCS in front of a login. For the SMS leg, [create a StartMessaging account](https://app.startmessaging.com/register).

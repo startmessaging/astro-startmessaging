@@ -1,186 +1,230 @@
 ---
-title: "Why Your SMS OTP Takes 30+ Seconds in India (And How to Get Sub-5s Delivery)"
-description: "Discover why your messages lag. Learn otp delivery speed india bottlenecks, DLT scrubbing delays, Unicode vs GSM formats, and p95 latency test scripts."
+title: "OTP Delivery Speed in India: How to Test It on Every Operator"
+description: "Test OTP delivery speed in India on your own Jio, Airtel, Vi and BSNL SIMs: a 120-OTP plan for ₹30, two Node.js scripts and a fair way to compare providers."
 publishedAt: "2026-06-16"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: "guides"
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "otp delivery speed india"
   - "fast otp delivery india"
-  - "otp latency fix"
+  - "otp delivery speed test"
   - "sms otp slow india"
+  - "fastest otp api india"
+  - "otp latency test"
   - "otp not delivered instantly india"
 relatedSlugs:
-  - "how-to-send-transactional-sms-india"
-  - "sms-api-abstraction-layer-multiple-providers"
-  - "voice-otp-india-developer-guide-when-to-use-build-2026"
+  - "otp-delivery-delay-fix"
   - "otp-delivery-rates-india"
+  - "otp-failing-jio-airtel-vi"
+  - "direct-route-vs-grey-route-sms-india-otp-delivery"
 featured: false
+summary: "To test OTP speed fairly, send to one SIM per operator in the same minute, three times a day for ten days: 120 OTPs, ₹30 at most. Report how many of the 30 per operator arrived within 10, 30 and 60 seconds, and count the ones that never came. Trust a difference between two providers only when one wins 21 of 30 rounds."
 ---
 
-A user arrives at your registration page, fills out their profile details, and clicks "Send OTP". Then, they wait. Ten seconds pass, then twenty, then thirty. By the time the SMS finally flashes on their screen, the user has closed the tab, downloaded a competitor's application, or clicked the resend button three times, causing verification errors in your database.
+To test OTP delivery speed in India, send real OTPs to your own Jio, Airtel, Vi and BSNL SIMs in the same minute, three times a day for ten days, and count how many arrived within 10, 30 and 60 seconds. That is 120 OTPs, at most ₹30 at ₹0.25 each. One test SMS that lands in three seconds tells you almost nothing.
 
-For digital platforms in India, [delivery delays](/blog/otp-sms-delivery-failure-india-debugging-guide-2026) directly impact transaction volumes. If your verification flow exceeds five seconds, conversion rates drop by up to 20% for every additional second of latency. This guide explains the technical reasons behind SMS delays and demonstrates how to optimize your integration to achieve consistent otp delivery speed india performance.
+This guide is for developers choosing an [OTP API](/otp-api), or checking the one they have, who want a number they measured and not one from a sales page. It has the plan, two scripts, the reading of the results and a rule for comparing two providers. If your live OTPs are slow today and you need the cause, read [why OTP delivery is slow](/blog/otp-delivery-delay-fix) first: that post works on production logs, this one on a controlled test.
 
-## The Five Technical Causes of Slow OTP Delivery in India
+## What does a fair OTP speed test look like?
 
-Outbound SMS delivery delays are rarely caused by a single network issue. Most latency stems from technical bottlenecks in the routing and verification path.
+A fair test changes one thing at a time: same minute, same handsets, same kind of message, and every send counted, including the ones that never arrive.
 
-### 1. Indirect API Gateway Chains
-Many cheap [bulk SMS](/blog/best-bulk-sms-api-india-2026) providers act as middle aggregators. When you call their API, they do not push the message directly to a carrier gateway. Instead, they forward it to a secondary aggregator, who routes it to a third transit provider, before it finally reaches the operator's SMS Center (SMSC). Every hop in this chain adds 2 to 5 seconds of transit latency.
+| Choice | Use | Why |
+|---|---|---|
+| Handsets | One SIM per operator you care about, in a phone that stays switched on, with good signal, not roaming | You are measuring the route, not a dead battery |
+| Timing | All SIMs in the same minute, in three slots a day, one of them your own busiest hour | A morning on Jio against an evening on Vi compares hours, not operators |
+| Length | Ten days, weekends included | One bad evening cannot decide the result |
+| Count | 3 slots × 10 days = 30 OTPs per SIM | Enough to see a large difference, and cheap |
+| Clock | `createdAt` to `deliveredAt` from the API, checked by eye a few times | It is the same clock for every operator |
+| Record | Every send, with failures and unconfirmed messages kept | Dropping them makes a poor route look quick |
 
-### 2. DLT Template matching Scrubbing Latency
-Under TRAI compliance rules, Indian operators (Jio, Airtel, Vi) process every SMS body through a Distributed Ledger Technology (DLT) database. The operator's engine runs matching filters to verify the sender ID, the [Principal Entity](/blog/peid-registration-india) ID, and the text template. If the operator's database experiences query queues during peak traffic hours, matching tasks delay the message by 10 to 30 seconds.
+The cost is easy to work out: 4 SIMs × 30 OTPs = 120, and 120 × ₹0.25 = ₹30 if every one is delivered. A failed message is not charged. One round sends one OTP to each number, so the limit of 3 OTPs to a number in 5 minutes is never close. A new StartMessaging account needs its one-time KYC finished first, usually 1 to 2 business days.
 
-### 3. Unicode Character Conversion splits
-The standard GSM 7-bit character set allows up to 160 characters in a single SMS. If your message contains a single regional language character (such as Hindi or Tamil letters) or an emoji, the carrier converts the message encoding to [Unicode](/blog/unicode-regional-language-sms-india) (UCS-2). This reduces the single SMS limit to 70 characters. If your template exceeds 70 characters, it is split into multiple segments. Carrier networks must queue, transmit, and re-assemble these segments on the handset, causing delivery delays.
+## How do you run the test?
 
-### 4. Shared Route Throughput Throttling
-Low-cost messaging providers pool client traffic onto shared operator routes. If another client on the same route initiates a large promotional campaign, their marketing traffic clogs the carrier queue. Your time-sensitive transactional OTPs get stuck behind thousands of promotional messages.
-
-### 5. Operator Network Congestion
-Local cellular tower congestion can prevent handsets from receiving signals. If a user is in a basement or in a crowded location, SMS delivery is delayed until the handset re-establishes a stable connection with the operator's signaling network.
-
-## Diagnosing OTP Latency Using Webhook Metrics
-
-To address delivery delays, you must measure the latency of each transit step. Relying on average delivery times hides performance issues. You should track your p50, p95, and p99 delivery metrics.
-
-A p95 metric of 5 seconds means that 95% of your OTPs reach handsets in under 5 seconds. If your p95 is 35 seconds, your platform is losing users.
-
-You can calculate transit latency by analyzing delivery webhooks. StartMessaging returns timestamps for when the API received the request, when the gateway submitted the message to the carrier, and when the handset returned a delivery receipt (DLR).
-
-```
-API Request Received (t0) --------> Submitted to Operator (t1) --------> Handset Delivered (t2)
-                          [API Latency]                      [Carrier Latency]
-```
-
-- **API Latency (t1 - t0):** Measures the provider's query processing speed. This should be under 100 milliseconds.
-- **Carrier Latency (t2 - t1):** Measures the DLT matching, routing transit, and wireless delivery time. This should be under 4 seconds on optimized routes.
-
-If your logs show high API latency, the bottleneck is on your provider's servers. If carrier latency is high, the message is stuck in operator networks or aggregator queues.
-
-## Optimizing Message Encoding to Prevent Segments
-
-A common cause of slow delivery is message splitting. When a message is split into segments, carriers must deliver each part separately. Handsets do not display the text until all segments arrive and are reassembled. If one segment gets delayed in transit, the user sees nothing.
-
-To prevent splitting:
-- Keep templates strictly within 160 characters.
-- Use standard alphanumeric characters.
-- Avoid regional punctuation or custom symbols.
-- Keep your dynamic variable variables short. For example, use a 6-digit OTP rather than a long confirmation code.
-
-## Node.js Latency Benchmarking Script
-
-We will write a Node.js script that calls the StartMessaging API and polls the message status endpoint to measure raw delivery latency.
+Run one script from a scheduler, three times a day, and let it append to a CSV file. It sends one OTP to every phone at once, polls each message until it has a final status or 277 seconds have passed, and writes one line per send. It needs Node.js 20.6 or newer and no packages.
 
 ```javascript
-// benchmark-otp-speed.js
-import crypto from 'node:crypto';
+// otp-speed-test.mjs
+// Usage: node --env-file=.env otp-speed-test.mjs phones.json results.csv
+// phones.json lists your own handsets: [{ "label": "jio", "phoneNumber": "+91..." }]
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, readFileSync } from 'node:fs';
 
-const API_KEY = process.env.STARTMESSAGING_KEY || 'sm_live_your_key_here';
-const DISPATCH_URL = 'https://api.startmessaging.com/otp/send';
-const STATUS_URL = 'https://api.startmessaging.com/messages/';
+const BASE = process.env.STARTMESSAGING_BASE_URL ?? 'https://api.startmessaging.com';
+const WAITS = [2, 5, 10, 20, 40, 80, 120]; // seconds between checks, 277 in all
+const [phonesFile, resultsFile] = process.argv.slice(2);
+const sleep = (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000));
 
-async function measureOtpLatency(testPhone) {
-  const t0 = Date.now();
-  console.log(`[Benchmark] Dispatching test SMS to: ${testPhone}`);
-
-  try {
-    // 1. Send the OTP
-    const response = await fetch(DISPATCH_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': API_KEY
-      },
-      body: JSON.stringify({
-        phoneNumber: testPhone,
-        variables: {
-          otp: crypto.randomInt(100000, 1000000).toString(), // 4-6 digits, generated by you
-          appName: 'LatencyTest'
-        }
-      })
-    });
-
-    const result = await response.json();
-    if (!response.ok) {
-      throw new Error(result.message || 'Send failed');
-    }
-
-    const messageId = result.data.messageId;
-    const t1 = Date.now();
-    const sendLatency = t1 - t0;
-    console.log(`[Send Step] API responded in ${sendLatency}ms. Message ID: ${messageId}`);
-
-    // 2. Poll for the delivery receipt status
-    let delivered = false;
-    let attempts = 0;
-    const maxAttempts = 30; // Poll for a maximum of 30 seconds
-
-    while (!delivered && attempts < maxAttempts) {
-      attempts++;
-      await new Promise(resolve => setTimeout(resolve, 1000)); // Poll every 1 second
-
-      const statusResponse = await fetch(`${STATUS_URL}${messageId}`, {
-        headers: { 'X-API-Key': API_KEY }
-      });
-      const statusResult = await statusResponse.json();
-
-      if (statusResponse.ok && statusResult.data.status === 'delivered') {
-        delivered = true;
-        const t2 = Date.now();
-        const totalLatency = (t2 - t0) / 1000;
-        console.log(`[Success] Delivery confirmed on handset. Total delivery time: ${totalLatency} seconds.`);
-        return totalLatency;
-      }
-
-      if (statusResponse.ok && statusResult.data.status === 'failed') {
-        throw new Error(`Delivery failed: ${statusResult.data.error}`);
-      }
-
-      console.log(`[Polling] Attempt ${attempts}: Status is still ${statusResult.data.status || 'pending'}`);
-    }
-
-    throw new Error('Delivery benchmark timed out before handset receipt confirmation');
-  } catch (error) {
-    console.error(`[Benchmark Failure] Test failed: ${error.message}`);
-    throw error;
+async function call(path, options = {}) {
+  const response = await fetch(`${BASE}${path}`, {
+    ...options,
+    headers: { 'X-API-Key': process.env.STARTMESSAGING_API_KEY, ...options.headers },
+    signal: AbortSignal.timeout(10_000),
+  });
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    const error = new Error(body?.error?.code ?? `HTTP ${response.status}`);
+    throw Object.assign(error, { refused: response.status < 500 && response.status !== 409 });
   }
+  return body.data;
 }
 
-// Run the benchmark
-measureOtpLatency('+919876543210')
-  .catch(err => console.error(err));
+async function testOne({ label, phoneNumber }) {
+  const startedAt = new Date().toISOString();
+  const key = randomUUID(); // one key for every try, so a retry cannot send a second SMS
+  let sent;
+  for (let tries = 1; !sent; tries += 1) {
+    try {
+      sent = await call('/otp/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Idempotency-Key': key },
+        body: JSON.stringify({ phoneNumber }),
+      });
+    } catch (error) {
+      if (error.refused) return [startedAt, label, '', `not_sent:${error.message}`, ''];
+      // A timeout does not say whether the SMS went out, so the row stays in the count.
+      if (tries === 3) return [startedAt, label, '', 'unconfirmed', ''];
+      await sleep(3);
+    }
+  }
+  for (const wait of WAITS) {
+    await sleep(wait);
+    // A failed lookup says nothing about delivery: the next check asks again.
+    const message = await call(`/messages/${sent.messageId}`).catch(() => null);
+    if (message?.status === 'delivered') {
+      const seconds = (Date.parse(message.deliveredAt) - Date.parse(message.createdAt)) / 1000;
+      return [startedAt, label, sent.messageId, 'delivered', seconds.toFixed(1)];
+    }
+    if (message?.status === 'failed') return [startedAt, label, sent.messageId, 'failed', ''];
+  }
+  return [startedAt, label, sent.messageId, 'unconfirmed', ''];
+}
+
+// All phones start together, so every operator is measured in the same minute.
+const phones = JSON.parse(readFileSync(phonesFile, 'utf8'));
+const results = await Promise.all(phones.map(testOne));
+for (const row of results) {
+  appendFileSync(resultsFile, `${row.join(',')}\n`);
+  console.log(row.join('  '));
+}
 ```
 
-This script measures the round-trip latency of your SMS deliveries. Running this test regularly helps identify routing issues before they affect users.
+Two details matter. The polling schedule does not affect the measurement, because `deliveredAt` arrives in the response however late you ask; the fields are in the [SMS OTP API reference](/docs/sms/send-sms). And `phones.json` must hold only numbers you own: an OTP nobody asked for is a nuisance to whoever gets it.
 
-## Leveraging Direct Routing for Sub-5s Delivery
+A crontab line for three rounds a day, on a server whose clock is set to IST:
 
-Achieving fast otp delivery india speeds requires direct carrier connections. Aggregator chains introduce too much latency.
+```text
+0 10,15,20 * * * cd /opt/otp-speed && node --env-file=.env otp-speed-test.mjs phones.json results.csv
+```
 
-StartMessaging uses direct operator channels to bypass standard aggregator hops. By establishing active connections directly with telecom operator SMSCs (Jio, Airtel, Vi), the platform bypasses the queue congestion that affects promotional routes.
+The file passed `node --check` on Node.js 26.4.0 and ran on 25 December 2026 against a local stand-in for the API, with four phones scripted to deliver after 3 seconds, deliver after 31, fail, and never report. It was not run against the live API. It wrote these four lines (message ids shortened), which show that a failed and a silent message are both kept. A send that answered only after 12 seconds was retried with the same key, stayed in the count and sent one SMS:
 
-Transactional API messages are billed at a flat rate of exactly ₹0.25/OTP. With a minimum wallet top-up of ₹1,000, development teams can deploy fast OTP verification flows instantly.
+```text
+2026-12-25T10:12:49.659Z,sim-a,b354f880,delivered,3.0
+2026-12-25T10:12:49.674Z,sim-b,edc769e6,delivered,31.0
+2026-12-25T10:12:49.675Z,sim-c,e6a4fca1,failed,
+2026-12-25T10:12:49.675Z,sim-d,ab0d7147,unconfirmed,
+```
+
+Check the clock once by hand. The API reference does not say whether `deliveredAt` is the handset's own time or the time the operator's report was recorded, so for five sends watch the phone with a stopwatch and see how close the two are. If they differ by a steady second or two, the comparison between operators still holds.
+
+## How do you read the results?
+
+Read the share that arrived within a time limit, not the average and not one best time. A second script groups the file by SIM:
+
+```javascript
+// otp-speed-report.mjs
+// Usage: node otp-speed-report.mjs results.csv
+import { readFileSync } from 'node:fs';
+
+const LIMITS = [10, 30, 60]; // seconds
+const groups = new Map();
+
+for (const line of readFileSync(process.argv[2], 'utf8').split('\n').filter(Boolean)) {
+  const [, label, , result, seconds] = line.split(',');
+  if (result.startsWith('not_sent')) continue; // no SMS went out: fix the request instead
+  if (!groups.has(label)) groups.set(label, []);
+  // An OTP that never arrived counts as slower than any that did.
+  groups.get(label).push(result === 'delivered' ? Number(seconds) : Infinity);
+}
+
+for (const [label, times] of groups) {
+  times.sort((a, b) => a - b);
+  const median = times[Math.ceil(times.length / 2) - 1];
+  const within = LIMITS.map((s) => `${times.filter((t) => t <= s).length} in ${s}s`);
+  const arrived = times.filter(Number.isFinite);
+  console.log(
+    `${label}: ${times.length} sent, ${within.join(', ')}, ` +
+      `median ${Number.isFinite(median) ? `${median}s` : 'not delivered'}, ` +
+      `slowest ${arrived.length ? `${arrived.at(-1)}s` : 'none'}, ${times.length - arrived.length} not delivered`,
+  );
+}
+```
+
+This is its output on a file of 60 invented results, 30 for each of two SIMs. The figures are typed in to show the reading. They are not measurements of any operator or provider, ours included.
+
+```text
+sim-a: 30 sent, 26 in 10s, 28 in 30s, 29 in 60s, median 5s, slowest 41s, 1 not delivered
+sim-b: 30 sent, 20 in 10s, 26 in 30s, 27 in 60s, median 7.7s, slowest 62.7s, 2 not delivered
+```
+
+Read it in this order:
+
+1. **"In 30s" first.** A resend button usually unlocks after 30 to 60 seconds, so an OTP that misses 30 seconds is one the user is about to ask for again. SIM A made it 28 times in 30, SIM B 26.
+2. **"Not delivered" second.** It counts failures and messages still unconfirmed after 277 seconds, so look those ids up once more before you call them lost. One or two in 30 can be chance. If it repeats, it is a delivery problem and not a speed problem.
+3. **The median third.** It says what an ordinary login feels like.
+4. **Leave p95 for production.** With 30 sends, p95 is the second-slowest value, so one odd message moves it. From a few hundred real logins a day, p95 becomes useful.
+
+## When is one provider really faster than another?
+
+Trust the difference when one provider wins at least 21 of 30 paired rounds. A paired round sends one OTP through each provider to the same handset, a few seconds apart, and records which one took fewer seconds.
+
+The rule is coin arithmetic. If the two were equally fast, each round would be a coin toss, and a provider you named in advance would win 21 or more of 30 about 2% of the time. The chance that either one does is about 4%, and across four operators about 16% that at least one shows a false winner, so repeat the test before you switch. So 17 to 13 is not a result, and 24 to 6 is.
+
+- **Swap the order each round.** Send through provider A first in one round and provider B first in the next.
+- **Use each provider's own delivery times** and check both against the stopwatch, because each has its own clock.
+- **Count a missing OTP as a loss** for that provider, and drop a round only if both are missing.
+- **Keep operators apart.** A provider can win on one operator and lose on another, because its route into each is a separate choice; [direct and grey routes](/blog/direct-route-vs-grey-route-sms-india-otp-delivery) explains what sits behind that.
+
+If the test shows one operator well behind the others on the same provider, take the message ids to the [runbook for OTPs failing on Jio, Airtel or Vi](/blog/otp-failing-jio-airtel-vi).
+
+## What does the test not tell you?
+
+It tells you about a route on a good day, not about your users. Your test phones are switched on, in signal and in one city. Real users are in lifts, on roaming, on old SIMs and in towns you did not test. Expect production to look worse, and use production logs for the final word. Thirty single messages also say nothing about a burst: our own API allows 200 sends in 10 seconds, and how a route behaves under your peak is a separate test.
+
+The same caution applies to a speed printed on a vendor's page. Before you compare it with your result, ask:
+
+| Ask the vendor | Because |
+|---|---|
+| Is that a median, an average or a best case? | "Under 5 seconds" can be any of the three |
+| Which operators, and which month? | One operator's good week is not India |
+| When does the clock start and stop? | "Sent to the operator" is not "on the phone" |
+| Were undelivered messages counted? | Leaving them out improves every figure |
+| May I run my own 120 OTPs? | The answer you can check beats the one you cannot |
+
+We hold ourselves to the same list: this post gives no speed figure for StartMessaging, because the one that matters is yours. Speed is also only half of the comparison. [Calculating an OTP delivery rate](/blog/otp-delivery-rates-india) covers the other half, and [prices are in a separate comparison](/blog/otp-api-pricing-comparison-india).
 
 ## Frequently Asked Questions
 
-**Q: Is sub-3s OTP delivery realistic on BSNL?**
+**Q: Which operator has the fastest OTP delivery in India?**
 
-A: Yes, but it requires direct routing. If you use a standard aggregator gateway, routing messages to BSNL handsets during peak hours can take 15 to 30 seconds. By routing through StartMessaging's direct operator channels, BSNL messages deliver consistently under 5 seconds.
+A: We found no public, independent ranking. TRAI's [quality of service regulations of 2 August 2024](https://trai.gov.in/sites/default/files/2024-10/Regulation_02082024.pdf) (read on 25 December 2026) have operators report the share of SMS delivered inside their own network, not the seconds taken. Test one SIM per operator in the same minute and compare your own results.
 
-**Q: Does the time of day affect OTP speeds in India?**
+**Q: Is OTP delivery in under 5 seconds realistic in India?**
 
-A: Yes. Operator networks experience high congestion between 6:00 PM and 10:00 PM as consumer traffic peaks. During these hours, shared promotional routes suffer from queue delays, while direct transactional channels remain optimized to ensure delivery speeds.
+A: We know of no published figure from an operator or TRAI that says how often it happens. Ask for the share delivered within 5 seconds, over which operators and which month, and check it with 30 sends per operator. A claim with no share attached may describe only the best message.
 
-**Q: Can I request delivery status webhooks instead of polling?**
+**Q: Does the time of day affect OTP speed?**
 
-A: Not today. Delivery status is available through the messages endpoint: poll `GET /messages/:id` with the `messageId` returned by `/otp/send`, as in the script above, until `data.status` reaches `delivered` or `failed`.
+A: It can, and the only way to know for your route is to test in several slots. We found no hourly figures from TRAI or an operator. No rule holds an OTP back at night: TRAI's [commercial communication regulations](https://www.trai.gov.in/sites/default/files/2026-11/CR_10112026.pdf) (read on 25 December 2026) say transactional and service messages "shall not be blocked during any time band".
 
-**Q: Does custom DLT registration slow down delivery?**
+**Q: How many test OTPs do I need?**
 
-A: No. Once your PE-ID, sender header, and templates are approved and registered on the operators' DLT databases, the matching check is handled during carrier transit. The matching process takes milliseconds, meaning custom DLT configurations do not affect delivery speed.
+A: Thirty per operator is a sensible minimum for a yes or no answer, which is 120 for four operators. To compare two providers that are close, use more: at 30 rounds only a lopsided result, 21 wins or more, means anything. A single test SMS proves the integration works and says nothing about speed.
 
-Ready to resolve your delivery delays? Sign up for a developer account at [StartMessaging](https://app.startmessaging.com) and test our direct operator routes.
+---
+
+Put four SIMs in four phones, schedule the script and look at the file in ten days. To run it on our route, [create a StartMessaging account](https://app.startmessaging.com/register), finish the KYC and top up the wallet.

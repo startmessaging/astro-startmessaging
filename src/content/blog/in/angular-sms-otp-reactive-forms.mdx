@@ -1,653 +1,697 @@
 ---
-title: "How to Send SMS OTP in Angular Using Reactive Forms (2026 Guide)"
-description: "Build an Angular SMS OTP reactive forms integration step-by-step. Learn how to handle phone validation, resend cooldowns, and OTP verification in 2026."
+title: "How to Send SMS OTP in Angular Using Reactive Forms (2027 Guide)"
+description: "Angular SMS OTP with reactive forms on Angular 22: typed form groups, signals for state, a resend timer, one-time-code autofill and a backend holding the key."
 publishedAt: "2026-08-13"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: "tutorials"
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "angular sms otp reactive forms"
-  - "send otp angular 19"
+  - "send otp angular"
+  - "angular otp verification"
   - "angular reactive forms phone verification"
-  - "angular otp verification service"
-  - "angular resend otp cooldown timer"
-  - "startmessaging otp angular"
-  - "angular input masking otp code"
-  - "sms verification component angular"
+  - "angular otp input one-time-code"
+  - "angular resend otp timer"
+  - "angular signals http otp"
+  - "angular 22 otp login"
 relatedSlugs:
   - "send-otp-nodejs"
-  - "mobile-app-otp-backend-react-native-flutter"
+  - "send-otp-any-framework"
   - "otp-resend-cooldown-implementation"
   - "otp-dropoff-signup-conversion-india-fix-2026"
-image: "/blog/images/angular-sms-otp-reactive-forms.webp"
 featured: false
+summary: "An Angular 22 phone login needs two typed reactive forms, signals for everything else the template shows, and a backend between the browser and the OTP API. The backend holds the API key and the request id, sends with one idempotency key and maps each error code. All of it was built, tested and run in Chrome."
 ---
 
-Divya, a senior frontend engineer at a Pune-based enterprise [fintech](/blog/otp-fintech-india) platform, was refactoring her team’s merchant onboarding portal to Angular 19. Her team had initially constructed the phone authentication interface using simple template-driven forms. However, QA testing quickly exposed severe edge-case bugs: users were double-submitting verification requests during minor network latency, invalid 9-digit Indian mobile numbers were bypassing basic input checks, and the resend button remained active during active cooling windows. When Divya converted the flow to **angular sms otp reactive forms**, she used RxJS observables, explicit `FormGroup` validation rules, and structured HTTP service pipelines to turn a fragile template into a battle-tested, type-safe authentication state machine.
+To add SMS OTP to an Angular app with reactive forms, build two typed form groups (a 10-digit phone number and a 6-digit code), keep the rest of the view state in signals, and post both forms to your own backend. That backend holds the API key and calls `POST /otp/send` and `POST /otp/verify`. The browser never sees the key or the request id.
 
-For enterprise software teams standardizing on Angular, building robust OTP verification screens requires more than binding an input field to a string variable. You need strict client-side validation for 10-digit Indian phone numbers (`+91`), automated resend cooldown timers, disable-on-submit button states, and clean error handling for rate-limited API calls. This step-by-step tutorial walks through building a production-ready Angular SMS OTP component using Reactive Forms and the [StartMessaging OTP API](/otp-api).
+This Angular SMS OTP reactive forms tutorial ends with a phone-login component on Angular 22.3 and an Express 5 backend on the StartMessaging [OTP API](/otp-api): validation, a resend timer the server enforces, `autocomplete="one-time-code"` and a message for every failure. Allow about an hour once you have an API key. Every code block is a file from a project that was built, tested and run in Chrome; the check section says exactly how.
 
----
+## Setup: Angular 22, a backend and an API key
 
-## Architecture of a Reactive Forms OTP Flow
+You need a current Angular workspace, a small server you control and a StartMessaging API key that stays on that server.
 
-Before writing code, examine how data and validation states flow between your Angular component, Reactive Form controls, your backend, and the StartMessaging API.
+- **Node.js 22.22.3 or newer.** Angular 22 runs on Node.js `^22.22.3`, `^24.15.0` or `^26.0.0`, with TypeScript 6.0, per angular.dev's [version compatibility](https://angular.dev/reference/versions) table (read on 24 December 2026). Our run used Node.js 26.4.0.
+- **Angular 22.** It is the actively supported major version, released on 3 June 2026; 21 is in long-term support and 20 and older are unsupported, per angular.dev's releases page. `@angular/core` 22.3.4 was the latest on npm on 24 December 2026. No global install is needed, because `npx` runs the CLI.
+- **A StartMessaging account** with mobile verification and KYC finished (KYC is usually approved in 1 to 2 business days; until then a send answers `403 FORBIDDEN`) and some wallet balance. An OTP costs ₹0.25, charged when the operator confirms delivery.
+- **An API key** from the dashboard. It starts with `sm_live_` and belongs in the backend's environment, never in the Angular bundle: anyone who can read it can spend your wallet.
 
-```
-┌───────────────────────────────────────────────────────────────────────────────────┐
-│                        Angular Reactive OTP Architecture                          │
-├───────────────────────────────────────────────────────────────────────────────────┤
-│ [User Types Phone Number] ──> [FormControl: Validators.pattern(/^[6-9]\d{9}$/)]    │
-│                                           │ (Valid 10-Digit Indian Mobile)         │
-│                                           ▼                                       │
-│ [Click 'Send OTP'] ─────────> [OtpService: POST /api/otp/send]                     │
-│                                           │ (Stores otpRequestId, 60s timer)      │
-│                                           ▼                                       │
-│ [UI Switches to OTP State] ─> [FormControl: Validators.pattern(/^\d{6}$/)]        │
-│                                           │ (User Enters 6-Digit Code)            │
-│                                           ▼                                       │
-│ [Click 'Verify OTP'] ───────> [OtpService: POST /api/otp/verify]                  │
-│                                           │                                       │
-│                     ┌─────────────────────┴─────────────────────┐                 │
-│                     ▼                                           ▼                 │
-│            [Status 200: Success]                       [Status 400: Retry]        │
-│            (Navigate to Dashboard)                     (Display Error Message)    │
-└───────────────────────────────────────────────────────────────────────────────────┘
-```
-
-### Key Technical Advantages of Reactive Forms for OTPs
-
-1. **Synchronous Validation Guarantees:** Reactive forms allow you to enforce regex checks (e.g., verifying that Indian mobile numbers begin with `6`, `7`, `8`, or `9`) synchronously before firing expensive API requests.
-2. **Immutable Form State:** Reactive form controls expose explicit `status`, `valueChanges`, and `disabled` states, making it simple to prevent double-submits while an HTTP request is in-flight.
-3. **RxJS Operator Integration:** You can cleanly map timer countdowns, handle API retries, and manage component unmount cleanup using RxJS operators like `switchMap`, `timer`, and `takeUntilDestroyed`.
-
----
-
-## Prerequisites
-
-Before starting this tutorial, ensure your development environment includes:
-
-*   **[Node.js](/blog/send-otp-nodejs) 18+** installed on your workstation.
-*   **Angular 17+ or 19** CLI (`npm install -g @angular/cli`).
-*   **A StartMessaging Account:** [Sign up for free](https://app.startmessaging.com/register) to get API access.
-*   **A StartMessaging API Key:** Generated from the [API Keys dashboard](https://app.startmessaging.com/api-keys) (starts with `sm_live_`). It lives on your backend only.
-*   **A small backend** (Node.js, [Next.js](/blog/send-otp-nextjs-app-router) API route, Lambda, etc.) to hold the API key and call StartMessaging.
-
----
-
-## Step 1: Create a Feature Module or Standalone Component
-
-Modern Angular applications leverage standalone components for lightweight dependency trees. Create a new Angular workspace or generate a standalone component in your existing project:
+Create the project and its two building blocks:
 
 ```bash
-ng g component components/phone-otp-login --standalone
+npx @angular/cli@22 new otp-login --defaults --ssr=false --style=css --ai-config=none
+cd otp-login
+npx ng generate component phone-otp-login
+npx ng generate service otp
 ```
 
-Ensure your Angular application imports `ReactiveFormsModule` and `provideHttpClient()` in `app.config.ts` (or `main.ts`):
+The CLI writes `src/app/phone-otp-login/phone-otp-login.ts` (with `.html` and `.css` beside it) and `src/app/otp.ts`. File names no longer carry a `.component` or `.service` suffix.
 
-```typescript
-// src/app/app.config.ts
-import { ApplicationConfig, provideZoneChangeDetection } from '@angular/core';
-import { provideRouter } from '@angular/router';
-import { provideHttpClient } from '@angular/common/http';
+Each part has one job:
 
-export const appConfig: ApplicationConfig = {
-  providers: [
-    provideZoneChangeDetection({ eventCoalescing: true }),
-    provideHttpClient(),
-  ],
-};
-```
+| Part | What it does | What it never sees |
+|---|---|---|
+| Angular component | Validates the two inputs, shows state, posts to your backend | The API key and the `requestId` |
+| Your backend | Holds the key, sends and verifies, keeps `requestId` against a cookie session, enforces the resend timer | The code as generated: the API never returns it. The backend only forwards what the user typed and stores no code |
+| StartMessaging API | Generates the 6-digit code, texts it, checks it (5 minutes, 3 tries, single use) | Your users' sessions |
 
----
+Three defaults in current Angular change how this tutorial is written, compared with one from the Angular 17 to 19 era:
 
-## Step 2: Add a Backend Endpoint and Build the `OtpService`
+1. **No ZoneJS, and OnPush by default.** angular.dev's [zoneless guide](https://angular.dev/guide/zoneless) says "Zoneless is the default in Angular v21+", and the `ChangeDetectionStrategy` reference for 22 says "OnPush is enabled by default". A plain class field changed inside an HTTP callback no longer repaints the template. We tested it: a field set to `done` in the callback left the screen on `loading`, while a signal set in the same place repainted it. So every piece of state the template reads is a signal here.
+2. **`HttpClient` needs no setup.** The HttpClient guide says it "is available for injection by default in Angular v21 and later" and uses the `fetch` API by default. Add `provideHttpClient()` only when you need interceptors.
+3. **New syntax.** Generated services use `@Service()`, the shorthand for an injectable provided in root, and templates use `@if` and `@switch` blocks in place of `*ngIf`.
 
-Your `sm_live_` API key must never ship in the Angular bundle. Instead, the browser talks to two small endpoints on your own backend, and the backend calls StartMessaging's `POST /otp/send` and `POST /otp/verify`. The backend also generates the OTP code itself and passes it in `variables.otp`.
+Angular also has a newer Signal Forms library. Its own overview says that for an existing application that uses reactive forms, "reactive forms remain a solid choice", and they are what this tutorial uses.
 
-Here is a minimal Node.js (Express) gateway:
+## Step 1: build the backend that holds the API key
 
-```typescript
-// server/otp-routes.ts (Node.js 18+, Express)
+At the end of this step two routes exist on your server: `/api/otp/send` takes a 10-digit number, and `/api/otp/verify` takes the code the user typed. Create a `server` folder inside the project, run `npm init -y`, `npm pkg set type=module` and `npm install express` in it (5.3.0 in our run), then add this file.
+
+```javascript
+// server/server.mjs: Node.js 22 or newer, Express 5. The API key lives here and nowhere else.
 import express from 'express';
-import crypto from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 
-const router = express.Router();
-const BASE_URL = 'https://api.startmessaging.com';
-const API_KEY = process.env.STARTMESSAGING_API_KEY!; // sm_live_...
+// The override lets tests point this server at a local stand-in for the API.
+const API = process.env.STARTMESSAGING_BASE_URL ?? 'https://api.startmessaging.com';
+const API_KEY = process.env.STARTMESSAGING_API_KEY;
+if (!API_KEY) throw new Error('STARTMESSAGING_API_KEY is not set');
 
-router.post('/api/otp/send', async (req, res) => {
-  const { phoneNumber } = req.body; // E.164, e.g. "+919876543210"
-  const otp = crypto.randomInt(100000, 1000000).toString(); // 6-digit code
+const COOLDOWN_MS = 60_000;
+// Both maps live in this one process. Use Redis when you run more than one instance.
+const pending = new Map(); // session id -> { requestId, phoneNumber }
+const lastSentAt = new Map(); // phone number -> time of the last send
 
-  const response = await fetch(`${BASE_URL}/otp/send`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY },
-    body: JSON.stringify({
-      phoneNumber,
-      variables: { otp, appName: 'YourApp' },
-    }),
-  });
-  const result = await response.json();
-  if (!response.ok) {
-    return res.status(response.status).json({ message: result.message || 'Failed to send OTP' });
+class ApiError extends Error {
+  constructor(status, body, retryAfter) {
+    super(body?.error?.code ?? `HTTP ${status}`);
+    this.status = status;
+    this.code = body?.error?.code ?? 'UNKNOWN'; // branch on the code, never on the message
+    this.details = body?.error?.details ?? {};
+    this.retryAfter = retryAfter; // seconds, from the Retry-After header of a 429
   }
+}
 
-  // 201: { data: { otpRequestId, messageId, status: "queued" } }
-  res.json({ otpRequestId: result.data.otpRequestId });
+async function callApi(path, body, extraHeaders = {}) {
+  const res = await fetch(`${API}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY, ...extraHeaders },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok) throw new ApiError(res.status, json, Number(res.headers.get('retry-after')) || undefined);
+  return json.data;
+}
+
+// One idempotency key per OTP, reused on the retry: a timeout can never text the user twice.
+async function sendOtp(phoneNumber, key) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      // No `variables` in the body: the platform generates the 6-digit code.
+      return await callApi('/otp/send', { phoneNumber }, { 'X-Idempotency-Key': key });
+    } catch (err) {
+      const retryable = !(err instanceof ApiError) || err.status >= 500 || err.code === 'IDEMPOTENCY_IN_PROGRESS';
+      if (attempt >= 1 || !retryable) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+    }
+  }
+}
+
+const readSession = (req) => /(?:^|;\s*)otp_sid=([0-9a-f-]{36})/.exec(req.headers.cookie ?? '')?.[1];
+
+const app = express();
+app.use(express.json());
+
+app.post('/api/otp/send', async (req, res) => {
+  const phone = String(req.body?.phone ?? '');
+  if (!/^[6-9]\d{9}$/.test(phone)) return res.status(400).json({ error: 'INVALID_PHONE' });
+  const phoneNumber = `+91${phone}`;
+
+  const wait = COOLDOWN_MS - (Date.now() - (lastSentAt.get(phoneNumber) ?? 0));
+  if (wait > 0) {
+    return res.status(429).json({ error: 'COOLDOWN', retryAfterSeconds: Math.ceil(wait / 1000) });
+  }
+  lastSentAt.set(phoneNumber, Date.now()); // claim the slot before the await, against a double tap
+
+  // The app keeps `attempt` until a send works, so a press after a reload repeats the same send.
+  const attempt = /^[0-9a-f-]{36}$/.test(req.body?.attempt) ? req.body.attempt : randomUUID();
+
+  try {
+    let sent = await sendOtp(phoneNumber, `${attempt}:${phoneNumber}`);
+    // An old attempt can replay a code that has expired since.
+    if (Date.parse(sent.expiresAt) < Date.now()) sent = await sendOtp(phoneNumber, randomUUID());
+    const { requestId, expiresAt } = sent;
+    const sid = readSession(req) ?? randomUUID();
+    pending.set(sid, { requestId, phoneNumber }); // the request id stays on the server
+    res.cookie('otp_sid', sid, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: process.env.NODE_ENV === 'production',
+      maxAge: 15 * 60_000,
+    });
+    return res.json({ resendAfterSeconds: COOLDOWN_MS / 1000, expiresAt });
+  } catch (err) {
+    const code = err instanceof ApiError ? err.code : 'NETWORK';
+    if (code === 'RATE_LIMIT_EXCEEDED' && err.status === 400) {
+      // The API's own cap: 3 OTPs to one number in 5 minutes. It answers 400, not 429.
+      return res.status(429).json({ error: 'TOO_MANY_OTPS' });
+    }
+    lastSentAt.delete(phoneNumber); // nothing was sent: free the slot
+    if (code === 'VALIDATION_ERROR') return res.status(400).json({ error: 'INVALID_PHONE' });
+    if (err.status === 429) {
+      // More than 200 requests in 10 seconds: about this service, not this user.
+      return res.status(503).json({ error: 'BUSY_TRY_AGAIN', retryAfterSeconds: err.retryAfter ?? 10 });
+    }
+    // INSUFFICIENT_BALANCE, UNAUTHORIZED, FORBIDDEN, OTP_SEND_FAILED, a timeout: log it, do not blame the user.
+    console.error('OTP send failed', code);
+    return res.status(503).json({ error: 'OTP_UNAVAILABLE' });
+  }
 });
 
-router.post('/api/otp/verify', async (req, res) => {
-  const { otpRequestId, otpCode } = req.body;
+app.post('/api/otp/verify', async (req, res) => {
+  const sid = readSession(req);
+  const login = sid ? pending.get(sid) : undefined;
+  if (!login) return res.status(400).json({ error: 'NO_PENDING_LOGIN' });
 
-  const response = await fetch(`${BASE_URL}/otp/verify`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY },
-    body: JSON.stringify({ requestId: otpRequestId, otpCode }),
-  });
-  const result = await response.json();
-  if (!response.ok || !result.data?.verified) {
-    return res.status(400).json({ message: result.message || 'Invalid or expired OTP code.' });
+  const otpCode = String(req.body?.code ?? '');
+  if (!/^\d{6}$/.test(otpCode)) return res.status(400).json({ error: 'INVALID_INPUT' });
+
+  try {
+    const { verified, phoneNumber } = await callApi('/otp/verify', { requestId: login.requestId, otpCode });
+    if (verified !== true || phoneNumber !== login.phoneNumber) {
+      return res.status(400).json({ error: 'OTP_INVALID' });
+    }
+    pending.delete(sid);
+    // The number is proven. Create your real session here.
+    return res.json({ verified: true });
+  } catch (err) {
+    const code = err instanceof ApiError ? err.code : 'NETWORK';
+    switch (code) {
+      case 'OTP_INVALID': // wrong code: the user may try again
+        return res.status(400).json({ error: code, attemptsLeft: err.details.attemptsLeft });
+      case 'OTP_ATTEMPTS_EXCEEDED': // all 3 tries used
+      case 'OTP_EXPIRED': // more than 5 minutes old
+      case 'OTP_ALREADY_VERIFIED': // single use
+        return res.status(err.status).json({ error: code }); // each of these needs a new OTP
+      default:
+        console.error('OTP verify failed', code);
+        return res.status(503).json({ error: 'OTP_UNAVAILABLE' });
+    }
   }
-
-  // Create the user session here
-  res.json({ verified: true });
 });
 
-export default router;
+const port = Number(process.env.PORT ?? 3001);
+app.listen(port, () => console.log(`OTP backend on http://localhost:${port}`));
 ```
 
-Now generate the Angular service:
+Put the key in `server/.env` as `STARTMESSAGING_API_KEY=sm_live_your_api_key_here`, keep that file out of git and start the server with `node --env-file=.env server.mjs`. Five decisions in it matter:
 
-```bash
-ng g service services/otp
-```
+1. **The request id never leaves the server.** The send response from the API carries `data.requestId`; the route stores it against an `httpOnly` cookie and returns only the resend time. The verify route reads the id from that session, so a browser cannot submit a code against someone else's request.
+2. **One idempotency key per OTP.** The Angular app makes it, as `attempt` in step 2, and keeps it until a send works. So the retry here, a press after a page reload and a press after a lost answer all return the first response instead of texting a second code. After a reload the timer still answers `COOLDOWN` first; once it runs out, the press opens the code step and the code already on the phone works. The number is in the key because the API refuses one key for two numbers.
+3. **No `variables` in the body.** That is what makes the platform generate the code. Nothing on your side creates, stores or compares it.
+4. **Two limits share one error code.** A fourth OTP to one number inside 5 minutes answers HTTP `400` with `RATE_LIMIT_EXCEEDED`; more than 200 requests in 10 seconds answers `429` with the same code. The first is about this user, the second about your whole service, so the route checks the status as well.
+5. **The verified number is compared.** The verify response includes `data.phoneNumber`, and the route checks it against the number this session asked for before it says yes.
 
-Paste the following TypeScript implementation into `src/app/services/otp.service.ts`. It only talks to your backend:
+The error codes, statuses and limits come from the [SMS OTP API reference](/docs/sms/send-sms). Express is only an example: the same two routes are written out in our [Node.js](/blog/send-otp-nodejs) tutorial with a fuller error map, for [ASP.NET Core](/blog/send-otp-dotnet-csharp), for [Spring Boot](/blog/send-otp-java-spring-boot) and for [NestJS](/blog/send-otp-nestjs), and they fit a [Next.js](/blog/send-otp-nextjs-app-router) route handler or a [Lambda](/blog/send-otp-any-framework#aws-lambda) function equally well.
+
+## Step 2: call your backend from an Angular service
+
+The service is the only place in the Angular app that knows a URL. It returns `HttpClient` observables, keeps the `attempt` id in `sessionStorage`, where a reload does not lose it, and leaves error handling to the component.
 
 ```typescript
-// src/app/services/otp.service.ts
-import { Injectable, inject } from '@angular/core';
+// src/app/otp.ts
 import { HttpClient } from '@angular/common/http';
-import { Observable, catchError, throwError } from 'rxjs';
+import { Service, inject } from '@angular/core';
+import { Observable, tap } from 'rxjs';
 
-export interface SendOtpResponse {
-  otpRequestId: string;
+export interface SendResult {
+  resendAfterSeconds: number;
+  expiresAt: string;
 }
 
-export interface VerifyOtpResponse {
-  verified: boolean;
+/** The body of an error response from the backend. */
+export interface OtpError {
+  error: string;
+  attemptsLeft?: number;
+  retryAfterSeconds?: number;
 }
 
-@Injectable({
-  providedIn: 'root',
-})
-export class OtpService {
-  private http = inject(HttpClient);
-  // Your own backend, not api.startmessaging.com. No API key in the browser.
-  private baseUrl = '/api/otp';
+@Service()
+export class Otp {
+  private readonly http = inject(HttpClient);
 
-  /**
-   * Asks your backend to send an SMS OTP to the target phone number
-   */
-  sendOtp(phoneNumber: string): Observable<SendOtpResponse> {
-    // Format to E.164 if missing country code
-    const formattedPhone = phoneNumber.startsWith('+') ? phoneNumber : `+91${phoneNumber}`;
-
-    return this.http.post<SendOtpResponse>(
-      `${this.baseUrl}/send`,
-      { phoneNumber: formattedPhone }
-    ).pipe(
-      catchError((error) => {
-        const errorMsg = error.error?.message || 'Failed to send OTP. Please try again.';
-        return throwError(() => new Error(errorMsg));
-      })
-    );
+  /** `phone` is the 10-digit number. The backend adds +91 and keeps the request id. */
+  send(phone: string): Observable<SendResult> {
+    // Kept until a send works, so a press after a reload repeats the same send.
+    const attempt = sessionStorage.getItem('otp_attempt') ?? crypto.randomUUID();
+    sessionStorage.setItem('otp_attempt', attempt);
+    return this.http
+      .post<SendResult>('/api/otp/send', { phone, attempt }, { timeout: 25_000 })
+      .pipe(tap(() => sessionStorage.removeItem('otp_attempt')));
   }
 
-  /**
-   * Verifies the 6-digit user code against the active otpRequestId
-   */
-  verifyOtp(otpRequestId: string, otpCode: string): Observable<VerifyOtpResponse> {
-    return this.http.post<VerifyOtpResponse>(
-      `${this.baseUrl}/verify`,
-      { otpRequestId, otpCode }
-    ).pipe(
-      catchError((error) => {
-        const errorMsg = error.error?.message || 'Invalid or expired OTP code.';
-        return throwError(() => new Error(errorMsg));
-      })
-    );
+  verify(code: string): Observable<{ verified: true }> {
+    return this.http.post<{ verified: true }>('/api/otp/verify', { code }, { timeout: 15_000 });
   }
 }
 ```
 
----
+The URLs are relative, so in production the Angular app and the backend should sit behind one origin. On your own machine, tell `ng serve` to forward `/api` to the backend. Create `src/proxy.conf.json`:
 
-## Step 3: Implement Component Logic with Reactive Forms
+```json
+{
+  "/api/**": {
+    "target": "http://localhost:3001",
+    "secure": false
+  }
+}
+```
 
-Now open your standalone component `src/app/components/phone-otp-login/phone-otp-login.component.ts`. We will construct two form groups: `phoneForm` and `otpForm`.
+Then point the `serve` target in `angular.json` at it:
 
-We also incorporate an RxJS resend timer (`60 seconds`) to enforce cooling periods between verification attempts.
+```json
+"serve": {
+  "builder": "@angular/build:dev-server",
+  "options": {
+    "proxyConfig": "src/proxy.conf.json"
+  }
+}
+```
+
+With the proxy the browser talks to one origin, `localhost:4200`, so the session cookie from step 1 comes back on the verify call without any CORS or credentials settings. The two `timeout` values are in milliseconds. The send timeout is longer because the backend may retry once before it answers.
+
+## Step 3: build the reactive forms and the signals
+
+The component uses reactive forms for the two inputs and signals for everything else the template shows: the current step, the busy flag, the message, the seconds left and whether the code is spent.
 
 ```typescript
-// src/app/components/phone-otp-login/phone-otp-login.component.ts
-import { Component, OnInit, OnDestroy, inject } from '@angular/core';
-import { CommonModule } from '@angular/common';
-import { ReactiveFormsModule, FormBuilder, FormGroup, Validators } from '@angular/forms';
-import { OtpService } from '../../services/otp.service';
-import { Subscription, timer } from 'rxjs';
-import { takeWhile } from 'rxjs/operators';
+// src/app/phone-otp-login/phone-otp-login.ts
+import { HttpErrorResponse } from '@angular/common/http';
+import { Component, DestroyRef, inject, signal } from '@angular/core';
+import { takeUntilDestroyed, toSignal } from '@angular/core/rxjs-interop';
+import { AbstractControl, FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
+import { Subscription, map, takeWhile, timer } from 'rxjs';
+import { Otp, OtpError } from '../otp';
 
-export type StepState = 'PHONE_INPUT' | 'OTP_INPUT' | 'VERIFIED';
+type Step = 'phone' | 'code' | 'done';
+
+const MESSAGES: Record<string, string> = {
+  INVALID_PHONE: 'Enter a valid 10-digit Indian mobile number.',
+  INVALID_INPUT: 'Enter the 6-digit code from the SMS.',
+  TOO_MANY_OTPS: 'Too many codes were requested for this number. Try again in a few minutes.',
+  OTP_ATTEMPTS_EXCEEDED: 'Too many wrong tries. Request a new code.',
+  OTP_EXPIRED: 'This code has expired. Request a new code.',
+  OTP_ALREADY_VERIFIED: 'This code was already used. Request a new code.',
+  NO_PENDING_LOGIN: 'Your session ran out. Enter your number again.',
+};
+// After these, the current code is dead and only a new one will do.
+const CODE_IS_SPENT = ['OTP_ATTEMPTS_EXCEEDED', 'OTP_EXPIRED', 'OTP_ALREADY_VERIFIED'];
+
+/** The ten digits, or null. Only spaces, dashes, dots and brackets are removed. The + stays. */
+function tenDigits(typed: string): string | null {
+  return /^(?:\+91|91|0)?([6-9]\d{9})$/.exec(typed.replace(/[\s().-]/g, ''))?.[1] ?? null;
+}
+
+function indianMobile(control: AbstractControl<string>) {
+  return tenDigits(control.value) ? null : { indianMobile: true };
+}
+
+/** Reactive-forms state is not a signal. This mirrors what the template reads into one. */
+function controlState(control: AbstractControl) {
+  const read = () => ({ invalid: control.invalid, showError: control.invalid && control.touched });
+  return toSignal(control.events.pipe(map(read)), { initialValue: read() });
+}
 
 @Component({
+  imports: [ReactiveFormsModule],
   selector: 'app-phone-otp-login',
-  standalone: true,
-  imports: [CommonModule, ReactiveFormsModule],
-  templateUrl: './phone-otp-login.component.html',
-  styleUrls: ['./phone-otp-login.component.css'],
+  styleUrl: './phone-otp-login.css',
+  templateUrl: './phone-otp-login.html',
 })
-export class PhoneOtpLoginComponent implements OnInit, OnDestroy {
-  private fb = inject(FormBuilder);
-  private otpService = inject(OtpService);
+export class PhoneOtpLogin {
+  private readonly otp = inject(Otp);
+  private readonly destroyRef = inject(DestroyRef);
+  private readonly fb = inject(FormBuilder).nonNullable;
 
-  step: StepState = 'PHONE_INPUT';
-  isLoading = false;
-  errorMessage = '';
-  successMessage = '';
-  
-  otpRequestId = '';
-  cooldownSeconds = 0;
-  private timerSub?: Subscription;
-
-  // Form Group 1: Phone Input (Validates 10-digit Indian Mobile Numbers starting with 6-9)
-  phoneForm: FormGroup = this.fb.group({
-    phone: ['', [Validators.required, Validators.pattern(/^[6-9]\d{9}$/)]],
+  // Reactive forms own the two inputs and their validation.
+  readonly phoneForm = this.fb.group({
+    phone: ['', indianMobile],
   });
-
-  // Form Group 2: 6-Digit OTP Code Input
-  otpForm: FormGroup = this.fb.group({
+  readonly codeForm = this.fb.group({
     code: ['', [Validators.required, Validators.pattern(/^\d{6}$/)]],
   });
+  readonly phone = controlState(this.phoneForm.controls.phone);
+  readonly code = controlState(this.codeForm.controls.code);
 
-  ngOnInit(): void {}
+  // Signals own everything else the template shows.
+  readonly step = signal<Step>('phone');
+  readonly busy = signal(false);
+  readonly message = signal('');
+  readonly secondsLeft = signal(0);
+  readonly codeSpent = signal(false);
 
-  ngOnDestroy(): void {
-    this.stopCooldownTimer();
-  }
+  private countdown?: Subscription;
 
-  // Getters for template validation checks
-  get phoneControl() {
-    return this.phoneForm.get('phone');
-  }
-
-  get codeControl() {
-    return this.otpForm.get('code');
-  }
-
-  /**
-   * Step 1: Send OTP handler
-   */
-  onSendOtp(): void {
-    if (this.phoneForm.invalid) {
+  sendCode(): void {
+    if (this.busy()) return; // a second tap while the first request is in flight
+    const phone = tenDigits(this.phoneForm.controls.phone.value);
+    if (!phone) {
       this.phoneForm.markAllAsTouched();
       return;
     }
-
-    this.isLoading = true;
-    this.errorMessage = '';
-    const rawPhone = this.phoneControl?.value;
-
-    this.otpService.sendOtp(rawPhone).subscribe({
-      next: (res) => {
-        this.isLoading = false;
-        this.otpRequestId = res.otpRequestId;
-        this.step = 'OTP_INPUT';
-        this.successMessage = `OTP sent successfully to +91 ${rawPhone}`;
-        this.startCooldownTimer(60);
-      },
-      error: (err) => {
-        this.isLoading = false;
-        this.errorMessage = err.message;
-      },
-    });
-  }
-
-  /**
-   * Step 2: Verify OTP handler
-   */
-  onVerifyOtp(): void {
-    if (this.otpForm.invalid || !this.otpRequestId) {
-      this.otpForm.markAllAsTouched();
-      return;
-    }
-
-    this.isLoading = true;
-    this.errorMessage = '';
-    const code = this.codeControl?.value;
-
-    this.otpService.verifyOtp(this.otpRequestId, code).subscribe({
-      next: (res) => {
-        this.isLoading = false;
-        this.step = 'VERIFIED';
-        this.successMessage = 'Phone number verified successfully!';
-      },
-      error: (err) => {
-        this.isLoading = false;
-        this.errorMessage = err.message;
-      },
-    });
-  }
-
-  /**
-   * Resend OTP Action
-   */
-  onResendOtp(): void {
-    if (this.cooldownSeconds > 0 || this.isLoading) return;
-    this.otpForm.reset();
-    this.onSendOtp();
-  }
-
-  /**
-   * Change Phone Number Action
-   */
-  onChangePhone(): void {
-    this.stopCooldownTimer();
-    this.step = 'PHONE_INPUT';
-    this.otpForm.reset();
-    this.errorMessage = '';
-    this.successMessage = '';
-  }
-
-  /**
-   * Starts RxJS 1-second countdown timer for resend button
-   */
-  private startCooldownTimer(seconds: number): void {
-    this.stopCooldownTimer();
-    this.cooldownSeconds = seconds;
-
-    this.timerSub = timer(0, 1000)
-      .pipe(takeWhile(() => this.cooldownSeconds > 0))
-      .subscribe(() => {
-        this.cooldownSeconds--;
+    this.busy.set(true);
+    this.message.set('');
+    this.otp
+      .send(phone)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (result) => {
+          this.busy.set(false);
+          this.codeForm.reset();
+          this.codeSpent.set(false);
+          this.step.set('code');
+          this.startCountdown(result.resendAfterSeconds);
+        },
+        error: (err: HttpErrorResponse) => this.fail(err),
       });
   }
 
-  private stopCooldownTimer(): void {
-    if (this.timerSub) {
-      this.timerSub.unsubscribe();
+  /** A pasted SMS gives up its one six-digit run. A paste with none or two changes nothing. */
+  pasteCode(event: ClipboardEvent): void {
+    event.preventDefault();
+    const runs = event.clipboardData?.getData('text').match(/(?<!\d)\d{6}(?!\d)/g) ?? [];
+    if (runs.length === 1) this.codeForm.controls.code.setValue(runs[0]);
+  }
+
+  verifyCode(): void {
+    if (this.busy() || this.codeSpent()) return;
+    if (this.codeForm.invalid) {
+      this.codeForm.markAllAsTouched();
+      return;
     }
+    this.busy.set(true);
+    this.message.set('');
+    this.otp
+      .verify(this.codeForm.controls.code.value)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: () => {
+          this.busy.set(false);
+          this.countdown?.unsubscribe();
+          this.step.set('done'); // in a real app: navigate to the signed-in area
+        },
+        error: (err: HttpErrorResponse) => {
+          this.codeForm.reset();
+          this.fail(err);
+        },
+      });
+  }
+
+  changeNumber(): void {
+    this.countdown?.unsubscribe();
+    this.secondsLeft.set(0);
+    this.message.set('');
+    this.step.set('phone');
+  }
+
+  private fail(err: HttpErrorResponse): void {
+    this.busy.set(false);
+    const body = (err.error ?? {}) as Partial<OtpError>;
+    const code = body.error ?? '';
+    const wait = body.retryAfterSeconds ?? 0;
+
+    if (code === 'OTP_INVALID' && body.attemptsLeft) {
+      const tries = body.attemptsLeft === 1 ? '1 try' : `${body.attemptsLeft} tries`;
+      this.message.set(`That code is not right. ${tries} left.`);
+    } else if (code === 'OTP_INVALID') {
+      this.codeSpent.set(body.attemptsLeft === 0);
+      this.message.set('That code is not right. Request a new code.');
+    } else if (code === 'COOLDOWN' || code === 'BUSY_TRY_AGAIN') {
+      this.message.set(`Please wait ${wait} seconds before asking for another code.`);
+      if (code === 'COOLDOWN') this.startCountdown(wait);
+    } else if (err.status === 0) {
+      this.message.set('Could not reach the server. Check your connection and try again.');
+    } else {
+      this.message.set(MESSAGES[code] ?? 'We could not send or check a code just now. Try again shortly.');
+    }
+
+    if (CODE_IS_SPENT.includes(code)) this.codeSpent.set(true);
+    if (code === 'NO_PENDING_LOGIN') this.step.set('phone');
+  }
+
+  /** Counts down to an absolute time, so a throttled background tab cannot drift. */
+  private startCountdown(seconds: number): void {
+    this.countdown?.unsubscribe();
+    const unlockAt = Date.now() + seconds * 1000;
+    this.secondsLeft.set(seconds); // set it now: Resend must not unlock before the first tick
+    this.countdown = timer(1000, 1000)
+      .pipe(
+        map(() => Math.max(0, Math.ceil((unlockAt - Date.now()) / 1000))),
+        takeWhile((left) => left > 0, true),
+        takeUntilDestroyed(this.destroyRef),
+      )
+      .subscribe((left) => this.secondsLeft.set(left));
   }
 }
 ```
 
----
+What each part is doing:
 
-## Step 4: Construct the Component HTML Template
+- **Typed, non-nullable forms.** `inject(FormBuilder).nonNullable` makes every control a `FormControl<string>` that resets to an empty string instead of `null`, so `controls.phone.value` needs no null check.
+- **Form state as a signal.** `controlState()` exists because of a line in the zoneless guide: reactive forms updates "do not automatically schedule component change detection", and a template that depends on them should "reflect the data through signals". It listens to the control's `events` stream, which reports value, status and touched changes, and converts it with `toSignal`.
+- **The busy guard.** `sendCode()` returns at once while a request is in flight, so a double tap makes one request. The server claims the resend slot before it calls the API, which covers a second tab.
+- **The countdown.** It counts down to an absolute time, so a background tab that the browser throttles shows the right number when it wakes. `takeUntilDestroyed(this.destroyRef)` stops it with the component; angular.dev says to pass a `DestroyRef` whenever the operator is called outside an injection context, as it is here.
+- **The timer is display only.** The 60 seconds are enforced by the backend. The button shows what the server will do.
 
-Open `src/app/components/phone-otp-login/phone-otp-login.component.html` and render the reactive forms with validation feedback:
+`fail()` turns each answer from the backend into one message and one change of state:
+
+| Backend answer | What the user sees | What the component does |
+|---|---|---|
+| `OTP_INVALID` with `attemptsLeft` of 2 or 1 | "That code is not right. 2 tries left." | Clears the input |
+| `OTP_INVALID` with `attemptsLeft` of 0 | "That code is not right. Request a new code." | Locks Verify |
+| `OTP_ATTEMPTS_EXCEEDED`, `OTP_EXPIRED`, `OTP_ALREADY_VERIFIED` | The matching line from `MESSAGES` | Locks Verify; Resend is the way on |
+| `COOLDOWN` | "Please wait 44 seconds before asking for another code." | Restarts the countdown from the server's number |
+| `TOO_MANY_OTPS` | "Too many codes were requested for this number." | Nothing else |
+| `NO_PENDING_LOGIN` | "Your session ran out. Enter your number again." | Goes back to the phone step |
+| No response, status `0` | "Could not reach the server." | Re-enables the button |
+
+The HttpClient guide says network and timeout errors "have a status code of 0", which is how the last row is detected.
+
+## Step 4: write the template with one-time-code autofill
+
+The template shows one of three blocks, chosen by the `step` signal, and every binding reads a signal.
 
 ```html
-<!-- src/app/components/phone-otp-login/phone-otp-login.component.html -->
-<div class="otp-card">
-  <h2>Mobile Authentication</h2>
-  <p class="subtitle">Fast & secure OTP login for Indian mobile numbers</p>
+<!-- src/app/phone-otp-login/phone-otp-login.html -->
+<section class="otp-card">
+  <h2>Sign in with your mobile number</h2>
 
-  <!-- Global Error Alert -->
-  <div *ngIf="errorMessage" class="alert alert-error">
-    {{ errorMessage }}
-  </div>
+  @if (message()) {
+    <p class="notice" role="alert">{{ message() }}</p>
+  }
 
-  <!-- Global Success Alert -->
-  <div *ngIf="successMessage" class="alert alert-success">
-    {{ successMessage }}
-  </div>
-
-  <!-- STEP 1: Phone Number Input Form -->
-  <form *ngIf="step === 'PHONE_INPUT'" [formGroup]="phoneForm" (ngSubmit)="onSendOtp()">
-    <div class="form-group">
-      <label for="phone">Enter 10-Digit Mobile Number</label>
-      <div class="input-prefix-group">
-        <span class="prefix">+91</span>
+  @switch (step()) {
+    @case ('phone') {
+      <form [formGroup]="phoneForm" (ngSubmit)="sendCode()" novalidate>
+        <label for="phone">Mobile number</label>
+        <div class="phone-row">
+          <span>+91</span>
+          <input
+            id="phone"
+            type="tel"
+            inputmode="numeric"
+            autocomplete="tel-national"
+            formControlName="phone"
+          />
+        </div>
+        @if (phone().showError) {
+          <p class="hint">Enter a 10-digit Indian mobile number that starts with 6, 7, 8 or 9.</p>
+        }
+        <button type="submit" [disabled]="busy()">{{ busy() ? 'Sending...' : 'Send code' }}</button>
+      </form>
+    }
+    @case ('code') {
+      <form [formGroup]="codeForm" (ngSubmit)="verifyCode()" novalidate>
+        <label for="code">6-digit code from the SMS</label>
         <input
-          id="phone"
-          type="tel"
-          formControlName="phone"
-          placeholder="9876543210"
-          maxlength="10"
-          [class.invalid]="phoneControl?.touched && phoneControl?.invalid"
+          id="code"
+          type="text"
+          inputmode="numeric"
+          autocomplete="one-time-code"
+          maxlength="6"
+          (paste)="pasteCode($event)"
+          formControlName="code"
         />
-      </div>
-      
-      <div *ngIf="phoneControl?.touched && phoneControl?.invalid" class="field-error">
-        <small *ngIf="phoneControl?.errors?.['required']">Mobile number is required.</small>
-        <small *ngIf="phoneControl?.errors?.['pattern']">Enter a valid 10-digit Indian mobile number (starts with 6-9).</small>
-      </div>
-    </div>
-
-    <button type="submit" [disabled]="phoneForm.invalid || isLoading" class="btn btn-primary">
-      <span *ngIf="!isLoading">Send Verification Code</span>
-      <span *ngIf="isLoading">Sending OTP...</span>
-    </button>
-  </form>
-
-  <!-- STEP 2: 6-Digit OTP Verification Form -->
-  <form *ngIf="step === 'OTP_INPUT'" [formGroup]="otpForm" (ngSubmit)="onVerifyOtp()">
-    <div class="form-group">
-      <label for="code">Enter 6-Digit OTP</label>
-      <input
-        id="code"
-        type="text"
-        formControlName="code"
-        placeholder="123456"
-        maxlength="6"
-        autocomplete="one-time-code"
-        [class.invalid]="codeControl?.touched && codeControl?.invalid"
-      />
-
-      <div *ngIf="codeControl?.touched && codeControl?.invalid" class="field-error">
-        <small *ngIf="codeControl?.errors?.['required']">Verification code is required.</small>
-        <small *ngIf="codeControl?.errors?.['pattern']">OTP must be exactly 6 digits.</small>
-      </div>
-    </div>
-
-    <button type="submit" [disabled]="otpForm.invalid || isLoading" class="btn btn-primary">
-      <span *ngIf="!isLoading">Verify & Continue</span>
-      <span *ngIf="isLoading">Verifying...</span>
-    </button>
-
-    <div class="action-row">
-      <button 
-        type="button" 
-        class="btn-link" 
-        [disabled]="cooldownSeconds > 0 || isLoading" 
-        (click)="onResendOtp()"
-      >
-        <span *ngIf="cooldownSeconds > 0">Resend OTP in {{ cooldownSeconds }}s</span>
-        <span *ngIf="cooldownSeconds === 0">Resend OTP</span>
-      </button>
-
-      <button type="button" class="btn-link text-muted" (click)="onChangePhone()">
-        Change Number
-      </button>
-    </div>
-  </form>
-
-  <!-- STEP 3: Verification Complete Screen -->
-  <div *ngIf="step === 'VERIFIED'" class="verified-box">
-    <div class="checkmark-icon">✓</div>
-    <h3>Authentication Successful</h3>
-    <p>Welcome back! Redirecting to your merchant dashboard...</p>
-  </div>
-</div>
+        @if (code().showError) {
+          <p class="hint">The code is 6 digits.</p>
+        }
+        <button type="submit" [disabled]="busy() || codeSpent()">
+          {{ busy() ? 'Checking...' : 'Verify' }}
+        </button>
+        <div class="actions">
+          <button type="button" class="link" [disabled]="secondsLeft() > 0 || busy()" (click)="sendCode()">
+            {{ secondsLeft() > 0 ? 'Resend in ' + secondsLeft() + 's' : 'Resend code' }}
+          </button>
+          <button type="button" class="link" (click)="changeNumber()">Change number</button>
+        </div>
+      </form>
+    }
+    @case ('done') {
+      <p class="done">Number verified.</p>
+    }
+  }
+</section>
 ```
 
----
+A few attributes carry more weight than they look:
 
-## Step 5: Add Component Styles
+- **`autocomplete="one-time-code"`.** MDN's [autocomplete reference](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Attributes/autocomplete) (read on 25 December 2026) defines the value as "A one-time password (OTP) for verifying user identity", most commonly "a code received via some out-of-channel mechanism, such as SMS". It tells the browser what the field is for. Safari on an iPhone can then offer a code from a recent SMS above the keyboard, and Chrome on Android has its own prompt for SMS codes. Neither vendor documents which message wordings qualify, so test on real phones.
+- **`type="text"` with `inputmode="numeric"`.** A `number` input would turn `012345` into `12345`, and one code in ten starts with a zero. The numeric input mode still brings up the digit keypad.
+- **No `maxlength` on the phone input.** A limit of ten cuts a pasted `919876543210` to `9198765432`, which passes the pattern, and the SMS goes to a stranger. `tenDigits()` reads the whole text instead and keeps the `+`, because `+65 8123 4567` without it is ten digits starting with 6 and passes as an Indian mobile. The backend cannot catch either one, since it only sees the changed number.
+- **`(paste)` on the code input.** `maxlength="6"` cuts a pasted SMS to its first six characters, and those can be part of a date or a phone number. `pasteCode()` takes the one run of exactly six digits.
+- **One input, not six boxes.** Autofill and paste deliver the whole code at once. If the design calls for six boxes, draw them over a single input.
+- **`role="alert"`** on the message, so a screen reader announces a wrong code.
 
-Add simple CSS in `phone-otp-login.component.css` for a clean interface:
+The WebOTP API is not an option here. It reads an SMS only when the last line names your site in the form `@your-domain #123456`, and every StartMessaging OTP is one fixed message that you cannot edit. Our guide to [OTP autofill](/blog/otp-autofill-android-ios-sms-retriever) compares each mechanism with that message.
+
+The styles are plain CSS:
 
 ```css
-/* src/app/components/phone-otp-login/phone-otp-login.component.css */
+/* src/app/phone-otp-login/phone-otp-login.css */
 .otp-card {
-  max-width: 420px;
-  margin: 40px auto;
-  padding: 32px;
-  background: #ffffff;
-  border-radius: 12px;
-  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08);
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  max-width: 22rem;
+  margin: 3rem auto;
+  padding: 1.5rem;
+  border: 1px solid #d4d4d8;
+  border-radius: 0.75rem;
+  font-family: system-ui, sans-serif;
 }
-
-.subtitle {
-  color: #666;
-  font-size: 0.9rem;
-  margin-bottom: 24px;
+label,
+input,
+button[type='submit'] {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
 }
-
-.input-prefix-group {
-  display: flex;
-  align-items: center;
-  border: 1px solid #ccc;
-  border-radius: 6px;
-  overflow: hidden;
-}
-
-.prefix {
-  background: #f3f4f6;
-  padding: 10px 14px;
-  font-weight: 600;
-  color: #374151;
-  border-right: 1px solid #ccc;
-}
-
 input {
-  width: 100%;
-  padding: 10px 14px;
-  border: none;
-  font-size: 1rem;
-  outline: none;
+  margin: 0.25rem 0 0.75rem;
+  padding: 0.6rem;
+  font-size: 1.1rem;
 }
-
-input.invalid {
-  background-color: #fff5f5;
+.phone-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
 }
-
-.field-error {
-  color: #dc2626;
-  margin-top: 6px;
-}
-
-.btn {
-  width: 100%;
-  padding: 12px;
-  border-radius: 6px;
-  border: none;
+button[type='submit'] {
+  padding: 0.7rem;
   font-weight: 600;
-  cursor: pointer;
-  margin-top: 16px;
 }
-
-.btn-primary {
-  background: #0284c7;
-  color: #fff;
-}
-
-.btn-primary:disabled {
-  background: #94a3b8;
-  cursor: not-allowed;
-}
-
-.action-row {
+.actions {
   display: flex;
   justify-content: space-between;
-  margin-top: 16px;
+  margin-top: 0.75rem;
 }
-
-.btn-link {
+.link {
+  border: 0;
   background: none;
-  border: none;
-  color: #0284c7;
+  color: #0369a1;
   cursor: pointer;
-  font-size: 0.85rem;
 }
-
-.btn-link:disabled {
-  color: #94a3b8;
-  cursor: not-allowed;
+.link:disabled {
+  color: #71717a;
+  cursor: default;
 }
-
-.alert {
-  padding: 10px 14px;
-  border-radius: 6px;
-  margin-bottom: 16px;
-  font-size: 0.88rem;
-}
-
-.alert-error {
-  background: #fef2f2;
-  color: #991b1b;
-  border: 1px solid #fecaca;
-}
-
-.alert-success {
-  background: #f0fdf4;
-  color: #166534;
-  border: 1px solid #bbf7d0;
-}
-
-.verified-box {
-  text-align: center;
-  padding: 20px 0;
-}
-
-.checkmark-icon {
-  font-size: 3rem;
-  color: #16a34a;
+.notice,
+.hint {
+  color: #b91c1c;
 }
 ```
 
----
+Last, show the component from the root component. Replace `src/app/app.ts` with the file below and delete `src/app/app.html`, `src/app/app.css` and `src/app/app.spec.ts`, which it no longer uses. The generated spec looks for a title that is gone, so `ng test` fails if it stays.
 
-## Testing the Angular Integration
+```typescript
+// src/app/app.ts
+import { Component } from '@angular/core';
+import { PhoneOtpLogin } from './phone-otp-login/phone-otp-login';
 
-To test your component locally without sending real SMS traffic during automated test suites:
+@Component({
+  imports: [PhoneOtpLogin],
+  selector: 'app-root',
+  template: '<app-phone-otp-login />',
+})
+export class App {}
+```
 
-1. Run `ng serve` in your terminal.
-2. Open `http://localhost:4200` in your browser.
-3. Enter a 10-digit Indian test number (e.g., `9876543210`).
-4. Verify that entering 9 digits keeps the submit button disabled.
-5. Upon submitting, confirm that your backend returns an `otpRequestId` and the form switches smoothly to the OTP entry state.
+## Run it and check the result
 
-For staging environments, StartMessaging provides test phone numbers that return predictable mock OTP codes without deducting wallet credit.
+Start the backend in one terminal and the Angular dev server in another, then open `http://localhost:4200`.
 
----
+```bash
+# terminal 1, in server/
+node --env-file=.env server.mjs
+
+# terminal 2, in the Angular project
+npx ng serve
+```
+
+To run the flow before you have an account, save the 49-line `stub.js` from the Node.js tutorial linked in step 1 in `server/` and start it with `node stub.js`. It listens on port 4010, answers in the shapes of the API reference and treats `482913` as the code in every SMS. Start the backend against it with `STARTMESSAGING_BASE_URL=http://localhost:4010 STARTMESSAGING_API_KEY=sm_live_stub node server.mjs`. You should see this:
+
+1. **Send code with an empty or 9-digit number** shows the hint under the field and makes no request.
+2. **A valid number** moves to the code step, and the Resend button reads "Resend in 60s" and counts down.
+3. **A wrong code** shows "That code is not right. 2 tries left." and clears the input.
+4. **The right code** shows "Number verified."
+5. **In DevTools**, the three calls go to `/api/otp/send` and `/api/otp/verify` on `localhost:4200`, no response contains a `requestId`, and `document.cookie` is empty because the session cookie is `httpOnly`.
+
+**What was checked.** On 25 December 2026, with Node.js 26.4.0 on macOS: the project was generated by Angular CLI 22.3.2 with `@angular/core` 22.3.4, RxJS 7.8.2 and TypeScript 6.0.3, and the code blocks above are its files. `ng build` finished without errors or warnings. `ng test` (Vitest 5.1.2 with jsdom) passed 13 tests, with the generated `app.spec.ts` deleted. One is the service test the CLI generates. The other twelve were written for this check and are not printed on this page: one that keeps `attempt` through a failure and a reload, nine component tests (a 9-digit number, Indian and foreign forms of a number, the hint on blur, a double tap making one request, an SMS pasted into the code field, a wrong code followed by the right one, an expired code, a lost session and a network failure) and two for the plain-field claim in the setup section. The backend ran on Express 5.3.0 against a local stand-in for the API, and `curl` hit every branch: the cooldown, three wrong codes and a fourth try, an expired code, an empty wallet, an API `429`, a `500` followed by a retry that reused its key, the per-number cap, and two sends at once, of which one was refused. All five steps above were then run in headless Chrome 156 through `ng serve` and the proxy, and so were 15 phone numbers and 11 pasted texts: `919876543210` reached the stand-in as `+919876543210`, `+65 8123 4567` got the hint and no request, and an SMS pasted with a date in front filled in the right code. With `attempt` in place we went through the same backend branches with a script and the five steps in Chrome 159 again, then reloaded the page during a slow send and pressed Send after every answer was lost: one SMS and one sign-in each time. The plain-field result was reproduced in Chrome 159. Nothing was sent to the live API, so no real SMS went out, and autofill was not tested on a phone.
+
+### Problems you will hit
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| The button stays on "Sending..." after the response arrives | State is a plain class field, and Angular 22 is zoneless with OnPush by default | Keep everything the template reads in signals |
+| `404` on `/api/otp/send` under `ng serve` | The proxy file is not wired into `angular.json`, or `ng serve` was not restarted after it changed | Add `proxyConfig`, then restart `ng serve` |
+| Verify answers `NO_PENDING_LOGIN` straight after a send | The cookie did not come back, because the app and the backend are on different origins | Serve both under one origin, or configure CORS and send credentials |
+| A code that starts with zero is always wrong | A `number` input or `Number()` dropped the zero | `type="text"`, and treat the code as a string end to end |
+| Resend is clickable for an instant after a send | The countdown's first tick arrives a moment after the response; our first draft did this | Set the seconds signal before starting the timer, as `startCountdown()` does |
+| `TOO_MANY_OTPS` on the fourth send | The API allows 3 OTPs to one number in 5 minutes, and a 60-second timer permits a fourth at the 3-minute mark | Show the message; the user waits |
+| Every send answers `OTP_UNAVAILABLE` | The API refused your account: a bad key, unfinished KYC or an empty wallet | Read the backend log, which prints the API's error code |
+
+## Going to production
+
+Before real users arrive, move the state out of memory and put limits in front of the send route.
+
+- **Replace the two `Map` objects with Redis keys that expire** once you run more than one backend instance; the maps here never forget an abandoned login. The server-side pattern is in our [OTP resend timer](/blog/otp-resend-cooldown-implementation) tutorial.
+- **Issue a real session after verify.** The route only answers `verified: true`; [OTP session management](/blog/otp-session-management-best-practices) covers what to create at that point. If the login guards money, read [OTP for fintech](/blog/otp-fintech-india) as well.
+- **Stop bots before they reach the API.** The per-number timer does nothing against a script that rotates numbers, and a stranger who keeps asking for one number can keep its owner waiting. So add an IP limit and a challenge for anonymous users; the [rate limiting guide](/blog/otp-rate-limiting-guide) has thresholds.
+- **Plan for the fixed message.** Every OTP is one approved text with no app name and a fixed sender, which is what lets you send without your own DLT registration. Tell users on the code screen what the message looks like, since it will not name your app.
+- **Check delivery by polling.** The SMS API has no delivery webhooks; `GET /messages/:id` with the `messageId` from the send response returns the status.
+- **Watch the wallet.** `GET /wallet/balance` returns the balance, so a scheduled job can alert before a user meets `OTP_UNAVAILABLE`.
 
 ## Frequently Asked Questions
 
-**Q: Why use Reactive Forms over Template-Driven Forms for Angular OTP inputs?**
+**Q: Can I call the StartMessaging OTP API directly from Angular?**
 
-A: Reactive Forms provide synchronous control validation, explicit reactive observables (`valueChanges`, `statusChanges`), and immutable data flow. This prevents double-submits, simplifies complex regex pattern checks, and makes unit testing component forms straightforward.
+A: No. Everything in an Angular bundle can be read by anyone who opens the page, and so can an API key placed in it. Put the key on a backend, call that backend from `HttpClient`, and let it call `POST /otp/send` and `POST /otp/verify`.
 
-**Q: How does Angular handle SMS OTP autofill on mobile devices?**
+**Q: Why does my Angular template not update after the HTTP response?**
 
-A: By adding `autocomplete="one-time-code"` to your 6-digit OTP `<input>` element, mobile browsers on iOS (Safari) and Android (Chrome) automatically prompt users to autofill incoming verification codes directly from SMS messages.
+A: On Angular 21 and later the app runs without ZoneJS, and on Angular 22 components are OnPush by default, so a plain class field changed inside a `subscribe` callback does not trigger a repaint. Hold that state in a signal and call `set()` in the callback.
 
-**Q: What is the recommended resend cooldown duration for SMS OTPs in India?**
+**Q: Should I use reactive forms or Signal Forms for an OTP screen?**
 
-A: TRAI guidelines and network security best practices recommend enforcing a 60-second cooldown timer between resend requests. This prevents rate-limiting penalties, protects your API wallet from SMS pumping bots, and reduces unnecessary carrier costs.
+A: Either works. Reactive forms give you `Validators.pattern`, typed non-nullable controls and an `events` stream, and angular.dev calls them a solid choice for existing applications. In a zoneless app, mirror the form state your template reads into signals, as `controlState()` does in this tutorial.
 
-**Q: Do I need DLT registration to test Angular OTP flows with StartMessaging?**
+**Q: Does autocomplete="one-time-code" fill the SMS code automatically?**
 
-A: No. StartMessaging routes verification traffic through pre-approved enterprise DLT headers, allowing developers to send and verify SMS OTPs in Angular immediately without registering personal DLT entity accounts or templates.
+A: It marks the field as a one-time code, which is what lets Safari on iPhone and Chrome on Android offer a code from an incoming SMS. Whether a given message is recognised is decided by the browser and not documented, so keep typing by hand working and test on real devices.
 
-**Q: How do I securely store the StartMessaging API key in Angular?**
+**Q: Do I need DLT registration to send OTPs from an Angular app?**
 
-A: You should never expose `sm_live_` API keys directly in client-side Angular bundle code. As shown in Step 2, route `sendOtp` and `verifyOtp` calls through a lightweight backend gateway (such as a Node.js Express service, Next.js API route, or AWS Lambda) that holds the API key securely in server environment variables.
+A: Not on this route. OTPs go out as one approved message under StartMessaging's registered sender, so you do not register an entity, a header or a template. You do need a one-time KYC, usually approved in 1 to 2 business days, and you cannot change the message text.
 
 ---
 
-By refactoring her merchant onboarding flow to Angular Reactive Forms and integrating StartMessaging's OTP API, Divya eliminated client-side state bugs, added automatic 60-second resend throttling, and cut OTP drop-off rates across Pune merchant sign-ups. If you are building authentication screens in Angular, get started with [StartMessaging](https://app.startmessaging.com/register) — create your free account today and send your first 100 SMS OTPs with zero DLT registration delays.
+Next, put a real session behind the verify route and move the timer to Redis. If the same screen ships inside a mobile shell, the [Ionic and Capacitor notes](/blog/send-otp-any-framework#ionic-and-capacitor) cover what changes. To run against the real API, [create a StartMessaging account](https://app.startmessaging.com/register).

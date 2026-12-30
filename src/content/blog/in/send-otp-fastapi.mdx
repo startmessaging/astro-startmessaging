@@ -1,303 +1,512 @@
 ---
-title: "How to Send OTP with FastAPI (2026 Guide)"
-description: "FastAPI tutorial to send and verify SMS OTPs with StartMessaging: Pydantic models, async httpx, dependency injection, error handling and an auth router."
+title: "How to Send OTP with FastAPI: An Async Phone Login API"
+description: "Send OTP with FastAPI for a mobile app or SPA: an async client shared by a lifespan dependency, bearer tokens in Redis, rate limits, tests and a blocking trap."
 publishedAt: "2026-04-26"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "send otp fastapi"
-  - "fastapi otp api"
+  - "send otp with fastapi"
+  - "fastapi otp login"
+  - "fastapi phone authentication"
+  - "fastapi bearer token login"
+  - "fastapi lifespan dependency"
   - "fastapi sms otp"
-  - "otp verification fastapi"
-  - "fastapi authentication"
-  - "startmessaging fastapi"
+  - "fastapi redis token"
 relatedSlugs:
   - "send-otp-python"
+  - "send-otp-any-framework"
   - "send-otp-django"
   - "send-otp-flask"
-  - "send-otp-nodejs"
-  - "otp-verification-flow"
 featured: false
+summary: "A FastAPI login API needs three endpoints. The first texts a code and gives the app a random login id. The second checks the code and gives it a bearer token for the number StartMessaging proved. The third ends the token. Redis holds the request ids, tokens and limits, so any worker can answer any call and a logout is final."
 ---
 
+To send OTP with FastAPI, write one endpoint that posts the +91 number to `POST /otp/send` with an async HTTP client and stores the returned `requestId` in Redis. A second endpoint posts that id with the typed code to `POST /otp/verify` and issues a bearer token for the phone number in the answer. The platform makes, texts and checks the code.
 
-FastAPI's combination of async-first design, Pydantic validation
-        and dependency-injection container makes it a natural fit for
-        HTTP-based OTP flows. This tutorial walks through a complete 
-        `/auth` router that sends and verifies OTPs via 
-        [StartMessaging](/otp-api), with full error handling
-        and a basic in-memory rate limiter.
+This tutorial builds the JSON API that a mobile app or a single-page app logs in to, on the [StartMessaging OTP API](/otp-api). Such a client has no server-side session, so the design is different from a web form: the app holds a random login id for a few minutes, then a token. FastAPI adds three things of its own here. A lifespan dependency shares one connection pool, type hints validate the phone number, and dependency overrides make the whole flow testable without a network.
 
+## Set up FastAPI, Redis and the settings
 
-## Prerequisites
+You need Python 3.11 or newer, [uv](https://docs.astral.sh/uv/) and a Redis server.
 
-
-- Python 3.11+
-- A StartMessaging account —  [sign up](https://app.startmessaging.com/register)  and copy your API key.
-- Basic familiarity with FastAPI routers and Pydantic.
-
-
-
-## Project Setup
-      
-```
-uv init otp-fastapi
-cd otp-fastapi
-uv add fastapi uvicorn[standard] httpx pydantic pydantic-settings python-multipart
+```bash
+uv init --bare otp-api
+cd otp-api
+uv add "fastapi[standard]" redis pydantic-settings
+uv add --dev pytest fakeredis
+mkdir app tests && touch app/__init__.py
 ```
 
+`fastapi[standard]` brings the `fastapi` command and `httpx2`, the HTTP client used below. Put the key in `.env`, and `.env` in `.gitignore`:
 
-Project layout:
-
-      
-```
-otp-fastapi/
-  app/
-    __init__.py
-    main.py
-    settings.py
-    sm_client.py
-    routers/
-      __init__.py
-      auth.py
-  .env
+```bash
+STARTMESSAGING_API_KEY=sm_live_your_api_key_here
+REDIS_URL=redis://127.0.0.1:6379/0
 ```
 
+You get the key from a [StartMessaging account](https://app.startmessaging.com/register) once mobile verification and KYC are done; until then a send answers `403 FORBIDDEN`. An OTP costs ₹0.25 when it is delivered.
 
-## Configuration with Pydantic Settings
-      
-```typescript
+```python
 # app/settings.py
+from typing import Annotated
+
+from fastapi import Depends
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file='.env', env_prefix='SM_')
+    model_config = SettingsConfigDict(env_file=".env", env_prefix="STARTMESSAGING_", extra="ignore")
 
-    api_key: str
-    base_url: str = 'https://api.startmessaging.com'
-    otp_default_attempts: int = 3
+    api_key: SecretStr
+    base_url: str = "https://api.startmessaging.com"
+    redis_url: str = Field("redis://127.0.0.1:6379/0", validation_alias="REDIS_URL")
 
-settings = Settings()  # type: ignore
+
+def get_settings() -> Settings:
+    return Settings()
+
+
+SettingsDep = Annotated[Settings, Depends(get_settings, scope="lifespan")]
 ```
 
+Because the settings load at startup, an app without a key stops with `api_key Field required`, not at the first login.
 
-Add to `.env`:
+## Step 1: Share one async client with a lifespan dependency
 
-      
-```
-SM_API_KEY=sm_live_xxxxxxxxxxxxxxxx
-```
+`scope="lifespan"` arrived in FastAPI 0.166. FastAPI runs the dependency once at startup, hands the same object to every request, and closes it at shutdown. The [lifespan guide](https://fastapi.tiangolo.com/advanced/lifespan/) recommends it over the older `lifespan=` function (read on 25 December 2026).
 
-
-## A Reusable HTTP Client
-      
 ```python
-# app/sm_client.py
-from contextlib import asynccontextmanager
-import httpx
-from app.settings import settings
+# app/otp.py
+import asyncio
+from collections.abc import AsyncIterator
+from typing import Annotated
 
-@asynccontextmanager
-async def sm_client():
-    async with httpx.AsyncClient(
-        base_url=settings.base_url,
-        headers={'X-API-Key': settings.api_key, 'Content-Type': 'application/json'},
-        timeout=httpx.Timeout(10.0, connect=3.0),
-    ) as client:
-        yield client
+import httpx2
+from fastapi import Depends
+
+from app.settings import SettingsDep
+
+
+class OtpError(Exception):
+    """A refusal. `code` is error.code from the API; status 0 means no answer arrived."""
+
+    def __init__(self, code: str, status: int = 0, attempts_left: int | None = None):
+        super().__init__(f"{code} (HTTP {status})")
+        self.code, self.status, self.attempts_left = code, status, attempts_left
+
+
+class OtpClient:
+    def __init__(self, http: httpx2.AsyncClient):
+        self.http = http
+
+    async def send(self, phone: str, key: str) -> str:
+        """Texts a platform-generated code. One key never texts twice, so a lost call is repeated."""
+        for attempt in (1, 2, 3):
+            try:
+                data = await self._post("/otp/send", {"phoneNumber": phone}, {"X-Idempotency-Key": key})
+                return data["requestId"]
+            except OtpError as err:
+                repeat = err.status >= 500 or err.code in ("NO_ANSWER", "IDEMPOTENCY_IN_PROGRESS")
+                if not repeat or attempt == 3:
+                    raise
+                await asyncio.sleep(attempt)
+        raise AssertionError("unreachable")
+
+    async def verify(self, request_id: str, code: str) -> str:
+        """Returns the proven number. Never repeated: each call uses up one of 3 tries."""
+        return (await self._post("/otp/verify", {"requestId": request_id, "otpCode": code}))["phoneNumber"]
+
+    async def _post(self, path: str, body: dict, headers: dict | None = None) -> dict:
+        try:
+            response = await self.http.post(path, json=body, headers=headers)
+        except httpx2.TransportError:
+            raise OtpError("NO_ANSWER") from None
+        try:
+            answer = response.json()
+        except ValueError:
+            answer = {}
+        if response.is_success and "data" in answer:
+            return answer["data"]
+        error = answer.get("error") or {}
+        left = (error.get("details") or {}).get("attemptsLeft")
+        raise OtpError(error.get("code", "UNEXPECTED_RESPONSE"), response.status_code, left)
+
+
+async def get_http(settings: SettingsDep) -> AsyncIterator[httpx2.AsyncClient]:
+    """One connection pool per worker, opened at startup and closed at shutdown."""
+    headers = {"X-API-Key": settings.api_key.get_secret_value()}
+    async with httpx2.AsyncClient(base_url=settings.base_url, headers=headers, timeout=10) as http:
+        yield http
+
+
+def get_otp(http: Annotated[httpx2.AsyncClient, Depends(get_http, scope="lifespan")]) -> OtpClient:
+    return OtpClient(http)
+
+
+OtpDep = Annotated[OtpClient, Depends(get_otp)]
 ```
 
+The send carries an `X-Idempotency-Key`, so it may be repeated after a lost answer without a second SMS. The [SMS OTP API reference](/docs/sms/send-sms) lists the error codes.
 
-## POST /auth/send-otp
-      
+### Keep blocking calls out of async endpoints
+
+The `await` in `_post` is what lets one worker serve many logins. We put a one-second delay behind the API stand-in and sent 10 codes at once, while asking the same app for a trivial `/ping`:
+
+| Endpoint | 10 sends took | `/ping` waited |
+|---|---|---|
+| `async def` with the shared `httpx2` client | 1.0 s | 0.00 s |
+| `async def` calling `requests.post` | 10.1 s | 10.02 s |
+| Plain `def` calling `requests.post` | 1.0 s | 0.00 s |
+
+The middle row is the common mistake: a blocking call inside `async def` stops every other request in that worker. If you must use a blocking library, declare the endpoint with plain `def` and FastAPI runs it in a thread.
+
+## Step 2: Write the send and login endpoints
+
 ```python
-# app/routers/auth.py
+# app/auth.py
+import re
 import secrets
+from collections.abc import AsyncIterator
+from hashlib import sha256
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import AfterValidator, BaseModel, Field
+from redis.asyncio import Redis
+
+from app.otp import OtpDep, OtpError
+from app.settings import SettingsDep
+
+LOGIN_SECONDS = 10 * 60
+TOKEN_SECONDS = 30 * 24 * 60 * 60
+
+
+async def get_redis(settings: SettingsDep) -> AsyncIterator[Redis]:
+    async with Redis.from_url(settings.redis_url, decode_responses=True) as redis:
+        yield redis
+
+
+RedisDep = Annotated[Redis, Depends(get_redis, scope="lifespan")]
+
+
+def indian_mobile(typed: str) -> str:
+    # Keeps a +, so a foreign number cannot pass as an Indian one. [0-9], because \d takes ९ too.
+    match = re.fullmatch(r"(?:\+91|91|0)?([6-9][0-9]{9})", re.sub(r"[\s-]", "", typed))
+    if not match:
+        raise ValueError("Enter a 10-digit Indian mobile number.")
+    return f"+91{match[1]}"
+
+
+class CodeRequest(BaseModel):
+    phone: Annotated[str, AfterValidator(indian_mobile)] = Field(examples=["98765 43210"])
+
+
+class CodeSent(BaseModel):
+    login_id: str
+    phone: str
+    resend_after: int = 30
+
+
+class LoginRequest(BaseModel):
+    login_id: str
+    code: str = Field(pattern=r"^[0-9]{6}$", examples=["482913"])
+
+
+class Token(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int = TOKEN_SECONDS
+
+
+async def limit_by_ip(request: Request, redis: RedisDep) -> None:
+    key = f"otp:ip:{request.client.host if request.client else 'unknown'}"
+    async with redis.pipeline() as pipe:
+        count, _ = await pipe.incr(key).expire(key, 3600, nx=True).execute()
+    if count > 20:
+        raise HTTPException(429, "Too many codes from this network. Try again in an hour.")
+
+
+def token_key(token: str) -> str:
+    return f"token:{sha256(token.encode()).hexdigest()}"  # a leaked Redis dump holds no tokens
+
+
+Bearer = Annotated[HTTPAuthorizationCredentials, Depends(HTTPBearer())]
+
+
+async def current_phone(bearer: Bearer, redis: RedisDep) -> str:
+    phone = await redis.get(token_key(bearer.credentials))
+    if phone is None:
+        raise HTTPException(401, "Log in first.", headers={"WWW-Authenticate": "Bearer"})
+    return phone
+
+
+CurrentPhone = Annotated[str, Depends(current_phone)]
+router = APIRouter(prefix="/auth", tags=["auth"])
+
+
+@router.post("/otp", dependencies=[Depends(limit_by_ip)])
+async def send_code(
+    request: Request,
+    body: CodeRequest,
+    otp: OtpDep,
+    redis: RedisDep,
+    idempotency_key: Annotated[UUID, Header()],
+) -> CodeSent:
+    key = str(idempotency_key)
+    # In one step: whoever sets the key first may send, and a retry of the same call may pass.
+    # The address is part of the name, or a stranger could keep the owner of a number waiting.
+    wait = f"otp:wait:{request.client.host if request.client else 'unknown'}:{body.phone}"
+    holder = await redis.set(wait, key, nx=True, get=True, ex=30)
+    if holder not in (None, key):
+        raise HTTPException(429, "Wait 30 seconds before asking for another code.")
+
+    request_id = await otp.send(body.phone, f"{key}:{body.phone}")
+    login_id = secrets.token_urlsafe(24)
+    await redis.set(f"otp:login:{login_id}", request_id, ex=LOGIN_SECONDS)
+    return CodeSent(login_id=login_id, phone=body.phone)
+
+
+@router.post("/login")
+async def log_in(body: LoginRequest, otp: OtpDep, redis: RedisDep) -> Token:
+    request_id = await redis.get(f"otp:login:{body.login_id}")
+    if request_id is None:
+        raise OtpError("NOT_FOUND")
+    phone = await otp.verify(request_id, body.code)  # the number the API proved
+    token = secrets.token_urlsafe(32)
+    await redis.set(token_key(token), phone, ex=TOKEN_SECONDS)
+    await redis.delete(f"otp:login:{body.login_id}")
+    return Token(access_token=token)
+
+
+@router.post("/logout", status_code=204)
+async def log_out(bearer: Bearer, redis: RedisDep) -> None:
+    await redis.delete(token_key(bearer.credentials))
+```
+
+What this file takes care of:
+
+- **The app never sees the request id.** It gets a random `login_id` that works for 10 minutes and only as a pointer.
+- **The number comes from the API's answer.** `LoginRequest` has no phone field, so a number added to the body is ignored. We tried it, and the token still belonged to the number that got the SMS.
+- **The 30-second wait is one Redis command.** `SET` with `NX` and `GET` both claims the wait and tells who holds it. Two taps with one `Idempotency-Key` pass and share a single OTP; a different request at the same moment gets a 429. In the app, make the key when the phone screen opens and keep it until a send works or 5 minutes have passed, then make a new one.
+- **The token is random and stored as a hash.** Deleting it ends the login at once. A JWT would stay valid until it expires, unless you add a list like this one anyway.
+
+A bearer token is sent by your code and never by the browser on its own, so other sites cannot use it and this API needs no CSRF token. In a mobile app, keep it in the Keychain or Keystore. For a site that runs only in the browser, an `HttpOnly` cookie is safer than a token in `localStorage`, and the [Flask tutorial](/blog/send-otp-flask) shows that version.
+
+## Step 3: Turn refusals into answers the app can use
+
+```python
+# app/main.py
+import logging
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+from app.auth import CurrentPhone, router
+from app.otp import OtpError
+
+logger = logging.getLogger("uvicorn.error")
+app = FastAPI(title="Phone login")
+app.include_router(router)
+
+# error.code from the API: (our status, what the visitor may read)
+REFUSALS = {
+    "OTP_INVALID": (400, "That code is not right."),
+    "OTP_ATTEMPTS_EXCEEDED": (410, "No tries left. Ask for a new code."),
+    "OTP_EXPIRED": (410, "That code has expired. Ask for a new one."),
+    "OTP_ALREADY_VERIFIED": (410, "That code was already used. Ask for a new one."),
+    "NOT_FOUND": (410, "That code no longer works. Ask for a new one."),
+}
+
+
+@app.exception_handler(OtpError)
+async def refuse(request: Request, err: OtpError) -> JSONResponse:
+    code = "OTP_ATTEMPTS_EXCEEDED" if err.attempts_left == 0 else err.code
+    if code in REFUSALS:
+        status, detail = REFUSALS[code]
+    elif code == "RATE_LIMIT_EXCEEDED" and err.status == 400:
+        status, detail = 429, "Too many codes to this number. Wait 5 minutes."
+    else:
+        logger.error("OTP call failed: %s", err)  # key, KYC, balance, network: ours to fix
+        code, status, detail = "UNAVAILABLE", 503, "We could not do that just now. Try again in a minute."
+    return JSONResponse({"detail": detail, "code": code, "attempts_left": err.attempts_left}, status)
+
+
+@app.get("/me")
+async def me(phone: CurrentPhone) -> dict[str, str]:
+    return {"phone": phone}
+```
+
+The app should branch on `code` and may show `detail`. A `410` always means "go back to the phone step"; a `400` with `attempts_left` means "let the user type again". Problems with your key, KYC or balance go to the log and reach the user only as a 503.
+
+Any other router protects an endpoint the same way as `/me`: add a `phone: CurrentPhone` parameter. Start the app and try it at `http://127.0.0.1:8000/docs`, where the **Authorize** button takes the token:
+
+```bash
+uv run fastapi dev
+```
+
+## Step 4: Test the flow without a network
+
+`dependency_overrides` replaces the HTTP client and Redis, and nothing else. The endpoints, the retries and the validation under test are the real ones.
+
+```python
+# tests/test_login.py
 from uuid import uuid4
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
-from app.sm_client import sm_client
 
-router = APIRouter(prefix='/auth', tags=['auth'])
-
-class SendOtpIn(BaseModel):
-    phone_number: str = Field(pattern=r'^\\+91\\d{10}$')
-
-class SendOtpOut(BaseModel):
-    request_id: str
-    message_id: str
-
-@router.post('/send-otp', response_model=SendOtpOut)
-async def send_otp(body: SendOtpIn):
-    payload = {
-        'phoneNumber': body.phone_number,
-        # Your backend generates the code with a CSPRNG
-        'variables': {'otp': f'{secrets.randbelow(1_000_000):06d}'},
-        'idempotencyKey': str(uuid4()),
-    }
-    async with sm_client() as client:
-        res = await client.post('/otp/send', json=payload)
-
-    if res.status_code == 402:
-        raise HTTPException(503, 'Service temporarily unavailable. Try again shortly.')
-    if res.status_code >= 400:
-        detail = res.json().get('message', 'Failed to send OTP')
-        raise HTTPException(res.status_code, detail)
-
-    data = res.json()['data']  # {'otpRequestId', 'messageId', 'status'}
-    return SendOtpOut(
-        request_id=data['otpRequestId'],  # sent back to /otp/verify as requestId
-        message_id=data['messageId'],     # use with GET /messages/:id for delivery status
-    )
-```
-
-
-Notice we generate an idempotency key per request. If FastAPI's
-        outer client retries on transient failure, the same key is reused and
-        no duplicate SMS is sent. See 
-        [our idempotency guide](/blog/idempotency-keys-otp).
-
-
-## POST /auth/verify-otp
-      
-```typescript
-class VerifyOtpIn(BaseModel):
-    request_id: str
-    otp_code: str = Field(pattern=r'^\\d{4,8}$')
-
-class VerifyOtpOut(BaseModel):
-    verified: bool
-
-@router.post('/verify-otp', response_model=VerifyOtpOut)
-async def verify_otp(body: VerifyOtpIn):
-    async with sm_client() as client:
-        res = await client.post(
-            '/otp/verify',
-            json={'requestId': body.request_id, 'otpCode': body.otp_code},
-        )
-
-    if res.status_code == 410:
-        raise HTTPException(410, 'OTP expired. Please request a new one.')
-    if res.status_code == 400:
-        raise HTTPException(400, res.json().get('message', 'Invalid OTP'))
-    if res.status_code >= 400:
-        raise HTTPException(res.status_code, 'Verification failed')
-
-    return VerifyOtpOut(verified=True)
-```
-
-
-## Error Handling
-
-The status codes you will encounter mapped to FastAPI responses:
-
-      <div>
-        <table>
-          <thead>
-            <tr>
-              <th>StartMessaging</th>
-              <th>FastAPI response</th>
-              <th>Meaning</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>400</td>
-              <td>400 Bad Request</td>
-              <td>Invalid phone or OTP format</td>
-            </tr>
-            <tr>
-              <td>401</td>
-              <td>500 Internal</td>
-              <td>API key issue — surface as generic 500 to user</td>
-            </tr>
-            <tr>
-              <td>402</td>
-              <td>503 Service Unavailable</td>
-              <td>Wallet exhausted; alert ops</td>
-            </tr>
-            <tr>
-              <td>410</td>
-              <td>410 Gone</td>
-              <td>OTP expired</td>
-            </tr>
-            <tr>
-              <td>429</td>
-              <td>429 Too Many Requests</td>
-              <td>Rate-limited</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-
-## Rate Limiting
-
-Add a simple per-phone limit to protect your wallet from 
-        [OTP traffic pumping](/blog/otp-bot-attacks-traffic-pumping):
-
-      
-```python
-from collections import defaultdict
-from time import time
-
-WINDOW = 3600   # 1h
-LIMIT = 5
-
-_buckets: dict[str, list[float]] = defaultdict(list)
-
-def assert_under_limit(phone: str) -> None:
-    now = time()
-    bucket = [t for t in _buckets[phone] if now - t < WINDOW]
-    if len(bucket) >= LIMIT:
-        raise HTTPException(429, 'Too many OTP requests. Try again later.')
-    bucket.append(now)
-    _buckets[phone] = bucket
-```
-
-
-For production, swap the in-memory dict for Redis. Read 
-        [our rate-limiting guide](/blog/otp-rate-limiting-guide).
-
-
-## Testing the Endpoints
-      
-```python
-# tests/test_auth.py
-import respx, httpx
+import httpx2
+import pytest
+from fakeredis import FakeAsyncRedis
 from fastapi.testclient import TestClient
+
+from app.auth import get_redis
 from app.main import app
+from app.otp import get_http
 
-client = TestClient(app)
+PHONE = "+919876543210"
+SENT = (201, {"data": {"requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef"}})
+VERIFIED = (200, {"data": {"verified": True, "phoneNumber": PHONE}})
+LOST = None
 
-@respx.mock
-def test_send_otp():
-    respx.post('https://api.startmessaging.com/otp/send').mock(
-        return_value=httpx.Response(201, json={
-            'success': True,
-            'statusCode': 201,
-            'requestId': 'req_abc123',
-            'data': {
-                'otpRequestId': 'otp_123',
-                'messageId': 'msg_123',
-                'status': 'queued',
-            }
-        })
-    )
-    r = client.post('/auth/send-otp', json={'phone_number': '+919876543210'})
-    assert r.status_code == 200
-    assert r.json()['request_id'] == 'otp_123'
+
+def refused(status, code, **details):
+    return status, {"error": {"code": code, "details": details}}
+
+
+class FakeApi:
+    """Returns the next queued answer and keeps every request."""
+
+    def __init__(self):
+        self.answers, self.calls = [], []
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        self.calls.append(request)
+        answer = self.answers.pop(0)
+        if answer is LOST:
+            raise httpx2.ConnectError("connection lost")
+        return httpx2.Response(answer[0], json=answer[1])
+
+
+@pytest.fixture
+def api():
+    return FakeApi()
+
+
+@pytest.fixture
+def client(api):
+    async def fake_http():
+        async with httpx2.AsyncClient(base_url="https://api.test", transport=httpx2.MockTransport(api)) as http:
+            yield http
+
+    # Set before TestClient starts: lifespan dependencies are looked up once, at startup.
+    app.dependency_overrides = {get_http: fake_http, get_redis: lambda: FakeAsyncRedis(decode_responses=True)}
+    with TestClient(app) as client:
+        yield client
+    app.dependency_overrides = {}
+
+
+def send(client, phone="98765 43210", key=None):
+    return client.post("/auth/otp", json={"phone": phone}, headers={"Idempotency-Key": key or str(uuid4())})
+
+
+def log_in(client, sent, code, **extra):
+    return client.post("/auth/login", json={"login_id": sent.json()["login_id"], "code": code, **extra})
+
+
+def me(client, token):
+    return client.get("/me", headers={"Authorization": f"Bearer {token}"})
+
+
+def test_right_code_gives_a_token_for_the_proven_number(client, api):
+    api.answers = [SENT, VERIFIED]
+    token = log_in(client, send(client), "482913", phone="+919999999999").json()["access_token"]
+    assert me(client, token).json() == {"phone": PHONE}
+
+    client.post("/auth/logout", headers={"Authorization": f"Bearer {token}"})
+    assert me(client, token).status_code == 401
+
+
+def test_wrong_code_keeps_the_login_open(client, api):
+    api.answers = [SENT, refused(400, "OTP_INVALID", attemptsLeft=2), VERIFIED]
+    sent = send(client)
+    wrong = log_in(client, sent, "000000")
+    assert (wrong.status_code, wrong.json()["attempts_left"]) == (400, 2)
+    assert log_in(client, sent, "482913").status_code == 200
+
+
+def test_lost_send_is_repeated_with_one_key(client, api):
+    api.answers = [LOST, SENT]
+    key = str(uuid4())
+    assert send(client, key=key).status_code == 200
+    assert [call.headers["X-Idempotency-Key"] for call in api.calls] == [f"{key}:{PHONE}"] * 2
+
+
+def test_second_send_waits_unless_it_is_the_same_tap(client, api):
+    api.answers = [SENT, SENT]
+    key = str(uuid4())
+    assert send(client, key=key).status_code == 200
+    assert send(client, key=key).status_code == 200
+    assert send(client).status_code == 429
+    assert len(api.calls) == 2
+
+
+@pytest.mark.parametrize("phone", ["12345", "+65 8123 4567", "९८७६५४३२१०"])
+def test_other_numbers_never_reach_the_api(client, api, phone):
+    assert send(client, phone).status_code == 422
+    assert api.calls == []
+
+
+def test_our_own_trouble_stays_vague(client, api):
+    api.answers = [refused(400, "INSUFFICIENT_BALANCE")]
+    answer = send(client)
+    assert answer.status_code == 503
+    assert "BALANCE" not in answer.text
 ```
 
+Run `uv run python -m pytest -q`:
 
-## FAQ
+```text
+........                                                                 [100%]
+8 passed in 1.37s
+```
 
-Looking for the same flow in another stack? 
-        [Django](/blog/send-otp-django), 
-        [Flask](/blog/send-otp-flask), 
-        [Node.js](/blog/send-otp-nodejs), 
-        [PHP/Laravel](/blog/send-otp-php-laravel), and many
-        more in our [tutorial library](/blog). Or jump into
-        the [API reference](/otp-api).
+**What was run.** On 25 December 2026, on Python 3.15.2 and 3.12.13 with FastAPI 0.168.4: these tests, then the app under `fastapi run` with one worker and with four. It used Valkey 9.1, a Redis-compatible server, and a local stand-in for the API that answers in the documented shapes. We tried right, wrong, reused and expired codes, all 3 tries, a fourth send to one number, another phone number at login, made-up tokens, a token after logout, 23 numbers from one address, an empty wallet, a `429`, a `500` and dropped connections. The live API was not called.
 
+## Problems you will hit, and what production needs
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `No module named 'app'` from pytest | `pytest` alone does not add the project folder to the path | Run `python -m pytest` |
+| Your fake client is ignored in a test | Lifespan dependencies are looked up once, at startup | Set `dependency_overrides` before `with TestClient(app)` |
+| `detail` is a list for a bad number and text for the rest | FastAPI's own 422 lists every wrong field | In the app, show your own hint on 422 |
+| After 20 codes nobody can log in for an hour | The proxy is on another machine, so all users share its address | Start with `--forwarded-allow-ips` and the proxy's address |
+| "Too many codes to this number" | 3 OTPs to one number in 5 minutes | Wait, or test with a second number |
+
+Do not set `--forwarded-allow-ips` to `*` if the app can be reached without the proxy. Anyone could then invent an address for each request and walk past the limit. That limit protects your wallet, because a script can use a new phone number every time; the [OTP rate limiting guide](/blog/otp-rate-limiting-guide) helps you choose the figure. The wait and the limit both count per address, so many addresses that text one number meet only the API's own limit: 3 OTPs to it in 5 minutes.
+
+Run several workers with `uv run fastapi run --workers 4`. Nothing in the code lives in a Python dictionary, so it does not matter which worker answers. One gap remains: if the phone loses its connection just as a right code is accepted, the token never arrives and the code is spent. The app then has to ask for a new code. Of two quick taps on the login button, one gets the token and the other a 410. The token stays valid, so the app should ignore a refusal that arrives after it.
+
+## Frequently Asked Questions
+
+**Q: Can I send the OTP in a BackgroundTask?**
+
+A: Better not. The endpoint would answer before it knows the request id, or that the number was refused, and the app would wait for an SMS that never comes. The awaited call does not block other requests.
+
+**Q: Should I use OAuth2PasswordBearer?**
+
+A: That class describes a login form with a username and password in the API docs. `HTTPBearer` reads the same header and fits a login that has no password.
+
+**Q: Can I use a database in place of Redis?**
+
+A: Yes. Create one table for logins and one for tokens, each with an expiry column, and delete old rows on a schedule. Keep the 30-second claim atomic with a unique key on the address and phone number together.
+
+**Q: Where do I create the user?**
+
+A: In `log_in`, after `verify` returns. Find or create the row for `phone`, and store the user id under the token.
+
+---
+
+Next, connect `log_in` to your user table and call the endpoints from your app. The [backend guide for React Native and Flutter](/blog/send-otp-any-framework#react-native-and-flutter) covers the app side, and the [Python tutorial](/blog/send-otp-python) shows the same API calls without a framework. If you want server-rendered pages and an admin site, read the [Django version](/blog/send-otp-django). None of them needs a [DLT registration of your own](/dlt-free-otp).

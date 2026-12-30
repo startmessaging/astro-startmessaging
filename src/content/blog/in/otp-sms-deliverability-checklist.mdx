@@ -1,175 +1,257 @@
 ---
 title: "OTP SMS Deliverability Checklist for Production Apps"
-description: "Checklist to improve OTP delivery rates in India: E.164 formatting, DLT template matching, TRAI scrubbing, sender IDs, retries, fallbacks and monitoring."
+description: "OTP SMS deliverability checklist for launch in India: 14 checks with a pass condition, a phone number normaliser, retry rules and a one-SMS acceptance test."
 publishedAt: "2026-04-07"
-updatedAt: "2026-06-24"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
+  - "otp sms deliverability checklist"
   - "otp deliverability india"
   - "sms otp delivery rate improve"
-  - "otp not received india"
   - "e.164 phone format india"
   - "otp retry best practices"
-  - "transactional sms delivery rate"
-  - "dlt template id mismatch"
-  - "trai sms scrubbing otp"
-  - "otp sms api india reliability"
+  - "otp launch checklist"
+  - "otp acceptance test"
   - "sms delivery monitoring india"
 relatedSlugs:
+  - "otp-not-received-india"
   - "otp-delivery-rates-india"
+  - "otp-delivery-delay-fix"
   - "otp-verification-flow"
-  - "best-otp-api-india"
-  - "trai-sms-rules-india"
 featured: false
+summary: "Before launch, check five things: numbers reach the API as +91 and ten digits, the message is approved, retries reuse one idempotency key, the screen copes with a late code, and five figures are on an alert. Then run one acceptance test on a real phone from the production server. It costs one OTP, ₹0.25."
 ---
 
-Poor OTP deliverability shows up as login failures, abandoned carts, and angry support tickets. When a user taps "Send OTP" and nothing arrives within 10 seconds, they leave — and most do not come back. The frustrating part is that many delivery failures are not carrier issues or network problems. They are preventable bugs in how your app formats numbers, matches DLT templates, handles retries, and monitors delivery health.
+This OTP SMS deliverability checklist has 14 checks in five groups: phone numbers, the message, sends and retries, the waiting screen, and monitoring. Each has a pass condition you can test before launch. Finish with the acceptance test near the end: eight checks from your production server to a real handset, for one SMS at ₹0.25.
 
-This checklist covers the specific technical steps Indian developers should implement before blaming carriers or switching SMS providers. Each item addresses a real failure mode that causes OTP non-delivery in production, with the fix that resolves it.
+It is for a developer about to put SMS login in front of Indian users. The samples use the StartMessaging [OTP API](/otp-api); the checks apply to any provider. It covers what you can get right in advance. If codes are already going missing, use the [OTP not received runbook](/blog/otp-not-received-india) instead.
 
-## Checklist 1: Clean Phone Number Formatting
+## The 14 checks and when each one passes
 
-Most silent drops are compliance drops; the [TRAI SMS rules reference](/blog/trai-sms-rules-india) lists what scrubbing checks in 2027.
+Work down the table and do not launch with an open row in groups 1 to 4.
 
-Phone number formatting errors are the most common cause of silent OTP failures — the SMS API accepts the request, returns a success response, but the message never arrives because the number is malformed at the carrier level.
+| # | Check | It passes when |
+|---|---|---|
+| 1 | One function turns every typed number into `+91` and ten digits | The test inputs in the next section give the listed results |
+| 2 | Numbers typed with a foreign country code are refused, and the form asks for a mobile number | The user sees a message and no API call is made |
+| 3 | Account checks are finished | A send does not answer `403 FORBIDDEN` (mobile verification or KYC) |
+| 4 | The message is approved | Nothing to do on a provider's own registration; four checks on yours |
+| 5 | The production server's IP address is allowed | `GET /wallet/balance` answers `200` from that server, not `401` |
+| 6 | The wallet lasts through a weekend | `otpsRemaining` is above three days of your expected sends |
+| 7 | A retry reuses the idempotency key | The second answer carries `Idempotent-Replayed: true` |
+| 8 | Resend is paced on the server | A fourth request in 5 minutes never reaches the API |
+| 9 | Peak sends fit the limits | Under 200 sends in 10 seconds, or a queue in front |
+| 10 | The code screen shows the number with an Edit link | A wrong digit can be fixed without starting again |
+| 11 | Autofill works | The code fills on a real Android phone and a real iPhone |
+| 12 | There is a way out when no SMS comes | A second channel appears when the timer ends |
+| 13 | Every attempt is logged with its `messageId` | Support can find one attempt by number and time |
+| 14 | Five figures have an alert | You have set off each alert once on purpose |
 
-### Normalize Every Number to E.164
+## Phone numbers: one format before the API call
 
-E.164 is the international phone number format: a `+` sign followed by the country code and national number with no spaces, dashes, or parentheses. For India, the correct format is `+91` followed by exactly 10 digits. No leading zero in the national portion.
-
-Valid Indian E.164 numbers:
-- `+919876543210` — correct
-- `+91 9876543210` — incorrect (space after country code)
-- `919876543210` — incorrect (missing `+` prefix)
-- `+910987654321` — incorrect (leading zero in national number)
-- `09876543210` — incorrect (local format with trunk prefix)
-
-Implement E.164 validation at the point of phone number entry in your app, not at send time. Rejecting or auto-correcting invalid numbers during signup prevents delivery failures downstream.
+Send `+91` and ten digits starting with 6, 7, 8 or 9, and refuse everything else in your own form. The StartMessaging API answers any other shape with `400 VALIDATION_ERROR` and sends nothing, so a formatting mistake is a visible error and not a lost SMS. Your job is to repair what users really type before it gets there.
 
 ```javascript
-function normalizeIndianPhone(input) {
-  // Strip all non-digit characters
-  const digits = input.replace(/\D/g, '');
-
-  // Handle common Indian formats
-  if (digits.length === 10) return `+91${digits}`;
-  if (digits.length === 12 && digits.startsWith('91')) return `+${digits}`;
-  if (digits.length === 11 && digits.startsWith('0')) return `+91${digits.slice(1)}`;
-
-  return null; // Invalid — reject at signup
+// normalise-phone.mjs
+// Returns +91 and ten digits, or null when the input is not an Indian mobile number.
+export function normaliseIndianMobile(input) {
+  const text = String(input);
+  let digits = text.replace(/\D/g, '');
+  if (/[+＋]/.test(text)) {
+    if (!digits.startsWith('91')) return null; // a plus means a country code, and this one is not India's
+    digits = digits.slice(2);
+  } else if (digits.length === 12 && digits.startsWith('91')) {
+    digits = digits.slice(2);
+  } else if (digits.length === 11 && digits.startsWith('0')) {
+    digits = digits.slice(1);
+  }
+  return /^[6-9]\d{9}$/.test(digits) ? `+91${digits}` : null;
 }
 ```
 
-### Validate Before Sending
+These are the results we got from it on Node.js 26.4.0; copy them into your own tests.
 
-Beyond format, verify that the number is a mobile number (not a landline). Indian mobile numbers start with 6, 7, 8, or 9 after the country code. A number starting with +91-2 or +91-1 is a landline and cannot receive SMS. Our [API documentation](/otp-api) describes the expected phone format and returns clear error codes for invalid numbers.
+| Typed | Result |
+|---|---|
+| `98765 43210` | `+919876543210` |
+| `+91 98765-43210` | `+919876543210` |
+| `919876543210` | `+919876543210` |
+| `09876543210` | `+919876543210` |
+| `+910987654321` | `null`: a zero after the country code |
+| `022 2345 6789` | `null`: a landline |
+| `987654321` | `null`: nine digits |
+| `+91 98765432` | `null`: two digits short |
+| `080 2345 6789` | `+918023456789`: a Bengaluru landline that has the shape of a mobile |
+| `+65 8123 4567` | `null`: a Singapore number, ten digits in all |
 
-### Handle International Numbers
+The last row is easy to get wrong. Strip the plus sign first and that number looks like an Indian mobile starting with 6, so the code goes to a stranger.
 
-If your app accepts non-Indian numbers, maintain per-country validation rules. Each country has different number lengths and valid prefixes. Using a library like `libphonenumber` (Google's open-source phone number parser) is the most reliable approach. Do not build custom regex patterns for every country — the edge cases are extensive.
+The function cannot catch a landline from a city whose code starts with 6 to 9, a foreign number typed without its plus sign, or a valid number that belongs to someone else. Only showing the number back to the user does that (check 10).
 
-## Checklist 2: DLT Template and Message Content Alignment
+## The message: what must be approved, and by whom
 
-On Indian routes, your OTP message body must match an approved DLT template character for character, with variable substitution being the only allowed difference. The TRAI scrubbing engine compares each outbound SMS against registered templates in real time. Messages that do not match an approved template are blocked at the operator level — the user never receives them.
+On StartMessaging there is nothing for you to register or test. Every OTP goes out as one approved message on our registration: `Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.` The text and sender are fixed and do not carry your app's name, so say on your screen what the SMS will look like.
 
-### Common Template Mismatch Failures
+If you send through another provider on your own DLT registration, check four things before launch:
 
-- **Extra whitespace:** Your API sends "Your OTP is 1234 " (trailing space) but the template is "Your OTP is `{#var#}`" (no trailing space). The extra space causes a mismatch and the message is blocked.
-- **Missing brand signature:** Your template ends with "- YourBrand" but your API does not append the brand name. The missing signature causes a mismatch.
-- **Line break differences:** Your template uses `\n` for line breaks but your API sends `\r\n` (Windows-style line breaks). Different line break characters cause comparison failures.
-- **Character encoding:** Your template uses Unicode characters (like ₹ or —) but your SMS is encoded in GSM-7. Characters outside the GSM-7 character set are either dropped or replaced, causing template mismatches.
+- **Category.** The login template is registered as a service message. TRAI's [commercial communication regulations](https://www.trai.gov.in/sites/default/files/2026-11/CR_10112026.pdf) (read on 25 December 2026) list "OTPs for authentication, such as app login, password reset, two-factor authentication" there. Promotional words in the text make it a promotional message.
+- **Exact text.** Print the string your code sends and compare it with the registered template, character by character. Remove trailing spaces, curly quotes and emoji.
+- **Chain.** Your provider is in the telemarketer chain declared on your DLT portal.
+- **Every operator.** One test message has been delivered to a Jio, an Airtel, a Vi and a BSNL SIM.
 
-### Test Template Matching in Staging
+The rejections these prevent are in the [debugging guide for undelivered OTPs](/blog/otp-sms-delivery-failure-india-debugging-guide-2026). This is informational content, not legal advice.
 
-Before going to production, send test messages with your actual DLT template and verify delivery on real SIMs across Jio, Airtel, Vi, and BSNL. Do not rely on sandbox environments alone — real carrier scrubbing behaviour can differ from sandbox simulation. If you use a managed service like [StartMessaging](/otp-api), DLT template matching is handled automatically because our infrastructure uses pre-approved templates that are guaranteed to pass scrubbing.
+## Sends and retries: what to do with each answer
 
-### Avoid Content That Triggers Scrubbing
+Decide the reaction to every answer before launch, because a wrong retry either sends two codes or hides a failure. Create one idempotency key per OTP and keep it for every retry of that OTP.
 
-Even with a valid template, certain content patterns in your dynamic variables can trigger additional scrubbing. Avoid placing URLs, phone numbers, or anything that looks like promotional content inside your OTP variable values. The variable should contain only the OTP code and basic metadata (app name, expiry time). Keep variables clean and predictable.
+| Answer to `POST /otp/send` | Do this |
+|---|---|
+| `201` | Store `data.requestId` and `data.messageId`, then show the code screen |
+| No answer, or a `5xx` | Repeat after 2 seconds with the same key; stop after two repeats |
+| `409 IDEMPOTENCY_IN_PROGRESS` | Wait a few seconds, then repeat with the same key |
+| `409 IDEMPOTENCY_CONFLICT` | Your bug: the key was reused for another number or code. Alert yourself and create one key per OTP |
+| `429 RATE_LIMIT_EXCEEDED` | More than 200 sends in 10 seconds: wait for `Retry-After` |
+| `400 RATE_LIMIT_EXCEEDED` | More than 3 OTPs to this number in 5 minutes: show a countdown, do not retry |
+| `400 OTP_SEND_FAILED` | Not charged. Offer Resend or another channel |
+| `400 INSUFFICIENT_BALANCE`, `401`, `403` | Alert yourself: every user is failing |
+| `400 VALIDATION_ERROR` | Show the number field again |
 
-## Checklist 3: Timing, Expiry, and User Experience
+The 2-second wait and the two repeats are our choice; the codes are from the [SMS OTP API reference](/docs/sms/send-sms). When the user taps Resend, that is a new OTP with a new key. Pace it with a [server-side resend timer](/blog/otp-resend-cooldown-implementation), because a disabled button alone does not stop a script or a second tab.
 
-OTP delivery failures are not always technical — sometimes the message arrives but the user experience around it causes the verification to fail. Codes that expire too quickly, UIs that do not explain what to expect, and resend buttons that trigger too soon all contribute to perceived delivery failures.
+Do not build a retry on "not delivered yet". The first SMS may still arrive, and the user then holds two codes. Our SMS OTP API does not fail over to another route or channel by itself, so a fallback is a decision in your code: the [SMS and email fallback design](/blog/sms-otp-email-fallback-architecture) has one that keeps a single valid code.
 
-### Set Realistic Expiry Times
+## The waiting screen: assume some codes come late
 
-OTP codes that expire in under 2 minutes cause unnecessary failures on congested networks. During peak hours (9–11 AM, 7–9 PM IST), carrier networks in tier-2 and tier-3 cities can take 8–15 seconds for SMS delivery. Add DLT scrubbing latency (1–3 seconds) and handset processing time, and a 60-second expiry is dangerously tight.
+Design the screen for the user whose SMS has not arrived, because the others never look at it.
 
-Recommended expiry settings:
-- **Minimum:** 2 minutes (120 seconds)
-- **Recommended:** 5 minutes (300 seconds)
-- **Maximum:** 10 minutes (600 seconds) — beyond this, the security benefit of a time-limited code diminishes
+- **Expiry.** A code from the StartMessaging API is valid for 5 minutes, allows 3 tries and works once. Count down from `data.expiresAt`, not from a timer of your own.
+- **The number, partly masked,** as in `Sent to +91 98*****210`, with an Edit link.
+- **A resend countdown** of 30 to 60 seconds, and the words "use the newest code" after a resend.
+- **Autofill.** The fixed message carries no app hash, so on Android use the SMS User Consent API and not SMS Retriever; on iPhone mark the field `oneTimeCode`. [OTP autofill on Android and iOS](/blog/otp-autofill-android-ios-sms-retriever) has the code.
+- **A way out** when the timer ends: another channel, and one line about the spam folder and mobile signal.
 
-Read our detailed guide on [OTP expiry and attempt limits](/blog/otp-expiry-attempt-limits) for balanced defaults based on risk level.
+## Run the acceptance test: eight checks, one SMS
 
-### Show Clear UI Copy
+Run this from the production server with the production key, to a phone in your hand. It covers checks 3, 5 and 7 and the whole life of a code. It needs Node.js 20.6 or newer and no packages.
 
-When the user taps "Send OTP," your UI should immediately:
+```javascript
+// otp-acceptance.mjs
+// Usage: node --env-file=.env otp-acceptance.mjs +919876543210
+// Use a handset you own. One SMS goes out: at most Rs 0.25.
+import { randomUUID } from 'node:crypto';
+import { createInterface } from 'node:readline/promises';
 
-1. Show a message confirming that an SMS is being sent to the displayed phone number (mask the middle digits for privacy: +91 98****3210)
-2. Display a visible countdown timer before the resend button becomes active (30–60 seconds recommended)
-3. Support paste from SMS where the platform allows it — on Android, use the [SMS Retriever API](/blog/otp-autofill-android-ios-sms-retriever) for zero-touch autofill
+const BASE = process.env.STARTMESSAGING_BASE_URL ?? 'https://api.startmessaging.com';
+const phoneNumber = process.argv[2];
+let failures = 0;
 
-Users who see clear feedback ("SMS sent — arriving in a few seconds") are significantly less likely to file support tickets or abandon the flow compared to users who see no feedback and a greyed-out screen.
+function check(name, passed, detail = '') {
+  if (!passed) failures += 1;
+  console.log(`${passed ? 'PASS' : 'FAIL'}  ${name}${detail ? `: ${detail}` : ''}`);
+}
 
-### Rate-Limit Resend Requests
+async function call(method, path, body, headers = {}) {
+  const response = await fetch(`${BASE}${path}`, {
+    method,
+    headers: { 'Content-Type': 'application/json', 'X-API-Key': process.env.STARTMESSAGING_API_KEY, ...headers },
+    body: body && JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const json = await response.json().catch(() => null);
+  return { http: response.status, code: json?.error?.code, data: json?.data, replayed: response.headers.get('idempotent-replayed') };
+}
 
-Expose a resend button only after a cooldown period. Implementing escalating cooldowns (30 seconds for first resend, 60 seconds for second, 120 seconds for third) prevents both user frustration and SMS pumping attacks. After 3–5 failed attempts on the same number, block further OTP requests for that number for 15–30 minutes.
+// 1. The key works from this server, and the wallet can pay.
+const wallet = await call('GET', '/wallet/balance');
+check('key and wallet', wallet.http === 200 && wallet.data.otpsRemaining > 0, wallet.code ?? `${wallet.data?.otpsRemaining} OTPs left`);
 
-## Checklist 4: Retries, Failover, and Provider Resilience
+// 2. A malformed number is refused, so your form must handle a 400.
+const malformed = await call('POST', '/otp/send', { phoneNumber: '9876543210' });
+check('number without +91 is refused', malformed.code === 'VALIDATION_ERROR', malformed.code);
 
-Automatic retries sound helpful in theory, but blind retries can duplicate messages, violate rate limits, and create a worse experience than a single failed delivery. Implement retries carefully with explicit rules.
+// 3 and 4. One send, then the same request again: a retry must not send twice.
+const key = { 'X-Idempotency-Key': randomUUID() };
+const sent = await call('POST', '/otp/send', { phoneNumber }, key);
+check('send accepted', sent.http === 201, sent.code ?? sent.data?.status);
+if (sent.http !== 201) process.exit(1);
+const retry = await call('POST', '/otp/send', { phoneNumber }, key);
+check('retry sends nothing new', retry.replayed === 'true' && retry.data?.messageId === sent.data.messageId);
 
-### Retry Rules
+// 5. The status reaches delivered while the code is still valid.
+let message;
+for (const wait of [2, 5, 10, 20, 40, 80, 120]) {
+  await new Promise((resolve) => setTimeout(resolve, wait * 1000));
+  message = (await call('GET', `/messages/${sent.data.messageId}`)).data;
+  if (['delivered', 'failed'].includes(message?.status)) break;
+}
+check('delivered before expiry', message?.status === 'delivered', message?.failureReason ?? message?.status);
 
-- **Do not retry on user-initiated resend.** When the user taps "Resend OTP," generate a new code, invalidate the old one, and send a fresh message. Do not replay the original API call.
-- **Do retry on transient provider errors.** If your SMS API returns a 5xx error or a timeout, retry once with exponential backoff (wait 2 seconds, then 4 seconds). Do not retry more than twice — if the provider is down, a third attempt will not help.
-- **Do not retry on hard errors.** If the API returns a 4xx error (invalid number, blocked number, insufficient balance), retrying is pointless. Log the error and surface it to the user as an appropriate message.
+// 6 to 8. A code with a typing mistake, the right code, then the right code a second time.
+const terminal = createInterface({ input: process.stdin, output: process.stdout });
+const code = (await terminal.question('Code on the phone: ')).trim();
+terminal.close();
+const { requestId } = sent.data;
+const typo = `${code.slice(0, -1)}${(Number(code.at(-1)) + 1) % 10}`;
+check('wrong code is refused', (await call('POST', '/otp/verify', { requestId, otpCode: typo })).code === 'OTP_INVALID');
+check('right code verifies', (await call('POST', '/otp/verify', { requestId, otpCode: code })).data?.verified === true);
+check('code works only once', (await call('POST', '/otp/verify', { requestId, otpCode: code })).code === 'OTP_ALREADY_VERIFIED');
 
-### Multi-Provider Failover
+console.log(failures ? `${failures} failed` : 'all checks passed');
+process.exitCode = failures ? 1 : 0;
+```
 
-If your product sends high volumes (50,000+ OTPs/month), configure a secondary SMS provider as failover. The architecture is straightforward: attempt delivery through Provider A, and if Provider A returns a failure or does not deliver within your SLA (typically 5–10 seconds), automatically retry through Provider B with the same OTP code.
+We ran it on 25 December 2026 against a local stand-in that answers in the API reference's response shape, with a scripted phone and code. It has not been run against the live API. This is what it printed:
 
-Prefer providers that offer transparent delivery status codes so you can distinguish between soft failures (temporary carrier congestion) and hard failures (invalid number, DND-blocked number). [StartMessaging's API](/otp-api) provides detailed delivery status callbacks and handles multi-carrier failover internally, so you get built-in resilience without managing multiple provider integrations.
+```text
+PASS  key and wallet: 9362 OTPs left
+PASS  number without +91 is refused: VALIDATION_ERROR
+PASS  send accepted: sent
+PASS  retry sends nothing new
+PASS  delivered before expiry: delivered
+Code on the phone: 482913
+PASS  wrong code is refused
+PASS  right code verifies
+PASS  code works only once
+all checks passed
+```
 
-## Checklist 5: What to Measure and Monitor
+A second run with a wrong key failed the first three checks with `UNAUTHORIZED`, sent no SMS and stopped there. Run the test once per operator if you can borrow the SIMs; to measure how long delivery takes, use the [OTP speed test](/blog/sms-otp-slow-delivery-fix-india), which sends enough messages to mean something.
 
-You cannot improve OTP deliverability without measuring it. At minimum, track these five metrics and set up alerts for anomalies.
+## What to watch after launch
 
-### Core Metrics
+Watch five figures, and alert on a change from your own normal week. A fixed target copied from a blog is too strict for one app and too loose for another.
 
-| Metric | What it tells you | Alert threshold |
+| Figure | How to calculate it | Alert when |
 |---|---|---|
-| Send acceptance rate | % of API calls that return success | Below 98% — investigate API errors |
-| Delivery success rate | % of sent messages confirmed delivered | Below 95% — investigate carrier issues |
-| Time-to-deliver (P50/P95) | How long messages take to reach the user | P95 above 10 seconds — investigate routing |
-| Verify success rate | % of delivered OTPs that are correctly entered | Below 85% — investigate UX or expiry issues |
-| Cost per successful verification | Total SMS cost ÷ successful verifications | Rising trend — investigate retry waste |
+| Accepted sends | `201` answers ÷ send calls | It drops, or any `401`, `403` or `INSUFFICIENT_BALANCE` appears |
+| Delivery rate | Delivered ÷ sent | It is well below the same weekday's average |
+| Delivery time | p50 and p95 of `deliveredAt` minus `createdAt` | p95 rises above its recent range |
+| Verified share | Verified ÷ sent | It falls while the delivery rate holds: codes arrive and are not used |
+| Wallet | `otpsRemaining` from `GET /wallet/balance` | It is under three days of sends |
 
-### Slice by Carrier and Region
-
-If your SMS provider exposes carrier-level delivery data, slice your metrics by carrier (Jio, Airtel, Vi, BSNL) and by region (metro, tier-2, tier-3). Delivery issues are often carrier-specific or region-specific — a national average of 96% delivery can mask a 70% delivery rate on BSNL in specific circles.
-
-### Vendor Comparison Methodology
-
-When comparing SMS vendors, use the same traffic profile and the same time window. Sending 100 test messages on a Saturday afternoon and comparing the delivery rate to your production provider's weekday metrics is not a valid comparison. Our [OTP API pricing comparison for India](/blog/otp-api-pricing-comparison-india) explains how to compare total cost of verification (including failed deliveries and retries), not just per-SMS price.
+There are no delivery webhooks on the SMS API, so the second and third figures come from polling `GET /messages/:id`. [Calculating a delivery rate](/blog/otp-delivery-rates-india) has the query and the sample sizes below which a dip is only chance, and [why OTP delivery is slow](/blog/otp-delivery-delay-fix) reads the time figure. The response does not name the recipient's operator, so a per-operator split needs your own label.
 
 ## Frequently Asked Questions
 
-**Q: Why is my OTP not being received on BSNL numbers in India?**
+**Q: What is OTP deliverability?**
 
-A: BSNL has consistently lower SMS delivery rates than Jio, Airtel, and Vi, particularly in rural circles. Common causes include slower DLT scrubbing infrastructure, network congestion during peak hours, and outdated SMSC (Short Message Service Centre) hardware in certain circles. If you see a pattern of BSNL failures, consider adding voice OTP as a fallback for BSNL numbers specifically. StartMessaging's multi-carrier routing automatically selects the optimal route for BSNL delivery.
+A: It is how reliably a code reaches the user's phone in time to be used. It depends on your part (a valid number, an approved message, safe retries), on the provider's route and the operator, and on the phone being on and in signal. A checklist fixes the first part and helps you spot problems in the other two.
 
-**Q: Should I use SMS Retriever API or request SMS permission for OTP autofill?**
+**Q: Which phone number format should an OTP API in India get?**
 
-A: Use SMS Retriever API. Requesting `READ_SMS` permission is invasive, triggers Google Play policy reviews, and makes users uncomfortable. SMS Retriever requires no runtime permission — it listens for SMS messages containing a specific hash and auto-fills the OTP code without accessing the full SMS inbox. Read our [SMS Retriever implementation guide](/blog/otp-autofill-android-ios-sms-retriever) for the step-by-step setup.
+A: `+91` followed by ten digits with no spaces, for example `+919876543210`. That is the E.164 form. On StartMessaging any other format answers `400 VALIDATION_ERROR` and no SMS is created.
 
-**Q: What delivery rate should I expect for OTP SMS in India?**
+**Q: Should my app retry automatically when an OTP is not delivered?**
 
-A: With a properly configured DLT-compliant setup, you should see 95–98% delivery rates on Jio and Airtel, 92–96% on Vi, and 85–93% on BSNL. If your rates are below these benchmarks, the issue is likely in your template matching, number formatting, or provider routing — not in the carrier network. Read our [OTP delivery rate benchmarks for India](/blog/otp-delivery-rates-india) for detailed carrier-by-carrier data.
+A: No. Retry only a request that got no answer, and with the same idempotency key. A message that is still `sent` may yet arrive, so give the user a Resend button after 30 to 60 seconds and offer another channel.
 
-**Q: How does StartMessaging handle OTP deliverability automatically?**
+**Q: Should I use SMS Retriever or ask for SMS permission on Android?**
 
-A: StartMessaging's OTP API handles E.164 normalization, DLT template matching, multi-carrier routing, automatic retries on transient failures, and real-time delivery tracking — all at ₹0.25 per OTP. You send one API call with a phone number, and the platform handles number validation, template compliance, carrier selection, and delivery confirmation. [Sign up free](https://app.startmessaging.com/register) and test delivery on your own numbers.
+A: Neither, if the message is fixed, as it is on StartMessaging. SMS Retriever needs an app hash in the text. The SMS User Consent API needs no permission and no change to the message. Reading the inbox also breaks on Android 17, where [most apps that target API level 37 get OTPs three hours late](/blog/android-17-otp-sms-withheld-sms-retriever-migration).
+
+---
+
+Run the acceptance test on the day before launch and again after any change to the key, the server or the send route. You need an API key and a finished KYC, which usually takes 1 to 2 business days, so [create the account](https://app.startmessaging.com/register) first.

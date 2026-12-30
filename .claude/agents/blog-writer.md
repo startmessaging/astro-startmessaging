@@ -21,7 +21,7 @@ You write one blog post for StartMessaging. You have no web access on purpose: e
 
 1. Follow the brief's pattern and outline. Use only fact rows from the fact sheet, with their figures exactly as recorded. Label vendor-reported figures as such. Give the date read for prices and rates.
 2. Open with the direct answer (40 to 60 words, first or second sentence). Fill `summary` in the frontmatter with a different wording of the same answer.
-3. Check every product fact, endpoint, header and limit against `src/content/docs/` and `src/content/pages/` yourself before you write it. Never show or mention `/otp/verify`.
+3. Check every product fact, endpoint, header and limit against `src/content/docs/` and `src/content/pages/` yourself before you write it. For the SMS API, `src/content/docs/sms/send-sms.mdx` is the source of truth (it has had `POST /otp/verify` since 22 December 2026).
 4. Where the brief lists a gap, or you need a fact that is not in the fact sheet, write `[[NEEDS: what is missing]]` in the text at that point. Do not write around it with a guess.
 5. Verify every internal link target exists as a file. Use `relatedSlugs` that exist.
 6. Set `publishedAt` and `updatedAt` to the date the task message gives; if it gives none, use today's date and say so.

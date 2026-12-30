@@ -1,8 +1,8 @@
 ---
-title: "OTP for School and Coaching Apps in India"
-description: "OTP design for K-12 schools and coaching apps in India: parent OTP for attendance, fee payment OTP, exam-day check-in, and DPDP-aware data minimisation."
+title: "OTP for School and Coaching Apps in India: Flows, Rules, Cost"
+description: "OTP flows for school and coaching apps in India: parent login, fee confirmation and exam-day check-in, what DPDP rule 10 asks for under-18 users, and the cost."
 publishedAt: "2026-04-30"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: use-cases
 country: "in"
 author: "StartMessaging Team"
@@ -19,88 +19,140 @@ relatedSlugs:
   - "otp-coworking-membership-india"
   - "otp-gym-fitness-apps-india"
 featured: false
+summary: "School and coaching apps in India use OTP for four things: parent login, a confirmation step before fee payment, exam-day check-in and staff login. Each delivered OTP costs ₹0.25. For students under 18, the DPDP Rules ask you to check that the parent is an identifiable adult, which an OTP to a phone number does not show on its own."
 ---
 
+A school or coaching app in India needs four OTP flows: parent login in place of shared passwords, a confirmation step before fee payment, exam-day check-in, and staff login. Each is one SMS at ₹0.25 when delivered. For students under 18, an OTP alone does not give the verifiable parental consent the DPDP Act asks for.
 
-K-12 schools and coaching institutes operate consumer-grade apps with
-        institutional data. The OTP layer needs to reach parents (not always
-        the student), gate fee payments cleanly, and respect [DPDP](/blog/dpdp-act-sms-otp-india-developer-compliance-guide-2027) rules
-        around minor users.
+This playbook is for teams building apps for K-12 schools and coaching institutes. It sets out each flow, the rules for under-18 users in the [DPDP](/blog/dpdp-act-sms-otp-india-developer-compliance-guide-2027) Act and Rules, the cost at three sizes and the order to build in. The examples use the StartMessaging [OTP API](/otp-api). This is informational content, not legal advice.
 
+## The Four OTP Flows and What Each Replaces
 
-## Why Education Apps Need Careful OTP Design
+A school or coaching app has four places where a one-time code earns its SMS. The parent, not the student, is the account holder in all but the last.
 
+| Flow | Trigger | What it replaces | Timing |
+|---|---|---|---|
+| Parent sign-up and login | The parent enters the mobile number on the admission record | A shared password, or a login printed on the fee card | Code valid 5 minutes, 3 tries, single use |
+| Fee payment confirmation | The parent taps Pay | Nothing at the bank: it confirms who is paying before your app hands over to the payment gateway | Just before the redirect |
+| Exam-day check-in | The student reaches the desk at a test centre | A signature register | Sent at the desk, not an hour earlier |
+| Teacher and staff login | A staff member signs in on a new device | Shared admin passwords | Each new device or session |
 
-- Most users are minors; parents are the legal account-holder.
-- Fees flow real money and need RBI-grade auth.
-- DPDP Act has special protections for children's data.
-- Teachers and admin staff need separate role-based access.
+Two limits shape the design. Through the StartMessaging OTP API every code goes out as one fixed message: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." The SMS cannot carry the school's name or say "fee" or "exam", so the screen that asks for the code has to say what it is for. And the API sends OTPs only. Attendance alerts, fee reminders and exam timetables are not OTPs: send those from the [WhatsApp](/whatsapp) side on approved templates to parents who opted in, or ask us about other SMS types, which our terms of use say are available on request with your own DLT header and templates.
 
+### Parent login
 
+The parent's number comes from the admission form. The app sends a code to it and checks the code before it shows anything about the child. Students then use a PIN or profile under the parent's account, which keeps the child's own phone number out of your database.
 
-## OTP Flows in School / Coaching Apps
+The send and the check are two HTTP requests. This one sends the code; the response carries `data.requestId`.
 
+```bash
+curl -X POST https://api.startmessaging.com/otp/send \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -H "X-Idempotency-Key: $(uuidgen)" \
+  -d '{
+    "phoneNumber": "+919876543210"
+  }'
+```
 
-- Parent sign-up OTP.
-- Student PIN linked to parent account.
-- Fee-payment OTP — bank-issued.
-- Exam-registration OTP.
-- Exam-day attendance OTP.
-- Report-card view OTP.
-- Teacher login OTP.
+This one checks what the parent typed. Verifying is free.
 
+```bash
+curl -X POST https://api.startmessaging.com/otp/verify \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -d '{
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "otpCode": "482913"
+  }'
+```
 
+A wrong code answers `400 OTP_INVALID`, a late one `410 OTP_EXPIRED`, and a fourth OTP to the same number inside 5 minutes answers `400 RATE_LIMIT_EXCEEDED`. Put a resend timer of 30 to 60 seconds on the screen so parents do not hit that limit.
 
-## Parent-OTP for Minor Students
+### Fee payment confirmation
 
-DPDP Act requires verifiable parental consent for minors. The OTP
-        gives you that audit trail. Pattern:
+The app OTP and the bank's authentication are two different things. Your OTP confirms that the person about to pay is the parent on the account, which matters on a tablet the family shares. The payment itself is authenticated on the gateway's page by the parent's bank or card issuer, under RBI's rules, and that step is not yours to build. The [RBI Authentication Directions developer guide](/blog/rbi-authentication-directions-2025-developer-guide) covers it.
 
+### Exam-day check-in
 
+For a coaching institute running a test series, the code replaces the register at the door. The desk staff open the student's record, the app sends a code to the registered number, and the student or parent types it on a tablet that faces them. The SMS says not to share the code, so staff should never ask to hear it. Send it at the desk: a code lives for 5 minutes, so a code sent an hour before the test is dead on arrival.
 
-- Parent registers their phone at admission.
-- Student gets a PIN linked to the parent account.
-- Sensitive actions push fresh OTP to parent.
+Entry is the one moment a school app sends in bursts, and the API limits are the thing to plan around: 200 requests in 10 seconds on send and on verify, and 1,200 requests a minute per IP across all endpoints.
 
+Say 3,000 students check in during the 30 minutes before a test. That is 3,000 sends plus 3,000 verifies, or 6,000 requests in 30 minutes: 200 a minute, well inside the limit. Now say all 3,000 arrive in the same 2 minutes. That is 3,000 requests a minute, over the 1,200 a minute limit, and the API answers `429` with a `Retry-After` header. Stagger entry by batch or hall, queue the sends, and honour `Retry-After`. Our guide to [OTP rate limit errors](/blog/otp-rate-limit-error-fix) has the retry code.
 
+## Rules for Under-18 Users: What the DPDP Act Asks
 
-## Fee-Payment OTP
+A parent OTP does not, on its own, give you verifiable parental consent. The duties below come into force on 13 May 2027 and were read on 24 December 2026 in the Gazette text of the Digital Personal Data Protection Act, 2023 and the DPDP Rules, 2025.
 
-Standard payment-gateway OTP applies. Layer:
+- **Who is a child.** Anyone who has not completed eighteen years (section 2(f)). That is nearly every student.
+- **What is required.** Section 9(1) requires "verifiable consent of the parent" before any personal data of a child is processed.
+- **How it is verified.** Rule 10 requires due diligence to check that "the individual identifying herself as the parent is an adult who is identifiable". The check is made against reliable identity and age details you already hold, or details the person provides, or a virtual token from an authorised entity such as a Digital Locker service provider.
+- **What an OTP shows.** That someone holds the phone. It does not show that the holder is an identifiable adult.
 
+Schools start from a better place than most apps. If the admission record already holds the parent's identity and age details, rule 10(1)(a) lets you rely on "reliable details of identity and age of the individual available with the Data Fiduciary". The OTP then ties the app session to the mobile number on that record. If you hold no such details, collect them or accept a Digital Locker token before the child's account is created, and store the check with its time.
 
+Three more rules matter to this sector.
 
-- Application OTP to confirm parent identity.
-- Bank-issued OTP for the actual payment.
-- Receipt SMS to parent with UTR.
+- **Tracking and ads.** Section 9(3) bans "tracking or behavioural monitoring of children or targeted advertising directed at children".
+- **The education exemption.** Rule 12 and the Fourth Schedule switch sections 9(1) and 9(3) off for an educational institution, but only for tracking and behavioural monitoring "for the educational activities of such institution" or "in the interests of safety of children enrolled with such institution". Attendance and progress tracking by the school can sit inside that condition. Marketing cannot. Whether an app run by a separate company counts as the institution is a question for your counsel.
+- **Retention.** Rule 8(3) requires processing records to be kept for at least one year and then erased, so an erasure request from a parent removes the account data while the request log runs out its year.
 
+The penalty ceiling for breaching the children's provisions is ₹200 crore under the Schedule to the Act. Our [OTP data privacy guide](/blog/otp-data-privacy-india) covers the notice and the log rules that apply to every user, child or adult.
 
+## What It Costs at Three Sizes
 
-## Exam-Day Check-In
+OTP cost is the number of delivered codes multiplied by ₹0.25. The table assumes one parent account per student and five OTPs per account a month: four logins and one fee confirmation. Those are our assumptions, so replace them with your own.
 
-For coaching institutes running test series:
+| Institute | Students | OTPs a month | Cost a month at ₹0.25 |
+|---|---|---|---|
+| Coaching centre | 300 | 300 × 5 = 1,500 | ₹375 |
+| School | 1,500 | 1,500 × 5 = 7,500 | ₹1,875 |
+| Chain of schools | 20,000 | 20,000 × 5 = 100,000 | ₹25,000 |
 
+A code is charged only when the operator confirms delivery, so a failed message costs nothing. The only thing added is Razorpay's gateway fee when you top up: 2% plus GST on that fee. An exam day adds one OTP per student who checks in.
 
+The cheapest saving is fewer logins. If a parent stays signed in on her own phone for 30 days, four logins a month become one, and the school in the table drops from 7,500 to 3,000 OTPs, or ₹750.
 
-- Issue exam-OTP at T-1 hour.
-- Centre admin scans student card; system asks for OTP.
-- Verified entry mark in attendance log.
+## Setup Order
 
+Build the parent login first, because every other flow depends on a verified parent account.
 
+1. Create a StartMessaging account and complete the one-time KYC and mobile verification. The docs say approval usually takes 1 to 2 business days, and the API answers `403` until then.
+2. Build parent login with send and verify, a resend timer, and a clear line on the screen saying what the code is for.
+3. Add the notice beside the phone field and the parent identity check that rule 10 asks for, before any child's profile is created.
+4. Add the fee confirmation step in front of the gateway redirect.
+5. Add exam-day check-in with staggered entry and a send queue.
+6. Move alerts and reminders that are not OTPs to WhatsApp templates or to another SMS type.
 
-## DPDP and Minor-User Considerations
+## What to Measure
 
+Five numbers tell you whether the flows work. All of them come from your own logs and the API's responses.
 
-- Minors' data must be processed only with verifiable parental consent.
-- OTP audit trail is the easiest way to prove this.
-- Right to erasure must be honoured for parent-deletion requests.
-- Read  [our DPDP / OTP guide](/blog/otp-data-privacy-india).
+- **Delivery share:** `delivered` against `failed` from `GET /messages/:id`. The SMS API has no delivery webhooks, so poll it.
+- **Verification share:** verified codes against `OTP_EXPIRED` and `OTP_INVALID`.
+- **Resends per login:** a high figure usually means the screen does not explain the code or the timer is too short.
+- **OTPs per parent per month:** this is your cost driver.
+- **`429` responses on exam days:** any at all means entry needs more staggering.
 
+## Frequently Asked Questions
 
+**Q: Is a parent OTP enough for verifiable parental consent under the DPDP Act?**
 
-## FAQ
+A: No. Rule 10 of the DPDP Rules, 2025 asks you to check that the person identifying as the parent is an identifiable adult, from identity and age details you hold, details she provides, or a Digital Locker token. An OTP shows only that someone holds the phone. Use it to tie the session to the number on the admission record.
 
-[StartMessaging](/dlt-free-otp) handles parent OTPs,
-        teacher OTPs and exam-day OTPs on a single API — DLT-cleared so your
-        institute can launch the app fully compliant on day one.
+**Q: Can the school's name appear in the OTP SMS?**
 
+A: Not through the StartMessaging OTP API. Every OTP goes out as one fixed approved message with no app or brand name, which is what lets you send without your own DLT registration. Say what the code is for on the screen that asks for it.
+
+**Q: Can we send fee reminders and attendance alerts through the OTP API?**
+
+A: No. The self-serve OTP API sends one-time passwords only. Use WhatsApp templates for reminders and alerts to parents who opted in. Our terms of use say other SMS types, and sending on your own DLT header and templates, are available on request.
+
+**Q: How much does OTP cost for a school app?**
+
+A: ₹0.25 per delivered OTP. A school with 1,500 students and five OTPs per parent a month sends 7,500 OTPs, which is ₹1,875 a month, plus Razorpay's gateway fee on wallet top-ups. Longer sessions on a parent's own phone cut the count.
+
+---
+
+Ship the parent login first, with the notice and the identity check in place before the first child's profile is created. [StartMessaging](/dlt-free-otp) sends the OTPs on its own registered header, so the institute needs no DLT registration for them: [create an account](https://app.startmessaging.com/register) and start the KYC today.

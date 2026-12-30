@@ -1,119 +1,148 @@
 ---
-title: "OTP for Event Ticketing and Bookings in India"
-description: "How concert, IPL and movie ticketing apps in India use OTP for sign-up, queue protection, payment and entry-gate checks, with patterns that survive 50x spikes."
+title: "OTP for Event Ticketing in India: Sale Day, Transfers, Gates"
+description: "Event ticketing OTP in India: verify fans before the sale opens, protect ticket transfers with a code, keep SMS away from the gate, and what one event costs."
 publishedAt: "2026-04-29"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: use-cases
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "event ticketing otp"
-  - "movie ticket otp india"
   - "concert ticket otp"
+  - "movie ticket otp india"
   - "ipl ticket otp"
-  - "event booking sms"
   - "ticket entry otp"
+  - "ticket transfer verification"
 relatedSlugs:
   - "otp-travel-hotel-booking-india"
   - "otp-bot-attacks-traffic-pumping"
   - "otp-rate-limiting-guide"
   - "otp-gaming-fantasy-india"
 featured: false
+summary: "Verify phone numbers in the days before a big sale, not in its first minute. Send a second code when a ticket is transferred, and scan a changing QR code at the gate with no SMS at all. For a 40,000-seat event with 1,00,000 fans registering, that is about 1,16,500 codes, or ₹29,125 on our assumptions."
 ---
 
+Event ticketing OTP is a timing problem: fans arrive in one minute when the sale opens and in one hour at the gate. Send codes at neither. Verify numbers in the days before, use a code to protect ticket transfers, and scan a QR code at entry. Each delivered SMS costs ₹0.25.
 
-Event ticketing is the most extreme OTP workload most teams ever ship.
-        IPL final tickets, BookMyShow concerts, and on-sale-now releases
-        compress what would otherwise be a year of sign-ups into a thirty-
-        minute window. Your OTP layer either survives or your trending hashtag
-        is "site down" on Twitter.
+This page is for teams selling tickets to concerts, matches and festivals. It does the arithmetic for a sale and for a stadium gate, shows how to move a ticket to a friend without leaving two valid copies, and works out the cost for one event. The examples use the StartMessaging [OTP API](/otp-api).
 
+## When should a ticketing app send a code?
 
-## Why Ticketing Apps Burn OTPs
+At three quiet moments, and at neither of the two loud ones.
 
+| Moment | Code by SMS? | Why |
+|---|---|---|
+| Fan registers, days before the sale | Yes | One verified number per account, with time to spare |
+| Sale opens | Not for registered fans | A queue of SMS codes is slower than the queue for tickets |
+| Payment | Not yours | The bank or wallet runs its own check |
+| Ticket moves to someone else | Yes, one to each side | A ticket is changing hands |
+| Entry at the gate | No | Scan a QR code from the app |
+| Help desk, for a phone that cannot show the ticket | Yes, if the SIM works | The desk needs proof of the current holder's number |
 
-- First-time users sign up at sale time.
-- Queue-protection codes resent every refresh.
-- Payment OTPs from issuing banks.
-- Booking-confirmation SMS.
-- Entry-gate OTPs at the venue.
+Every code is the same SMS: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." It names no event or seat, so your page has to say what it is for. E-tickets, gate changes and "sale starts in one hour" notices are not OTPs. Send them by email, or as templates from your own WhatsApp Business Account through the [WhatsApp API](/whatsapp).
 
+## How do you survive the minute the sale opens?
 
+By having nothing to verify. Our API takes 200 requests in 10 seconds on send and on verify, and 1,200 a minute per IP across all endpoints. A sign-in uses two requests, one to send and one to verify.
 
-## OTP Flows in Event Ticketing
+Say 1,00,000 fans want to sign in.
 
+| When they verify | Requests a minute | Against 1,200 a minute |
+|---|---|---|
+| All in the first 10 minutes of the sale | 20,000 | 17 times over; at the limit it would take 167 minutes |
+| Spread over the 7 days before | About 20 on average | Well inside |
 
-- **Account / login OTP** — phone-first auth, often the user's very first interaction.
-- **Queue / virtual-waiting-room OTP** — confirms the user is real before granting a spot in the buy queue.
-- **Payment OTP** — issued by the bank.
-- **Booking confirmation SMS** — transactional, contains the e-ticket QR.
-- **Entry-gate OTP** — short-lived code emitted only on arrival.
+A higher limit is available on request, and it does not change the advice. A fan who waits even 30 seconds for an SMS has lost their place, and will press "Resend" while they wait.
 
+1. **Open registration a week early.** Verify the number, take the name, and let the fan save a payment method with your gateway.
+2. **Close the easy door on sale day.** Registered fans go straight to the queue. New numbers can still register, behind them.
+3. **Tie the queue place to the account,** not to the browser tab, so a refresh does not send anything or lose anything.
+4. **Cap tickets per account in the database.** A verified number makes each account cost a SIM. It does not make a tout honest, so the cap has to do the rest.
 
+Scripts will find the registration form as well. Limits per device and per IP are in the [OTP rate limiting guide](/blog/otp-rate-limiting-guide), and the wider attack is described in [OTP bot attacks and traffic pumping](/blog/otp-bot-attacks-traffic-pumping).
 
-## Surviving the Sale-Open Spike
+## Should the gate check an OTP?
 
-The defensive stack:
+No. It is slower than a scan, and it depends on the phone network in the one place where 40,000 people are using it.
 
+Take 40,000 people, 40 lanes and 90 minutes. That is 1,000 people a lane. If a scan takes 3 seconds, a lane needs 50 minutes. If each person waits for an SMS and types it, say 20 seconds in all, the same lane needs over five and a half hours. Those timings are assumptions, so test your own at a small event. The API limit bites too: if half the crowd comes in the last 30 minutes, codes for them would need 1,333 requests a minute.
 
+Use a QR code that changes instead. Your server gives the app a secret for that one ticket and version: an HMAC of the two, made with a master key that only your server and scanners hold. The app uses the secret to sign the current half-minute, and draws the result with the ticket id and version. Never put the master key in the app, or any fan could draw a valid code for any ticket. Make a new one for each event, in case a scanner goes missing.
 
-- **No monthly-minimum provider.** 50× spike = 50× SMS bill if you size for off-peak.
-- **Multi-provider failover.** One operator throttling your sender ID kills your sale.
-- **Per-phone rate limits.** Block at 5 OTPs / hour per number.
-- **Per-IP and device fingerprint limits.** Block bot farms.
-- **Captcha at the OTP send step.** Adds 200 ms of human friction; saves thousands of fraudulent SMS.
+A screenshot sent to a friend is dead within a minute, and a scanner can check the signature with no signal. In our Node.js test, the secret for one ticket could not make a valid code for another, or for its own ticket once the scanner had the new version. Each scanner still has to remember which tickets it has let in, and share that list with the other lanes.
 
+Keep the SMS code for the help desk. When someone's app will not open, staff find the ticket and send a code to its current holder's number. If the phone is dead, no code will help, and a person has to check an identity document against the current holder's name.
 
+## How do you transfer a ticket without leaving two valid copies?
 
-## Fraud Defences
+Check a code from the current holder, then move the ticket in one database statement that also kills the old QR code. One person often buys for four, and the four arrive separately, so transfers are normal use and not an edge case.
 
+1. The holder picks a ticket and types the friend's mobile number. Your server saves a pending transfer with the ticket's current version.
+2. A code goes to the holder. Read their number **from the account in the ticket's `holder_id`**, never from the request or the original booking. A thief with an open session would otherwise send the code to their own phone.
+3. The holder types it, and gets a link to pass to the friend.
+4. The friend opens the link and verifies the number saved on the transfer, with a code of their own.
+5. The ticket moves, once.
 
-- **OTP traffic pumping** — see  [our defence guide](/blog/otp-bot-attacks-traffic-pumping) .
-- **Account farms.** Verify+kyc only at first purchase to deter bulk-account creation for resale.
-- **SIM-swap account takeover.** Recent port-out is a red flag; require step-up auth.
+The last step and the gate scan can happen in the same second. Each is a single conditional update, so only one can win.
 
+```sql
+-- Transfer: only if the sender still holds it and nobody has used it.
+UPDATE tickets
+   SET holder_id = :recipient, qr_version = qr_version + 1
+ WHERE id = :ticket AND holder_id = :sender
+   AND qr_version = :version AND scanned_at IS NULL;
 
-
-## Entry-Gate OTPs
-
-At the venue, an entry-gate OTP is the friction-free way to verify the
-        ticket-holder is the booker — without scanning paper. Pattern:
-
-
-
-- User taps "Show entry code" in the app.
-- Backend generates a 4-digit code, sends it with `/otp/send`, and stores the returned `otpRequestId` against the ticket.
-- Gate scanner asks for the code. Backend verifies it via `/otp/verify` with that `otpRequestId` (StartMessaging enforces expiry and attempt limits).
-- Ticket marks "used".
-
-
-
-## Compliance Notes
-
-
-- OTP SMS — service-implicit DLT category.
-- Confirmation SMS — transactional.
-- Promo "sale starts in 1 hour" — promotional, requires consent.
-
-
-
-## Reference Implementation
-      
-```
-// Queue-OTP with idempotency to survive refresh storms
-// otp = crypto.randomInt(100000, 1000000).toString(), generated on your backend
-POST /otp/send  { "phoneNumber": "+91...", "variables": { "otp": otp }, "idempotencyKey": userQueueToken }
-// 201 -> data.otpRequestId (store it for /otp/verify), data.messageId (for GET /messages/:id)
+-- Gate scan: only the current version, only once.
+UPDATE tickets
+   SET scanned_at = CURRENT_TIMESTAMP
+ WHERE id = :ticket AND qr_version = :version AND scanned_at IS NULL;
 ```
 
+Treat "0 rows changed" as a refusal in both cases. We ran these on 25 December 2026 in SQLite and PostgreSQL 17. In 200 races on each between a transfer and a scan of the old code, exactly one succeeded every time, and of 50 transfers sent together, one did. We did not run the SMS steps against the live API.
 
-Code samples for Node, Python, Django, Java are in 
-        [our tutorials library](/blog).
+Scanners that work offline know only what they last downloaded. Close transfers before the gates open, say two hours, and load the final list after that.
 
+A transfer code stops a stolen session from moving a ticket. It does not stop resale, because a tout can hand over a ticket with a perfectly valid transfer. If the organiser forbids resale, limit each ticket to one transfer and publish the rule.
 
-## FAQ
+## What does it cost for one event?
 
-[StartMessaging](/dlt-free-otp) is built for
-        elastic, bursty Indian SMS workloads — no monthly minimums, multi-
-        provider failover, idempotency keys baked in.
+₹29,125 for a 40,000-seat event on the assumptions below, most of it registration. A code at the gate would add ₹10,000 and a longer queue.
 
+| Code | Assumption | OTPs | Cost at ₹0.25 |
+|---|---|---|---|
+| Registration | 1,00,000 fans, one code each | 1,00,000 | ₹25,000 |
+| Transfers | One ticket in five, two codes each | 16,000 | ₹4,000 |
+| Help desk | About one person in 80 | 500 | ₹125 |
+| **Total** | | **1,16,500** | **₹29,125** |
+
+Only delivered codes are charged, verifying is free, and there is no monthly fee between events. Razorpay's fee, 2% plus GST on that fee or about ₹24 on ₹1,000, is added when you top up the prepaid wallet; nothing else is added at checkout. Top up before registration opens, and watch `otpsRemaining` in `GET /wallet/balance`, because an empty wallet stops the codes with `400 INSUFFICIENT_BALANCE`.
+
+Our SMS goes to Indian `+91` numbers only. For fans coming from abroad, send the same code by email.
+
+## In what order should you build it?
+
+1. Finish KYC and mobile verification on the StartMessaging account. Approval usually takes 1 to 2 business days, and the API answers `403` until then.
+2. Build early registration, and ask for a higher limit if your sums need one. The [limits page](/limits) says it is available on request.
+3. Add the changing QR code and the offline scanner list.
+4. Add transfers with the two updates above.
+5. Rehearse the sale and the gate at a small event before the large one.
+
+Then measure the share of buyers who had registered early, codes sent during the first 10 minutes of the sale (aim for few), scans refused for an old version, and codes that end `failed` in `GET /messages/:id`. Fare sales have a milder version of the same peak, covered in [OTP for travel and hotel booking](/blog/otp-travel-hotel-booking-india).
+
+## Frequently Asked Questions
+
+**Q: Can the OTP SMS carry the ticket or a QR code?**
+
+A: No. The OTP API sends one fixed text message with a code and nothing else. Show the ticket in your app, and send a copy by email or a WhatsApp template.
+
+**Q: Does an OTP stop ticket touts and bots?**
+
+A: Only partly. It makes every account need a mobile number that receives SMS. Add a ticket cap per account, limits per device and IP, and one transfer per ticket, because a tout can own many SIMs.
+
+**Q: What happens if a ticket holder's phone is dead at the gate?**
+
+A: An OTP cannot help, because it needs the phone. Send the person to a help desk that checks an identity document against the current holder's name, and marks the ticket as used from there.
+
+---
+
+Open registration a week before your next sale and watch how few codes the sale itself needs. [Create a StartMessaging account](https://app.startmessaging.com/register) to begin the KYC.

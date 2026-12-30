@@ -1,8 +1,8 @@
 ---
 title: "What is Flash Call Authentication? (And Should You Use It?)"
-description: "Flash call authentication explained: how a missed call verifies a phone number without an OTP, where it works and fails, and why Indian regulators pushed back."
+description: "Flash call authentication explained: a missed call whose number carries the code. How it works, where it fails, and Google Play's 27 January 2027 change."
 publishedAt: "2026-04-25"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
@@ -19,117 +19,125 @@ relatedSlugs:
   - "silent-authentication-vs-otp-india"
   - "what-is-otp"
 featured: false
+summary: "Flash call authentication verifies a phone number with a call that is never answered: the last digits of the calling number are the code, and an app reads them so the user types nothing. It needs an Android app that can see the incoming number, and Google Play ends the call-log route for that on 27 January 2027."
 ---
 
+What is flash call authentication? It verifies a phone number with a call that is never answered: a system rings the number and hangs up, and the last digits of the calling number are the code. An app reads those digits, so the user types nothing. The catch is that the app must be able to see who called.
 
-Flash call authentication promises a simpler, cheaper, and faster
-        version of SMS OTP: instead of typing a code, the user's phone
-        receives a missed call from a number whose last few digits 
-        *are* the OTP, and the app reads those digits automatically.
-        Where it works, it is genuinely magical. The catch is that it works in
-        fewer places than vendors will tell you, and Indian regulators have
-        had specific concerns.
+This page is the definition, for someone new to the method, with the Google Play policy date that decides how it works on Android from 2027. StartMessaging does not offer flash call: our [OTP API](/otp-api) sends the code by SMS. Prices, TRAI's text and the break-even against a ₹0.25 SMS are in [flash call vs SMS OTP](/blog/flash-call-verification-india-vs-sms-otp-developer-review).
 
+## How Flash Call Authentication Works
 
-This guide covers **what flash call authentication is**,
-        the precise mechanism, where it shines, where it breaks, and how to
-        decide whether to add it to your verification stack.
+A flash call turns a caller ID into a [one-time password](/blog/what-is-otp): the verification vendor owns a range of phone numbers, picks one whose last digits are the code, and calls the user from it for a moment. Five things happen in order.
 
+| Step | Who does it | What happens | What can go wrong |
+|---|---|---|---|
+| 1 | The user | Enters a phone number in your app | Nothing yet |
+| 2 | Your backend | Asks a flash call vendor to verify that number | The vendor refuses the request |
+| 3 | The vendor | Chooses a calling number whose last digits are the code, rings the user and ends the call before it is answered | The call does not reach the phone, or arrives without the number |
+| 4 | The app | Sees the calling number and sends its last digits to your backend | The app is not allowed to see the number |
+| 5 | Your backend or the vendor | Compares those digits with the code that was issued | The digits arrive after the code has expired |
 
-## Flash Call — Definition
+Nobody speaks on the call and nobody answers it. What the user would see, if they looked, is a missed call from a number they do not know. In a made-up example, a missed call from a number ending in 482913 carries the code 482913.
 
-**Flash call authentication** is a phone-number
-        verification technique in which the verification system places a brief
-        call to the user's number, then hangs up before the user can
-        answer. The last 3–6 digits of the calling number serve as the OTP.
-        The user's app reads those digits from the call log and
-        auto-fills the verification field — no SMS, no typing.
+### Words you will meet
 
+| Term | Meaning |
+|---|---|
+| CLI | Calling line identification: the number shown for the caller. In a flash call it carries the code |
+| Call log | The phone's list of recent calls. On Android, reading it needs the `READ_CALL_LOG` permission |
+| Number range | The block of calling numbers a vendor uses, so that the last digits can vary from call to call |
+| Missed call verification | A different method: the user calls a number shown on screen and the system recognises the caller |
+| A2P call | Application-to-person call: TRAI's term for a call placed by software |
 
-## How a Flash Call Authenticates a Number
+## What Changes on Android on 27 January 2027
 
+From 27 January 2027, Google Play no longer permits an app to read the call log in order to verify an account. That closes the way flash call has worked on Android until now.
 
-- Backend triggers a flash-call request. The verification provider allocates a temporary outbound number whose suffix is the "OTP".
-- The provider places a call from that number to the user. The call rings briefly (1–3 seconds) and is hung up before the user answers.
-- The Android app — having been granted  `READ_CALL_LOG` permission — sees the missed call entry, extracts the suffix, and submits it to your backend automatically.
-- Backend verifies that the suffix matches what the provider said it would be, and marks the phone as verified.
+Until that date, an app captures the flash call through the `READ_CALL_LOG` permission. Google Play restricts that permission and lists flash call as a reviewed exception, "Account verification via phone call", described as "receipt of a phone call is confirmed by verifying the number in a call log". Google's [Use of SMS or Call Log permission groups](https://support.google.com/googleplay/android-developer/answer/10208820) page, read on 24 December 2026, now carries a notice: "Our SMS and Call Log Permissions policy will no longer permit account verification via phone call as a use case for the READ_CALL_LOG permission", marked "effective January 27, 2027".
 
+Google names four things to use in its place:
 
+| Replacement | What it is | Is it still a flash call? |
+|---|---|---|
+| Digital Credentials API | The phone proves its number through the mobile operator, with no call and no SMS. Google calls this the recommended solution | No. This is the idea behind [silent authentication](/blog/what-is-silent-authentication) |
+| SMS Retriever API | An SMS OTP that the app reads without any SMS permission | No. This is SMS OTP with autofill |
+| SMS User Consent API | One tap lets the app read a single SMS, for messages that cannot carry an app hash | No. This is SMS OTP with one-tap autofill |
+| Incoming Call Retriever API | The app is told the number of one incoming call from a range it names in advance | Yes |
 
-## Pros and Cons
-### Pros
+The last row is where flash call lives on from 2027. Google's [Incoming Call Retriever reference](https://developers.google.com/android/reference/com/google/android/gms/auth/api/phone/IncomingCallRetrieverClient), read on 24 December 2026, says the API works "by intercepting an incoming call matching a specific phone number range without the need for broad READ_CALL_LOG permissions". Four details on that page shape what you can build:
 
+- The method is marked for API level 29, which is Android 10, so older phones are out.
+- It "rejects the first incoming call within the phone range" you supply, within a timeout.
+- It shows the user a consent screen before it listens.
+- Access is not open to every app: the page asks developers to fill in a form.
 
-- 50–70% cheaper than SMS OTP.
-- Faster — no SMS network hop, often verified in 5 seconds.
-- No DLT or template approvals.
-- No SMS scrubbing risk.
+In short: an app on Google Play that reads the call log for verification has to change before 27 January 2027, and a flash call after that date depends on an API that Google grants on request.
 
+## Flash Call, Missed Call and Voice OTP Compared
 
-### Cons
+Three verification methods use a phone call, and only flash call hides the code in the caller's number.
 
+| Method | Who calls whom | Where the proof is | What the user does |
+|---|---|---|---|
+| Flash call | The system calls the user and hangs up | In the last digits of the calling number | Nothing, if the app captures the call |
+| Missed call verification | The user calls a number shown on screen | In the user's own number, which the system sees | Places one call |
+| Voice OTP | The system calls the user and speaks | In a code read aloud | Answers, listens and types |
 
-- Android-only in practice — iOS does not allow apps to read the call log.
-- Requires an installed app — not usable in web flows.
-- Some Android skins / regions strip incoming-call metadata for privacy.
-- Regulatory uncertainty in India.
-- Permission fatigue —  `READ_CALL_LOG` is one of Google's most strictly policed permissions; Play Store review may push back.
+Voice OTP is defined in [what voice OTP is](/blog/what-is-voice-otp), with the build in the [voice OTP guide](/blog/voice-otp-india-developer-guide-when-to-use-build-2026). Flash call also has a manual form: where the app cannot capture the call, the user opens the list of recent calls and types the last digits themselves. That works on any phone, and it is slower than typing a code from an SMS.
 
+## Where Flash Call Breaks
 
+Flash call breaks wherever software cannot read the calling number, and that covers more users than it serves.
 
-## Flash Call in India
+- **iPhone.** Apple's CallKit documentation for `CXCall` (`developer.apple.com/documentation/callkit/cxcall`, read on 25 December 2026) lists five attributes of a call, and none is the caller's number. An iPhone app cannot capture a flash call.
+- **The web.** A web page has no access to phone calls. Flash call needs an installed app.
+- **Android before version 10,** and any app that has not been granted the Incoming Call Retriever, once the call-log route closes.
+- **A call that arrives without its number.** The method depends on the full calling number reaching the handset unchanged. We have no figures for how often that fails on Indian networks.
+- **A list price well above an SMS.** The one India rate we found printed is Dexatel's $0.02255 per attempt (`https://dexatel.com/pricing/flash-call/`, read in a browser on 25 December 2026), charged for busy, rejected and unanswered calls too. At ₹92.8311 per US dollar, the FBIL reference rate shown on rbi.org.in for 24 December 2026, that is about ₹2.09, or 8.4 times a ₹0.25 SMS OTP.
+- **Rules written for calls.** A flash call is a call placed by software. TRAI's regulations define that as an A2P call and have the sender declare such calls to the operator in advance, and operators are told to watch for very short calls to many recipients. No TRAI text we read names flash calls, for or against.
 
-TRAI and the major Indian telecom operators have been wary of flash
-        call authentication. Concerns include:
+The last two points are worked through, with the sources, in the comparison linked at the top. What a call from an unknown or foreign number shows on the screen is covered in [CNAP and voice OTP](/blog/cnap-caller-name-display-voice-otp-india).
 
+## Should You Use Flash Call?
 
+Use flash call only if you have an Android app with enough logins to justify a second integration, and keep SMS OTP for everyone it cannot serve. Find your situation.
 
-- **Bypassing DLT.** Flash call dodges the SMS DLT framework, which regulators see as a hole in the compliance regime.
-- **Cost-shifting.** Flash calls reuse network signalling without revenue, which operators have publicly objected to.
-- **Permission concerns.** Reading call logs is sensitive and DPDP-relevant.
+| Your situation | What to do |
+|---|---|
+| A website, or an app with many iPhone users | SMS OTP. Flash call cannot be captured there |
+| A small or new Android app | SMS OTP. One method for every user is simpler than two |
+| A large Android app reading the call log today | Plan the change before 27 January 2027: request the Incoming Call Retriever, or move to another method |
+| A large Android app weighing flash call for cost | Get a written India quote first, then run the break-even in the comparison post |
+| You want no typing and no call | Look at the Digital Credentials API route that Google recommends |
+| You want less typing with SMS | Add SMS autofill; the [OTP autofill guide](/blog/otp-autofill-android-ios-sms-retriever) shows how |
 
+Whatever you choose, flash call is never the only method in an app. Some users will be on a phone or a network where the call is not captured, so every flash call flow needs a code by text behind it. On Android, Google's [SMS Retriever API](https://developers.google.com/identity/sms-retriever/overview) reads the code with no tap when you can add your app's hash to the message, and the SMS User Consent API does it with one tap when the message is fixed, as ours is.
 
+StartMessaging's part is that text. The OTP API sends one fixed approved message to an Indian mobile number at ₹0.25 per delivered OTP, generates the code if you do not supply one, and checks it with `POST /otp/verify`. We have no flash call, missed call or voice product.
 
-As of 2026 there is no outright ban, but the practical effect is that
-        flash call delivery is unpredictable on Indian networks — large
-        carriers may rate-limit or filter the traffic.
+## Frequently Asked Questions
 
+**Q: What is a flash call in OTP verification?**
 
-## When to Use It (and When Not To)
+A: It is a call that rings a phone briefly and is ended before anyone answers. The last digits of the number that called are the verification code. An app on the phone reads those digits and sends them to the server, which confirms that the user holds the number. No voice is played and no SMS is sent.
 
-Flash call may be a fit when:
+**Q: Is flash call authentication still allowed on Android?**
 
+A: Reading the call log for it is permitted on Google Play only until 27 January 2027, according to Google's SMS and Call Log permissions page read on 24 December 2026. After that, a flash call has to use Google's Incoming Call Retriever API, which needs Android 10 or later, a consent screen and access granted through a form.
 
+**Q: Does flash call work on iPhone?**
 
-- You have an installed Android app.
-- SMS cost is dominating your unit economics at scale.
-- Your users are in markets where flash call is unambiguously permitted.
+A: Not automatically. Apple's CallKit documentation lists no attribute of a call that gives an app the caller's number, so an iPhone app cannot read the digits. The user would have to look at recent calls and type them, which is slower than an SMS code. Send iPhone users an SMS OTP.
 
+**Q: Is flash call the same as missed call verification?**
 
+A: No. In a flash call the system calls the user, and the code is in the system's calling number. In missed call verification the user calls a number shown on the screen, and the system recognises the user's own number. Neither reads a code aloud, which is what a voice OTP does.
 
-Skip flash call when:
+**Q: Does StartMessaging offer flash call authentication?**
 
+A: No. StartMessaging sends SMS OTP in India through its OTP API at ₹0.25 per delivered OTP, and WhatsApp authentication templates through its WhatsApp API. It has no flash call, missed call or voice OTP product. A flash call would come from a separate vendor, with our SMS OTP as the fallback.
 
+---
 
-- You serve a primarily web or iOS audience.
-- You are operating exclusively in India and need predictable delivery.
-- You cannot justify the call-log permission to Play Store review.
-
-
-
-## Alternatives
-
-
-- [SMS OTP](/blog/what-is-sms-otp) — the universal baseline.
-- [Silent network authentication](/blog/what-is-silent-authentication)  — carrier-side proof of possession, no permissions needed.
-- Android [SMS Retriever API](https://developers.google.com/identity/sms-retriever)  — auto-fill the SMS OTP without granting SMS-read permissions. Often the right balance.
-
-
-
-## FAQ
-
-For Indian apps, the pragmatic stack is 
-        [SMS OTP via StartMessaging](/dlt-free-otp) with
-        Android SMS Retriever for auto-fill. Flash call adds complexity and
-        regulatory exposure that rarely pays back.
-
+For most Indian apps the answer is SMS OTP with autofill, and flash call only after a quote and a pilot say otherwise. To set up the SMS side with [no DLT registration](/dlt-free-otp), [create an account](https://app.startmessaging.com/register).

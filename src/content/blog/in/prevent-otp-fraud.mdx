@@ -1,361 +1,218 @@
 ---
-title: "How to Prevent OTP Fraud and SMS Pumping"
-description: "Learn what SMS pumping and OTP fraud are, how artificial inflation attacks work, detection signals, prevention techniques, and how to protect your SMS budget."
+title: "How to Prevent OTP Fraud in India: Four Types, Four Fixes"
+description: "Prevent OTP fraud by naming the type first: SMS pumping, code guessing, stolen codes or fake accounts. The control for each, a tested guard and a response plan."
 publishedAt: "2026-02-01"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "SMS pumping"
-  - "OTP fraud"
-  - "SMS fraud prevention"
-  - "artificial inflation attack"
-  - "SMS toll fraud"
-  - "OTP abuse prevention"
-  - "SMS pumping India"
-  - "prevent OTP spam"
+  - "prevent otp fraud"
+  - "otp fraud"
+  - "otp fraud prevention india"
+  - "sms fraud prevention"
+  - "sms pumping india"
+  - "otp abuse prevention"
+  - "fake account otp verification"
+  - "prevent otp spam"
 relatedSlugs:
   - "otp-rate-limiting-guide"
   - "otp-security-best-practices"
+  - "sms-pumping-fraud-india-otp-detection-prevention"
+  - "otp-smishing-phishing-prevention"
 featured: false
+summary: "OTP fraud comes in four types with different victims. Pumping and bombing cost you SMS money, so limit sends. Guessing needs a cap on tries that cannot be raced. Stolen codes need a hold on new devices. Fake accounts pass the OTP check honestly, so move the reward and check the number's risk instead."
 ---
 
+To prevent OTP fraud, name the type first, because there are four and each needs a different fix. Pumping and bombing attack your SMS bill: add a challenge and send limits. Guessing needs a cap on tries. Stolen codes need a hold on new devices. Fake accounts pass the check honestly, so change what they earn.
 
-SMS pumping is one of the most financially damaging attacks targeting OTP systems. Unlike
-        traditional hacking attempts that aim to steal data, SMS pumping exploits your OTP
-        infrastructure to generate profit for the attacker at your expense. If your OTP system lacks
-        proper protections, a single attack can cost thousands of rupees in minutes.
+This guide is a triage page for a team that runs an app for Indian users on an [OTP API](/otp-api). It tells you which fraud you are looking at, gives the first control for each, and links to the post that builds it. Two parts are worked out here because our other guides do not cover them: a cap on tries across codes, and fake accounts. The response plan is near the end. This is informational content, not legal advice.
 
+## Which kind of OTP fraud are you facing?
 
-This guide explains how SMS pumping works, how to detect it, and the layered prevention
-        techniques that protect your application and budget.
+Ask who loses money, then look at one ratio: codes sent against codes entered correctly.
 
+| What you see | Type | Who loses | First control |
+|---|---|---|---|
+| Sends jump, correct entries stay flat | Pumping or bombing | You, through the SMS bill, and the people whose phones ring | A challenge before the send, limits per number and per IP |
+| Many wrong codes on one number | Guessing | The owner of that account | A cap on tries that counts across codes |
+| Everything looks normal, then a user reports a loss | A stolen code: phishing, a scam call or a SIM swap | The user, and you if you must make it good | A hold on risky actions from a new device |
+| Sign-ups and correct entries both rise, but nobody stays | Fake accounts, made to collect a reward | You, through bonuses and credits | Rules on the reward, and a check on the number |
 
-## What is SMS Pumping?
+The third and fourth rows are the hard ones. In both, every code is real and every check passes. No rate limit will show them, because the fraud is in what happens after the login.
 
-SMS pumping (also called Artificially Inflated Traffic or AIT) is a fraud scheme where an
-        attacker triggers large volumes of SMS messages from your application to phone numbers they
-        control or have revenue-sharing agreements with. The attacker profits from the traffic while
-        you pay the SMS delivery costs.
+## How do you stop fraud against your SMS bill?
 
+Refuse the request before it becomes an SMS. A script that finds an open send form can run a list of numbers through it, and you pay for each message that arrives.
 
-The attack specifically targets OTP and verification endpoints because these are designed to
-        send SMS to any phone number provided, with minimal validation. An attacker does not need to
-        compromise your system; they simply use your OTP endpoint as designed, but with fraudulent
-        phone numbers.
+On our API the price is ₹0.25 per delivered OTP, and sends are capped at 200 requests in 10 seconds. A script at that ceiling reaches 72,000 an hour: 72,000 × ₹0.25 = ₹18,000. The payout that makes pumping worthwhile, a share of the fee on foreign numbers, does not work here, because the API accepts Indian mobile numbers only and answers `400 VALIDATION_ERROR` to the rest.
 
+Four checks belong in front of the send, in this order:
 
-SMS pumping has become increasingly prevalent globally, with businesses losing an estimated
-        $2-3 billion annually to this type of fraud. In India, the relatively low cost of SMS makes
-        individual attacks smaller, but the volume can still be significant.
+1. The number is a ten-digit Indian mobile number.
+2. A bot challenge has been passed, and your server has confirmed the token.
+3. The number and the IP address are both under their limits.
+4. The day's budget for OTPs is not used up.
 
+The guide to [OTP bombing](/blog/otp-bombing-api-protection-india-developer-guide-2026) builds all four in one tested route. If it is happening now, open the [SMS pumping runbook](/blog/sms-pumping-fraud-india-otp-detection-prevention) instead: it starts with pausing the route. The numbers behind each limit are in the [rate limiting guide](/blog/otp-rate-limiting-guide).
 
-## How the Attack Works
+## How do you stop code guessing?
 
-The anatomy of an SMS pumping attack follows a consistent pattern:
+Cap the tries on the phone number, not only on each code, and count the try before the code is compared. The API already ends a code after 3 wrong tries. A guesser then asks for another code, and at 3 codes in 5 minutes that is 9 tries every 5 minutes, or 2,592 a day: a 0.26% chance of hitting a 6-digit code on one account.
 
+A cap of 10 tries an hour cuts that to 240 a day, a 0.024% chance. The guard below raises the count first, in one atomic step, and only then asks the API to compare the code.
 
+```javascript
+// try-guard.js: cap code entries per phone number, then verify with the API.
+// Node.js 18 or newer, npm install ioredis.
+import Redis from 'ioredis';
 
-- **Target identification:** The attacker finds a website or API endpoint that sends SMS OTPs. They test it to confirm there are no rate limits or verification requirements before the SMS is sent.
-- **Number acquisition:** The attacker obtains a set of phone numbers. These might be premium-rate numbers where the attacker receives a per-message payment, numbers from complicit telecom operators who share revenue, or simply random numbers used to inflate traffic volumes that benefit a middleman in the SMS delivery chain.
-- **Automated triggering:** Using scripts or bots, the attacker sends hundreds or thousands of OTP requests to your endpoint, each with a different phone number from their list.
-- **Revenue collection:** The attacker or their telecom partner receives a portion of the SMS delivery fee for each message sent to their numbers.
-- **You pay the bill:** Your SMS provider charges you for every message delivered, regardless of whether the recipient was a legitimate user.
+const API = process.env.STARTMESSAGING_BASE_URL ?? 'https://api.startmessaging.com';
+const MAX_TRIES = 10; // per number, right or wrong
+const WINDOW_SECONDS = 3600; // counted from the first try
 
+// One retry, so a Redis outage fails the login quickly instead of hanging it.
+export const redis = new Redis(process.env.REDIS_URL ?? 'redis://127.0.0.1:6379', { maxRetriesPerRequest: 1 });
+const keyFor = (phone) => `otp:tries:${phone}`;
 
-
-The attack is especially insidious because each individual request looks legitimate: a single
-        OTP sent to a single phone number. Only the pattern across many requests reveals the fraud.
-
-
-## The Real Cost of SMS Pumping
-
-The financial impact goes beyond the direct SMS charges:
-
-
-
-- **SMS costs:** At Rs 0.25-0.35 per SMS, 10,000 fraudulent messages cost Rs 2,500-3,500. Larger attacks can reach 100,000+ messages.
-- **Provider penalties:** SMS providers may suspend your account if they detect abnormal traffic patterns, blocking OTP delivery to your real users.
-- **Delivery degradation:** High-volume abuse can trigger spam filters at the telecom operator level, reducing delivery rates for your legitimate OTPs.
-- **Reputation damage:** If your sender ID is flagged for spam, rebuilding trust with telecom operators takes weeks or months.
-- **Engineering time:** Investigating the attack, implementing fixes, and coordinating with your SMS provider consumes valuable engineering resources.
-
-
-
-## Detection Signals
-
-Detecting SMS pumping requires monitoring patterns rather than individual requests. Watch for
-        these signals:
-
-
-### Volume Anomalies
-
-
-- **Sudden traffic spikes:** OTP send volume jumps 5-10x above your baseline within minutes.
-- **Off-peak surges:** High OTP volume during hours when your user base is typically inactive (e.g., 2-5 AM IST for a consumer app).
-- **Steady high-rate traffic:** Unusually consistent request rates (e.g., exactly 10 requests per second for 30 minutes), which indicate bot behaviour rather than organic human traffic.
-
-
-
-### Number Patterns
-
-
-- **Sequential numbers:** OTP requests for +91-9000000001, +91-9000000002, +91-9000000003 in rapid succession.
-- **Same number prefix:** Many requests targeting numbers that share the same first 7-8 digits, suggesting a block of numbers owned by the same entity.
-- **International numbers:** A sudden increase in OTP requests for non-Indian numbers when your user base is primarily Indian.
-- **Premium-rate number ranges:** Numbers belonging to known premium-rate ranges or country codes associated with SMS fraud.
-
-
-
-### Conversion Anomalies
-
-
-- **Zero verification rate:** OTPs are sent but never verified. A normal verification rate is 60-80%. During an attack, it drops to near 0%.
-- **No preceding user activity:** OTP requests arrive without corresponding page views, app opens, or registration attempts.
-- **Single IP, multiple numbers:** Hundreds of OTP requests from the same IP address for different phone numbers.
-
-
-
-## Prevention Techniques
-
-Effective SMS pumping prevention requires multiple layers. No single technique is sufficient,
-        because attackers adapt to each individual defence.
-
-
-## Rate Limiting as First Defence
-
-Rate limiting is your most impactful protection. Apply limits at every level:
-
-      
-```typescript
-// Multi-layer rate limiting for OTP sends
-const rateLimits = {
-  // Per phone number: prevents flooding a single number
-  perPhone: { window: '10m', max: 3 },
-
-  // Per IP address: catches single-source attacks
-  perIp: { window: '10m', max: 20 },
-
-  // Per API key: caps total sends for your application
-  perApiKey: { window: '1h', max: 500 },
-
-  // Global: circuit breaker for your entire system
-  global: { window: '1m', max: 100 },
-};
-
-async function checkAllRateLimits(
-  phoneNumber: string,
-  ip: string,
-  apiKey: string
-): Promise<{ allowed: boolean; reason?: string }> {
-  const checks = await Promise.all([
-    checkLimit(\`phone:\${phoneNumber}\`, rateLimits.perPhone),
-    checkLimit(\`ip:\${ip}\`, rateLimits.perIp),
-    checkLimit(\`apikey:\${apiKey}\`, rateLimits.perApiKey),
-    checkLimit('global', rateLimits.global),
-  ]);
-
-  const blocked = checks.find(c => !c.allowed);
-  return blocked || { allowed: true };
+/** Raises the count first, in one atomic step, and says whether this try is allowed. */
+async function takeTry(phone) {
+  const replies = await redis
+    .multi()
+    .set(keyFor(phone), 0, 'EX', WINDOW_SECONDS, 'NX') // starts the window only if none is open
+    .incr(keyFor(phone))
+    .exec();
+  const [error, used] = replies[1];
+  if (error) throw error;
+  return used <= MAX_TRIES;
 }
-```
 
+/** phone and requestId come from your server's own record of the pending login, not from the browser. */
+export async function verifyCode({ phone, requestId, otpCode }) {
+  if (!(await takeTry(phone))) return { ok: false, code: 'NUMBER_LOCKED' };
 
-For a detailed guide on implementing each layer, see our 
-        [OTP rate limiting guide](/blog/otp-rate-limiting-guide).
-
-
-## Phone Number Intelligence
-
-Before sending an OTP, validate the phone number for signs of fraud:
-
-
-
-- **Format validation:** Reject numbers that do not match a valid E.164 format for the expected country.
-- **Country filtering:** If your application serves Indian users, restrict OTP sends to +91 numbers. Block or require additional verification for international numbers.
-- **Number type lookup:** Use a phone number intelligence API to determine whether the number is a mobile, landline, VoIP, or premium-rate number. Block OTPs to non-mobile numbers.
-- **Disposable number detection:** Maintain or subscribe to a list of known disposable/virtual number ranges and block OTPs to these.
-
-
-      
-```typescript
-// Phone number validation before OTP send
-function validatePhoneNumber(phoneNumber: string): {
-  valid: boolean;
-  reason?: string;
-} {
-  // Must be E.164 format
-  if (!/^\\+\\d{10,15}$/.test(phoneNumber)) {
-    return { valid: false, reason: 'Invalid phone number format' };
-  }
-
-  // Restrict to Indian numbers if applicable
-  if (!phoneNumber.startsWith('+91')) {
-    return { valid: false, reason: 'Only Indian numbers are supported' };
-  }
-
-  // Indian mobile numbers: +91 followed by 6-9 and 9 more digits
-  if (!/^\\+91[6-9]\\d{9}$/.test(phoneNumber)) {
-    return { valid: false, reason: 'Invalid Indian mobile number' };
-  }
-
-  // Block known disposable number ranges (example)
-  const disposableRanges = ['+919000000', '+919999999'];
-  if (disposableRanges.some(range => phoneNumber.startsWith(range))) {
-    return { valid: false, reason: 'Number range not allowed' };
-  }
-
-  return { valid: true };
-}
-```
-
-
-## CAPTCHA and Proof of Work
-
-Adding a CAPTCHA before the OTP send step dramatically reduces automated attacks. The
-        attacker's script cannot solve CAPTCHAs at scale without significant cost, making the
-        attack unprofitable.
-
-
-Options in order of user experience impact (lowest friction first):
-
-
-
-- **Invisible reCAPTCHA or hCaptcha:** Runs in the background with no user interaction in most cases. Only shows a challenge for suspicious traffic.
-- **Turnstile (Cloudflare):** Non-interactive challenge that validates browser behaviour. No visual puzzle for the user.
-- **Interactive CAPTCHA:** Image selection or text challenges. Higher friction but most effective against sophisticated bots.
-- **Client-side proof of work:** Require the browser to solve a computational puzzle before the OTP request is accepted. This adds a small delay (1-3 seconds) for legitimate users but makes bulk requests extremely slow for attackers.
-
-
-
-For API-only integrations (where there is no browser), require authenticated sessions
-        (JWT or API key) before allowing OTP sends. This ensures that only your application can
-        trigger OTPs, not an attacker hitting your endpoint directly.
-
-
-## Geographic Restrictions
-
-If your user base is primarily in India, restrict OTP delivery to Indian phone numbers. This
-        eliminates an entire class of SMS pumping attacks that target international premium-rate
-        numbers.
-
-
-
-- Block all OTP sends to numbers outside your supported countries.
-- If you must support international numbers, require additional verification (email confirmation, CAPTCHA) before sending an international OTP.
-- Apply stricter rate limits to international numbers (e.g., 1 per hour instead of 3 per 10 minutes).
-- Monitor the country distribution of OTP sends. A sudden spike in any country you do not actively serve is a strong fraud signal.
-
-
-
-## Monitoring and Alerting
-
-Detection is as important as prevention. Set up the following monitors:
-
-
-### Real-Time Alerts
-
-
-- **Volume threshold:** Alert when OTP sends exceed 2x your normal peak within any 5-minute window.
-- **Verification rate drop:** Alert when the send-to-verify ratio drops below 30% over a 15-minute window (normal is 60-80%).
-- **New country detected:** Alert when OTPs are sent to a country code that has not appeared in the last 30 days.
-- **Cost threshold:** Alert when daily SMS spend exceeds a configurable limit.
-
-
-
-### Daily Reports
-
-
-- Top 10 phone numbers by OTP volume (identify persistent abuse)
-- Top 10 IP addresses by OTP volume (identify bot sources)
-- OTP send volume by hour (spot off-peak anomalies)
-- Verification success rate by hour (correlate with potential attacks)
-- Country distribution of OTP sends (catch geographic anomalies)
-
-
-      
-```typescript
-// Monitoring query: detect potential SMS pumping
-// Run every 5 minutes
-async function detectSmsPumping() {
-  const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000);
-
-  // Check volume spike
-  const recentSends = await db.otpRequests.count({
-    where: { createdAt: MoreThan(fiveMinutesAgo) },
+  const response = await fetch(`${API}/otp/verify`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-API-Key': process.env.STARTMESSAGING_API_KEY },
+    body: JSON.stringify({ requestId, otpCode }),
+    signal: AbortSignal.timeout(10_000),
   });
+  const result = await response.json();
+  if (!response.ok) return { ok: false, code: result.error.code };
 
-  const baselinePerFiveMin = await getBaselineOtpVolume(); // Your normal rate
-  if (recentSends > baselinePerFiveMin * 2) {
-    await alertTeam('OTP volume spike detected', {
-      current: recentSends,
-      baseline: baselinePerFiveMin,
-      multiplier: (recentSends / baselinePerFiveMin).toFixed(1),
-    });
-  }
+  // The API says which number the code was sent to. Never sign in any other one.
+  if (result.data.phoneNumber !== phone) return { ok: false, code: 'NUMBER_MISMATCH' };
 
-  // Check verification rate
-  const recentVerified = await db.otpRequests.count({
-    where: {
-      createdAt: MoreThan(fiveMinutesAgo),
-      verifiedAt: Not(IsNull()),
-    },
-  });
-
-  const verifyRate = recentSends > 0 ? recentVerified / recentSends : 1;
-  if (verifyRate < 0.3 && recentSends > 20) {
-    await alertTeam('Low OTP verification rate — possible SMS pumping', {
-      sends: recentSends,
-      verified: recentVerified,
-      rate: (verifyRate * 100).toFixed(1) + '%',
-    });
-  }
+  await redis.del(keyFor(phone)); // a correct code clears the count
+  return { ok: true, phone: result.data.phoneNumber };
 }
 ```
 
+The order is the point. If your code reads the count, compares the code and then adds one, parallel requests all read the same low number and all get compared. In our test of that version, with a comparison that takes 5 ms, 200 of 200 parallel guesses reached it against a limit of 10. With the guard above, 10 did and 190 were answered `NUMBER_LOCKED`.
 
-## How StartMessaging Protects You
+`try-guard.js` passed `node --check` and ran on 25 December 2026 with Node.js 26.4.0, ioredis 6.2.0 and a local Valkey 9.1.2. The API was replaced by a local stand-in, so no SMS was sent. The right code was refused while the number was locked, a correct entry cleared the count, and further tries did not extend the hour.
 
-[StartMessaging](/features) implements multiple layers of SMS pumping
-        protection automatically:
+Three details to keep when you adapt it:
 
+- **Bind the entry to a login.** Take the number and the request id from your own session. If anyone can submit a code for any number, anyone can lock a stranger out.
+- **Fail closed.** If Redis is down the function throws, in well under a second in our test. Answer with an error, not with a login.
+- **Tell the user.** "Too many wrong codes. Try again in an hour, or use your email" is better than a silent refusal.
 
+If you store and check codes yourself in SQL, the same rule is one conditional `UPDATE` that adds a try only while the count is below the limit, run before the comparison.
 
-- **Built-in rate limiting:** Per-phone, per-IP, and per-API-key rate limits are applied on every OTP send request, with thresholds tuned for the Indian market.
-- **Pattern detection:** Our system monitors for sequential number patterns, abnormal volume spikes, and low-verification-rate traffic in real time.
-- **Country restrictions:** Configure allowed destination countries per API key. By default, only Indian numbers (+91) are enabled.
-- **Spend alerts:** Set daily and monthly budget thresholds. StartMessaging alerts you and can optionally pause sends when thresholds are reached.
-- **Idempotency protection:** Duplicate OTP requests with the same idempotency key do not generate additional SMS sends or charges.
-- **Smart fallback:** Our SMS provider system only retries on service errors (5xx, timeouts), not on validation errors, preventing fraudulent requests from being amplified across multiple providers.
+## How do you limit a stolen code?
 
+Assume that some correct codes will be typed by the wrong person, and limit what a new device can do. The user may have read the code out to a caller or typed it into a copied page. The number may have moved to another SIM.
 
+Start with one rule: a login from a device you have not seen may browse, but may not move money, change the phone number or email, or add a payee for a fixed period. Send an alert to the old device and the email address at the same moment.
 
-At [Rs 0.25 per OTP](/pricing), every prevented fraudulent message
-        directly saves you money. Combined with 
-        [comprehensive OTP security practices](/blog/otp-security-best-practices),
-        StartMessaging gives you a production-ready anti-fraud layer from day one.
+| How the code was stolen | What the hold gives you | Where it is built |
+|---|---|---|
+| A caller talks the user into reading it out | Time for the alert to be seen | [OTP flows that resist social engineering](/blog/otp-social-engineering-smishing-prevention-india-developer-2026) |
+| A link in a message leads to a copied login page | The same | [OTP smishing](/blog/otp-smishing-phishing-prevention), with the words to put on your screens |
+| The number was moved to the fraudster's SIM | Time for the owner to notice a dead phone | [SIM swap fraud in India](/blog/sim-swap-fraud-india-otp-developer-defence-guide), with the operator check |
 
+The SMS cannot carry a warning about a particular action. Ours is one fixed message, "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.", so say on your own screen and in the alert what the code was used for.
 
-## Incident Response Plan
+## How do you stop fake accounts that pass the OTP?
 
-If you detect an active SMS pumping attack, follow this response sequence:
+Make the reward cost more than a phone number. An OTP proves that somebody could read SMS on that number for a few minutes. It does not prove that they are a new person, or that they will hold the number next week.
 
+So put the controls on what the account earns:
 
+- Pay a sign-up or referral bonus after an event that costs the fraudster something, such as a first paid order that is not returned.
+- Allow one reward for each device and each payment instrument, not only for each number.
+- Delay withdrawal of bonus credit, and look at clusters: accounts that share a device, a delivery address or a payout account.
+- Give no reward for the verification itself.
 
-- **Immediate:** Enable emergency rate limiting. Drop your global OTP send limit to 50% of normal peak capacity.
-- **Within 5 minutes:** Identify the top attacking IPs and phone number ranges from your logs. Block them at the application level.
-- **Within 15 minutes:** Enable CAPTCHA on all OTP send forms if not already active. This stops the automated scripts immediately.
-- **Within 1 hour:** Review your SMS provider dashboard for cost impact. Contact your provider to flag the traffic as fraudulent (some providers offer credits for confirmed fraud).
-- **Post-incident:** Analyse the attack pattern to strengthen your defences. Update rate limits, add the attacking number ranges to your blocklist, and review your monitoring thresholds.
+India also has official signals about risky numbers, and not every app can use them:
 
+| Signal | What it says | Who gets it |
+|---|---|---|
+| Mobile Number Revocation List (MNRL) | Numbers that were disconnected, with the reason, such as involvement in cyber-crime or failed re-verification | Shared by the Department of Telecommunications (DoT) on its Digital Intelligence Platform. RBI [advises its regulated entities](https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=12770&Mode=0) to use it to monitor and clean their customer databases (RBI/2024-25/105, 17 January 2025) |
+| Financial Fraud Risk Indicator (FRI) | A number rated Medium, High or Very High risk of financial fraud | Shared on the same platform. DoT's [release of 21 May 2025](https://pib.gov.in/PressReleasePage.aspx?PRID=2130249) names banks, NBFCs and UPI providers |
+| Mobile Number Validation (MNV) | Whether a number belongs to the person whose details are on record | A platform set up by the Telecom Cyber Security Amendment Rules, 2025, notified as G.S.R. 771(E) on 22 October 2025. DoT's [release of 27 November 2025](https://pib.gov.in/PressReleasePage.aspx?PRID=2195208) speaks of service providers in general, and gives no joining steps or prices |
 
+All three were read on 25 December 2026. If you are a bank, NBFC or payment company, ask your compliance team about the first two. If you are not, plan on the rules in the list above, and ask DoT whether the third is open to you.
 
-Document each incident. Over time, your blocklists and detection rules will become
-        increasingly effective at catching attacks early.
+## In what order should you add the controls?
 
+Close the cheapest hole first, then the most expensive one. This order suits an app that has an OTP login and nothing else.
 
-For more on building robust OTP systems, read our guides on 
-        [OTP rate limiting](/blog/otp-rate-limiting-guide) and 
-        [OTP security best practices](/blog/otp-security-best-practices).
+| Step | Control | What the API already does | What you add |
+|---|---|---|---|
+| 1 | Keep the API key on your server | An IP allow list on the key: other addresses get `401 UNAUTHORIZED` | Never ship the key in an app or a page |
+| 2 | Limit sends | 3 OTPs to one number in 5 minutes | Challenge, limits per user IP, daily budget |
+| 3 | Limit tries | 3 tries for each code, 5 minutes, single use | The cap per number shown above |
+| 4 | Hold risky actions on a new device | Nothing: the API does not see your users | The hold, and an alert on a second channel |
+| 5 | Change the reward rules | Nothing | The list in the section above |
+| 6 | Watch the ratios each day | `GET /messages/:id` for status, `GET /wallet/balance` for spend | The table below |
 
+The API has no abuse detection, no spend cap and no alert for a sudden jump in sends, and it does not know your users' IP addresses, because every request reaches it from your server. What it does enforce is in the [SMS OTP API reference](/docs/sms/send-sms). Storage and hashing of codes are a separate subject, covered in [OTP security best practices](/blog/otp-security-best-practices).
+
+For step 6, compare each day with the same weekday last week. Do not use somebody else's normal rate.
+
+| Daily figure | Points to |
+|---|---|
+| Codes entered correctly ÷ codes sent | Pumping, if it falls while sends rise |
+| Numbers that hit the try cap | Guessing |
+| New-device logins followed by a contact or payee change within an hour | Stolen codes |
+| Accounts per device, and rewards per payout account | Fake accounts |
+
+## What should you do when a user reports a stolen code?
+
+Contain the account first, and investigate second. Decide now who may do each step, so that nobody waits for approval at night.
+
+1. **End every session** on the account, and refuse logins from new devices.
+2. **Freeze what can be moved:** withdrawals, payouts, stored value and changes of contact details.
+3. **Reach the user on a channel that is not the phone number,** and ask whether their phone has lost service. That points to a SIM swap, and the operator has to be called.
+4. **Send them to the official route.** Money already lost goes to the cyber-crime helpline 1930 or `cybercrime.gov.in`. A suspicious call or SMS with no loss goes to Chakshu on the Sanchar Saathi portal.
+5. **Undo the changes,** and restore the old number or email only after a check that does not depend on an SMS.
+6. **Search for the same device, address and payout account** on other users. One report often has neighbours.
+7. **Keep the record:** times, IP addresses, device ids and message ids, never the codes.
+
+## Frequently Asked Questions
+
+**Q: What is OTP fraud?**
+
+A: It is any misuse of one-time codes for gain. Four types matter to an app: running up your SMS bill with fake requests, guessing codes, using a code stolen from the real user, and passing the check honestly to open fake accounts. They need different controls, so identify the type before you add one.
+
+**Q: Does rate limiting stop OTP fraud?**
+
+A: Only two of the four types. Limits on sends stop pumping and bombing, and limits on tries stop guessing. A stolen code arrives once and is entered correctly, and a fake account does the same, so neither trips a limit.
+
+**Q: Can I stop SMS pumping by blocking foreign numbers?**
+
+A: That removes the version in which the attacker is paid a share of the fee on foreign numbers. A script can still drain your wallet with Indian numbers, or flood one person, so you also need a challenge, a limit per IP address and a daily budget.
+
+**Q: Does StartMessaging refund OTPs sent by an attacker?**
+
+A: No. Our [refund policy](/refund-policy) says "Delivered OTPs are non-refundable", whoever typed the number into your form. A message the operator does not deliver is not charged. The wallet is prepaid: new sends are refused once it holds less than the price of one OTP, but codes already on their way are still charged when delivered.
+
+**Q: Is it enough to verify a phone number once at sign-up?**
+
+A: For low-risk accounts, often. Numbers do change hands, so check again before a payout or a change of contact details, and after a long gap. If RBI regulates you, its circular of 17 January 2025 also advises monitoring your customer database against the revocation list.
+
+---
+
+Name the type from the first table, add the control beside it, then work down the list of six. To see the API's own limits answer on your key, [create a StartMessaging account](https://app.startmessaging.com/register); a one-time KYC of 1 to 2 business days comes before live sending.

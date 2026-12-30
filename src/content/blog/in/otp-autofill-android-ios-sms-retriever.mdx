@@ -1,103 +1,515 @@
 ---
 title: "OTP Autofill on Android and iOS: SMS Retriever and Beyond"
-description: "Improve OTP UX with Android SMS Retriever, the User Consent API and iOS one-time code fields, and format DLT-approved SMS templates so autofill works reliably."
+description: "Android OTP autofill with the SMS User Consent API, iOS oneTimeCode fields and web inputs, plus a table of which methods work when the SMS text is fixed."
 publishedAt: "2026-04-11"
-updatedAt: "2026-11-29"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "SMS Retriever API"
-  - "Android OTP autofill"
-  - "iOS OTP autofill"
-  - "one time code iOS"
-  - "OTP UX mobile"
-  - "Google Play SMS verification"
-  - "DLT SMS template India"
-  - "TRAI SMS OTP template"
-  - "service implicit SMS OTP"
-  - "SMS template variable DLT"
-  - "OTP SMS API India"
-  - "DLT template registration OTP"
-  - "transactional SMS autofill"
+  - "android otp autofill"
+  - "sms otp autofill android"
+  - "sms user consent api"
+  - "sms retriever api"
+  - "ios otp autofill"
+  - "textcontenttype onetimecode"
+  - "autocomplete one-time-code"
+  - "webotp api"
+  - "automatic sms verification android"
+  - "otp autofill react native flutter"
 relatedSlugs:
-  - "otp-verification-flow"
-  - "otp-sms-deliverability-checklist"
-  - "send-otp-nodejs"
   - "android-17-otp-sms-withheld-sms-retriever-migration"
+  - "otp-verification-flow"
+  - "how-otp-works-step-by-step"
+  - "otp-expiry-attempt-limits"
 featured: false
-summary: "Android OTP autofill uses the SMS Retriever API, which reads a message carrying your app hash without the READ_SMS permission, or the User Consent API, which asks the user once to share a single SMS. On iOS, set the field textContentType to oneTimeCode, or use Web OTP in Safari. Test on real devices."
+summary: "If you cannot edit the OTP SMS, autofill on Android means the SMS User Consent API: one tap and no SMS permission. The zero-tap SMS Retriever needs an 11-character app hash inside the message, and WebOTP needs a domain line at the end. iOS needs only the oneTimeCode content type, and web forms the one-time-code autocomplete value."
 ---
 
+For Android OTP autofill, use the SMS User Consent API when you cannot change the SMS text (one tap, no SMS permission) and the SMS Retriever API when you can append your 11-character app hash (zero taps). On iOS, mark the field as `oneTimeCode`; on the web, add `autocomplete="one-time-code"`.
 
-Every digit a user types by hand is a chance to drop off.
+This tutorial builds the Android, iOS and web pieces for codes sent through the StartMessaging [OTP API](/otp-api), where every OTP arrives as one fixed message you cannot edit. That constraint rules out three of the mechanisms usually recommended, so the post opens with a compatibility table read from Google's, Apple's and MDN's documentation on 24 December 2026. Android is an afternoon of work; iOS and web are one line each. The code is written against those documents and was not run on a device for this post, so treat the test section as part of the build.
 
-Android autofills OTPs through the SMS Retriever API, which reads a message that carries your app hash without the READ_SMS permission, or through the User Consent API, which asks the user once to share a single SMS. On iOS, set the text field textContentType to oneTimeCode, or use Web OTP in Safari. Both depend on an SMS body that matches the expected format.
+## Which OTP autofill method works with which SMS format?
 
+With a message you cannot edit, two kinds of mechanism remain: the SMS User Consent API on Android, and the code suggestions that iOS and browsers produce on their own. SMS Retriever, WebOTP and domain-bound codes each need a marker inside the SMS, so they are out.
 
-## Why Autofill Matters for OTP
+This is the message every StartMessaging OTP arrives as, shown here with a sample code:
 
-Typing six digits on a small keyboard is error-prone. Users switch apps,
-        lose context, or mistype. Autofill reduces support tickets and abandoned
-        sessions. For Indian apps where SMS OTP remains the default login factor,
-        investing in platform autofill APIs pays off even when your server
-        already uses a reliable 
-        [OTP API](/otp-api)
-        .
+```text
+Your OTP is 482913. Do not share this code with anyone. Powered by Start Messaging.
+```
 
+You cannot change the text or the sender name, which is what lets you send without your own DLT registration. The table lists what each mechanism asks of the message, according to its vendor's own documentation.
 
-## How Does OTP Autofill Work on Android?
+| Mechanism | What the message must contain | Works with the fixed message? | User taps |
+|---|---|---|---|
+| SMS Retriever API (Android app) | At most 140 bytes, a one-time code, and an 11-character hash that identifies your app | No. The hash cannot be added | 0 |
+| SMS User Consent API (Android app) | A 4 to 10 character alphanumeric string with at least one number, from a sender who is not in the user's contacts | Yes. Its 4 to 6 digit code is such a string | 1 |
+| Google's SMS code autofill (Chrome on Android, and apps through the `smsOTPCode` autofill hint) | Not documented | Not documented. The user controls it under "Verification codes by SMS" | 1 in Chrome |
+| Security Code AutoFill with `oneTimeCode` (iOS app) | A code the system can parse. Apple publishes no pattern | Not documented. Apple gives a test, not a format | 1 |
+| `autocomplete="one-time-code"` (Safari) | Same parsing as Security Code AutoFill | Not documented. Same test | 1 |
+| Domain-bound code (iOS app, Safari) | A last line of the form `@example.com #123456` | No. The line cannot be added | 1 |
+| WebOTP API (Chrome 84 or later on Android) | The same last line, naming the site that called the API | No. The line cannot be added | 1 |
 
-Android 17 withholds OTP SMS from non-default apps for three hours, so the inbox-reading path is gone; the [Android 17 migration guide](/blog/android-17-otp-sms-withheld-sms-retriever-migration) covers the move in detail.
+Sources, all read on 24 December 2026: Google's [Which API should I use?](https://developers.google.com/identity/sms-retriever/choose-an-api) page and SMS Retriever server guide; Apple's [About the Password AutoFill workflow](https://developer.apple.com/documentation/security/about-the-password-autofill-workflow) and "Enabling AutoFill for domain-bound SMS codes"; MDN's [WebOTP API](https://developer.mozilla.org/en-US/docs/Web/API/WebOTP_API) page; and Chrome Help's "Manage autofill for one-time SMS verification codes".
 
-Google offers the **SMS Retriever API** for app-initiated
-        verification without the READ_SMS permission when messages include a
-        specific app hash. For cases where the format does not match, the 
-        **User Consent API** can prompt once to allow reading a
-        single SMS. Your implementation team reads Google's current
-        documentation for Play policy and API levels.
+Read the table with two points in mind. "Not documented" is not "does not work": those rows are parsers owned by Apple and Google, neither company publishes the pattern, and the only honest answer is the device test further down. And the single zero-tap path is closed, so the best result available with a fixed message is one tap on every platform.
 
+## Setup: what you need before the first step
 
-The critical integration point: the incoming SMS format must match what
-        the Retriever expects, alongside your registered hash. That is a
-        coordination problem between DLT-approved template text, your variable
-        placeholders, and the client—not something the OTP provider invents for
-        you.
+You need a backend that sends and checks the code, a real phone for each platform, and no SMS permission of any kind.
 
+- **A StartMessaging API key on your server.** KYC and mobile verification must be finished first, or the send call answers `403 FORBIDDEN`. The key never ships inside the app: [the app calls your backend](/blog/send-otp-any-framework#react-native-and-flutter), and your backend calls the API.
+- **Android:** a device with Google Play services, the library `com.google.android.gms:play-services-auth-api-phone` at 18.3.1 (the version in Google's release notes of 7 July 2026), and AndroidX Core 1.10.0 or later for the compat helpers used below.
+- **iOS:** iOS 12 or later for [UIKit](/blog/send-otp-any-framework#swift-on-ios) and iOS 13 or later for the SwiftUI modifier, per Apple's reference pages.
+- **Web:** an HTTPS page with a form. Nothing else.
+- **Test phones with Indian SIMs.** The API sends to `+91` mobile numbers only.
 
-## How Does OTP Autofill Work on iOS?
+Your backend makes two plain HTTPS calls. The first one sends the code:
 
-Safari and in-app web views can use standards-based Web OTP where the
-        SMS includes a domain-bound code format. Native iOS apps often use 
-        **UITextField** with **textContentType oneTimeCode** 
-        so iOS suggests codes from Messages when the SMS follows recognizable
-        patterns. Test on real devices: simulators do not fully replicate SMS.
+```bash
+curl -X POST https://api.startmessaging.com/otp/send \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: $STARTMESSAGING_API_KEY" \
+  -H "X-Idempotency-Key: $(uuidgen)" \
+  -d '{"phoneNumber": "+919876543210"}'
+```
 
+The response carries `data.requestId` and never the code itself. Keep that id on the server and check the code the user submits with the second call:
 
-## What Your SMS Body Must Look Like
+```bash
+curl -X POST https://api.startmessaging.com/otp/verify \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: $STARTMESSAGING_API_KEY" \
+  -d '{"requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef", "otpCode": "482913"}'
+```
 
-Autofill is not magic if the message body drifts from what templates allow.
-        Lock down copy with your compliance and SMS teams, then test end-to-end:
-        send from staging through the same provider path you use in production.
-        If you previously read our 
-        [deliverability checklist](/blog/otp-sms-deliverability-checklist)
-        , autofill is the other half: the message must arrive *and* parse
-        cleanly on the device.
+A code is valid for 5 minutes, allows 3 tries and works once. A delivered OTP costs ₹0.25 and verifying is free. The [OTP verification flow](/blog/otp-verification-flow) post covers the server side in full, and [how OTP works step by step](/blog/how-otp-works-step-by-step) follows the message from your server to the handset. Everything below changes one thing only: how the code gets from the SMS into the field.
 
+## Step 1: Android, one tap with the SMS User Consent API
 
-## Using StartMessaging in This Flow
+At the end of this step an incoming OTP SMS raises a Google Play services prompt, and one tap on it puts the code in your field, with no `READ_SMS` or `RECEIVE_SMS` in the manifest. Google's own guidance picks this API for our case: its comparison page says to use SMS User Consent when you do not control the contents of the message.
 
-StartMessaging sends OTP SMS on Indian routes with DLT handled on the
-        provider side when you use our hosted templates. Your app team owns
-        autofill configuration; your backend owns generation, storage, and verify
-        calls. Connect the two with explicit acceptance tests: one build that
-        sends a real SMS to a test handset and asserts the client extracts the
-        code. For server-side patterns, our 
-        [OTP verification flow](/blog/otp-verification-flow) 
-        article remains the blueprint—this post extends it to mobile UX.
+Add the phone library to the app module:
 
+```kotlin
+// app/build.gradle.kts
+dependencies {
+    implementation("com.google.android.gms:play-services-auth-api-phone:18.3.1")
+}
+```
 
-## FAQ
+Google's page also lists `play-services-auth`, which its sample uses for the phone number picker; add it only if you use that picker. Next, mark the code field so that autofill services know what it is:
 
-See the FAQ block above for short answers.
+```xml
+<!-- res/layout/activity_otp.xml -->
+<EditText
+    android:id="@+id/otp_code"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:inputType="number"
+    android:autofillHints="smsOTPCode"
+    android:importantForAutofill="yes" />
+```
 
+`smsOTPCode` is the value of `HintConstants.AUTOFILL_HINT_SMS_OTP` in AndroidX Autofill; in Compose the equivalent is `ContentType.SmsOtpCode`. Treat the hint as a harmless extra, not a second path: Android's autofill-service guide tells a service not to offer an SMS code while the app has its own SMS Retriever request running. The field has no `maxLength`, because that would cut a pasted SMS to its first six characters, which can belong to a date or a phone number; the `codeOnly` filter in the [Kotlin tutorial](/blog/send-otp-kotlin-android) takes the one run of six digits instead. The part that does the work is a small class that owns the listener, the consent prompt and the parsing:
+
+```kotlin
+// SmsConsentOtpReader.kt
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.core.os.BundleCompat
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import com.google.android.gms.auth.api.phone.SmsRetriever
+import com.google.android.gms.common.api.CommonStatusCodes
+import com.google.android.gms.common.api.Status
+
+/**
+ * Reads one OTP SMS through the SMS User Consent API.
+ * Create it as a property of the Activity: the result launcher
+ * has to be registered before the Activity is started.
+ */
+class SmsConsentOtpReader(
+    private val activity: ComponentActivity,
+    private val onCode: (String) -> Unit,
+) : DefaultLifecycleObserver {
+
+    // One run of 4 to 6 digits that is not part of a longer number.
+    private val codePattern = Regex("""(?<!\d)\d{4,6}(?!\d)""")
+
+    private val consentLauncher = activity.registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val sms = result.data?.getStringExtra(SmsRetriever.EXTRA_SMS_MESSAGE).orEmpty()
+            codePattern.find(sms)?.value?.let(onCode)
+        }
+        // Any other result: the user declined. The field stays editable.
+    }
+
+    private val receiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != SmsRetriever.SMS_RETRIEVED_ACTION) return
+            val extras = intent.extras ?: return
+            val status = BundleCompat.getParcelable(
+                extras, SmsRetriever.EXTRA_STATUS, Status::class.java
+            ) ?: return
+
+            when (status.statusCode) {
+                CommonStatusCodes.SUCCESS -> {
+                    val consentIntent = BundleCompat.getParcelable(
+                        extras, SmsRetriever.EXTRA_CONSENT_INTENT, Intent::class.java
+                    ) ?: return
+                    try {
+                        consentLauncher.launch(consentIntent)
+                    } catch (e: ActivityNotFoundException) {
+                        // No consent screen on this device: the user types the code.
+                    }
+                }
+                CommonStatusCodes.TIMEOUT -> Unit // five minutes, no matching SMS
+            }
+        }
+    }
+
+    init {
+        activity.lifecycle.addObserver(this)
+    }
+
+    override fun onCreate(owner: LifecycleOwner) {
+        ContextCompat.registerReceiver(
+            activity,
+            receiver,
+            IntentFilter(SmsRetriever.SMS_RETRIEVED_ACTION),
+            SmsRetriever.SEND_PERMISSION, // only Google Play services may send to this receiver
+            null,
+            ContextCompat.RECEIVER_EXPORTED,
+        )
+    }
+
+    override fun onDestroy(owner: LifecycleOwner) {
+        activity.unregisterReceiver(receiver)
+    }
+
+    /** Starts listening, then runs [thenSend]. Call it once per OTP, resends included. */
+    fun listen(thenSend: () -> Unit) {
+        SmsRetriever.getClient(activity)
+            .startSmsUserConsent(null) // null: accept any sender
+            .addOnCompleteListener { thenSend() } // send even if listening failed
+    }
+}
+```
+
+The Activity then needs a few lines. The two functions at the bottom stand for your own HTTPS calls to your own server:
+
+```kotlin
+// OtpActivity.kt
+import android.os.Bundle
+import android.widget.EditText
+import androidx.activity.ComponentActivity
+
+class OtpActivity : ComponentActivity() {
+
+    private lateinit var codeField: EditText
+
+    // A property, so the launcher is registered before the Activity starts.
+    private val otpReader = SmsConsentOtpReader(this) { code ->
+        codeField.setText(code)
+        verifyWithBackend(code)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_otp)
+        codeField = findViewById(R.id.otp_code)
+
+        val phone = intent.getStringExtra("phone").orEmpty()
+        // Listen first, send second. Not on rotation, which would send again.
+        // Call the same line from your Resend button.
+        if (savedInstanceState == null) {
+            otpReader.listen { sendOtpViaBackend(phone) }
+        }
+    }
+
+    // Your server holds the API key and calls /otp/send and /otp/verify.
+    private fun sendOtpViaBackend(phone: String) { /* POST to your own start endpoint */ }
+    private fun verifyWithBackend(code: String) { /* POST to your own check endpoint */ }
+}
+```
+
+Four details in that code come straight from Google's pages:
+
+1. **Listen first, send second.** Google's overview says an SMS received before SMS User Consent starts "will not be forwarded to your app".
+2. **The window is five minutes.** `startSmsUserConsent` waits that long for one matching message, the same length of time a StartMessaging code stays valid.
+3. **`null` accepts any sender.** The method can filter on a sender address, but the sender of this SMS is not yours to choose. The two conditions in the table still apply.
+4. **`SEND_PERMISSION` goes on the receiver only.** It proves the broadcast came from Play services (version 19.8.31 or later). Google's page says not to add that permission to your app: it "should only be used to detect the intent is from the SMS Retriever API on the broadcast receiver".
+
+Google's User Consent page still shows library 17.4.0 and the older `startActivityForResult` pattern; the class above makes the same calls through the Activity Result API and the current library. The app receives the whole message, so the class parses it, and the pattern accepts 4 to 6 digits because the API generates 6-digit codes and also takes your own 4 to 6 digit ones.
+
+Android 17 closes the other route. For most apps targeting Android 17 (API level 37) or higher, a standard OTP SMS is withheld from the `SMS_RECEIVED` broadcast and from SMS provider queries for three hours. Google exempts certain apps, such as the default SMS assistant app and connected device companion apps, and its behaviour-change page names SMS Retriever and SMS User Consent as the paths that keep working for everyone else. The [Android 17 migration guide](/blog/android-17-otp-sms-withheld-sms-retriever-migration) covers that change in depth.
+
+## Step 2: iOS, one line in SwiftUI or UIKit
+
+On iOS there is no SMS API to call: you tell the system that the field holds a one-time code, and it offers the code above the keyboard when it can parse one from the incoming message. In SwiftUI that is one modifier:
+
+```swift
+import SwiftUI
+
+struct OtpField: View {
+    @Binding var code: String
+
+    var body: some View {
+        TextField("Code from SMS", text: $code)
+            .textContentType(.oneTimeCode)
+            .keyboardType(.numberPad)
+    }
+}
+```
+
+In UIKit it is one property on the text field:
+
+```swift
+codeTextField.textContentType = .oneTimeCode
+codeTextField.keyboardType = .numberPad
+```
+
+Apple's AutoFill workflow page (read on 24 December 2026) states the behaviour you are relying on. If the system can parse a security code from an SMS, the QuickType bar shows it for up to three minutes after it was received, and a code that arrives while the field is selected is pushed to the bar. The user taps it once.
+
+Three constraints follow from Apple's pages:
+
+- **Use the system keyboard.** Apple warns that with a custom input view on a security code field, iOS cannot display the AutoFill UI.
+- **Use one field for the whole code.** The fill reaches a `UITextField` through `textField(_:shouldChangeCharactersIn:replacementString:)`, so a delegate written to accept one character at a time can reject it. If the design shows six boxes, draw them over one field.
+- **Three minutes is shorter than five.** The suggestion disappears before the code expires, and a slow user types the code by hand.
+
+Apple does not publish which wording its parser recognises, so nobody can promise from documentation that a given message matches; it documents a test instead, used in the test section below. The one documented format is the domain-bound code from iOS 14: a last line such as `@example.com #123456`, which AutoFill then offers only on that website or in an app that lists the domain under Associated Domains. It is a hardening against phishing, not a condition for AutoFill, since `oneTimeCode` dates from iOS 12. With a fixed message you cannot add the line, and you do not need it.
+
+## Step 3: Web, React Native and Flutter
+
+On the web the whole job is one attribute, and React Native and Flutter reach the two native steps above through a prop or a plugin.
+
+### Web: one attribute on the input
+
+Mark the code input and keep the form ordinary:
+
+```html
+<form action="/auth/otp/check" method="post">
+  <label for="otp">Code from SMS</label>
+  <input id="otp" name="otp" type="text" inputmode="numeric"
+         autocomplete="one-time-code" pattern="[0-9]{4,6}" maxlength="6" required>
+  <button type="submit">Verify</button>
+</form>
+<script>
+  // A pasted SMS gives up its one six-digit run. A paste with none or two changes nothing.
+  document.querySelector('#otp').addEventListener('paste', (event) => {
+    event.preventDefault();
+    const runs = event.clipboardData.getData('text').match(/(?<!\d)\d{6}(?!\d)/g) ?? [];
+    if (runs.length === 1) event.target.value = runs[0];
+  });
+</script>
+```
+
+The script is for people who paste the whole message: `maxlength` alone would keep its first six characters. Change its `6` if you send your own shorter codes.
+
+Safari treats that input the way iOS treats a `oneTimeCode` field; Apple's domain-bound codes page tells websites to set exactly this attribute. Google's SMS form guidance on web.dev (last updated 9 December 2020, read on 24 December 2026) says this heuristic route works only in Safari 12 and later. In Chrome on Android, Chrome Help describes a separate feature: when Chrome identifies a one-time SMS code field it asks the user for permission, then shows a prompt that fills the code. Google does not document which messages or fields qualify, so ship the attribute and test.
+
+### WebOTP: only when you control the SMS text
+
+WebOTP lets a page receive the code in JavaScript after the user allows it. Skip it for StartMessaging OTPs: the promise below resolves only for an SMS whose last line is `@www.example.com #123456`, with the domain of the page that called the API. For a message you write yourself, this is the call:
+
+```js
+const input = document.querySelector('input[autocomplete="one-time-code"]');
+
+if (input && 'OTPCredential' in window) {
+  const form = input.closest('form');
+  const ac = new AbortController();
+  form.addEventListener('submit', () => ac.abort());
+
+  navigator.credentials
+    .get({ otp: { transport: ['sms'] }, signal: ac.signal })
+    .then((otp) => {
+      input.value = otp.code;
+      form.submit();
+    })
+    .catch(() => {
+      // Aborted, declined or timed out: the user types the code.
+    });
+}
+```
+
+MDN's compatibility data for `OTPCredential` (read on 24 December 2026) lists Chrome for Android from version 84 and desktop Chrome from 93, with no support in Firefox, Safari or Android WebView. It needs HTTPS, and the SMS has to arrive after `get()` is called.
+
+### React Native
+
+React Native's `TextInput` documents `autoComplete="one-time-code"` as a cross-platform value and `textContentType="oneTimeCode"` for iOS; set one of them, not both. For the Android consent prompt, `@eabdullazyanov/react-native-sms-user-consent` wraps the SMS User Consent API (version 1.3.0, published 17 November 2025, repository not archived). `react-native-otp-verify` (version 1.2.0, April 2026) wraps the SMS Retriever and needs the app hash in the message, so it cannot read a fixed one.
+
+```jsx
+import React, { useEffect, useState } from 'react';
+import { TextInput } from 'react-native';
+import { useSmsUserConsent } from '@eabdullazyanov/react-native-sms-user-consent';
+
+export function OtpInput({ onCode }) {
+  const [code, setCode] = useState('');
+  // Android prompt; empty string on iOS. One run of exactly six digits.
+  const smsCode = useSmsUserConsent('(?<!\\d)\\d{6}(?!\\d)');
+
+  useEffect(() => {
+    if (smsCode) setCode(smsCode);
+  }, [smsCode]);
+
+  useEffect(() => {
+    if (code.length === 6) onCode(code);
+  }, [code, onCode]);
+
+  // Typed digits pass. A pasted SMS gives up its one six-digit run.
+  // A paste with none or two changes nothing, so nothing is submitted.
+  function onChangeText(text) {
+    const runs = text.match(/(?<!\d)\d{6}(?!\d)/g) ?? [];
+    if (/^\d{0,6}$/.test(text)) setCode(text);
+    else if (runs.length === 1) setCode(runs[0]);
+  }
+
+  return (
+    <TextInput
+      value={code}
+      onChangeText={onChangeText}
+      autoComplete="one-time-code"
+      keyboardType="number-pad"
+    />
+  );
+}
+```
+
+The hook starts listening when the component mounts, so show this screen before your backend sends the SMS. The hook also accepts a plain `6`, but the library then takes the first six digits it finds, even inside a longer number. If you send your own shorter codes, change every `6` in the component.
+
+### Flutter
+
+Flutter's `AutofillHints.oneTimeCode` maps to `oneTimeCode` on iOS, the SMS OTP hint on Android and `one-time-code` on the web. For the consent prompt, `smart_auth` (version 4.0.1, published 26 November 2026, Android only) exposes both Play services APIs; `sms_autofill` uses the SMS Retriever and needs the hash.
+
+```dart
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:smart_auth/smart_auth.dart';
+
+class OtpField extends StatefulWidget {
+  const OtpField({super.key, required this.requestOtp});
+
+  /// Asks your backend to send the SMS.
+  final Future<void> Function() requestOtp;
+
+  @override
+  State<OtpField> createState() => _OtpFieldState();
+}
+
+class _OtpFieldState extends State<OtpField> {
+  final _controller = TextEditingController();
+
+  bool get _isAndroidApp =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
+  @override
+  void initState() {
+    super.initState();
+    _listenThenSend();
+  }
+
+  Future<void> _listenThenSend() async {
+    if (!_isAndroidApp) {
+      await widget.requestOtp();
+      return;
+    }
+    // Start the consent listener first, and do not await it yet.
+    final sms = SmartAuth.instance.getSmsWithUserConsentApi();
+    await widget.requestOtp();
+    final res = await sms;
+    if (!mounted || !res.hasData) return;
+    final code = res.requireData.code; // null when no code could be extracted
+    if (code != null) _controller.text = code;
+  }
+
+  @override
+  void dispose() {
+    if (_isAndroidApp) SmartAuth.instance.removeUserConsentApiListener();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextField(
+      controller: _controller,
+      keyboardType: TextInputType.number,
+      autofillHints: const [AutofillHints.oneTimeCode],
+    );
+  }
+}
+```
+
+The plugin's future completes only after the SMS arrives and the user answers the prompt, which is why the send call does not wait for it.
+
+## Test it on a real device
+
+Test with a real SMS on a real phone, because every mechanism here is triggered by the message arriving on the device that runs your app. Each test message costs ₹0.25 once delivered, and the API allows 3 OTPs to one number in 5 minutes before it answers `400 RATE_LIMIT_EXCEEDED`, so pace the runs.
+
+1. **Android, allow.** Open the OTP screen, request a code, and wait for the Play services prompt that shows the message. Allow it: the field fills and your backend's verify call returns `data.verified` as `true`.
+2. **Android, deny.** Repeat and decline. The field must stay empty and editable, and typing the code must still work.
+3. **iOS, Apple's parser test.** Open the SMS in Messages. Apple's instruction: if the code is underlined, tap it, and if a Copy Code option appears, the system has recognised the code. This is the check that tells you whether the fixed message matches.
+4. **iOS, in the app.** Focus the field before the SMS arrives and watch the bar above the keyboard, then tap the suggestion.
+5. **Web.** Load the form in Safari on the iPhone and in Chrome on the Android phone and repeat.
+6. **Nothing arrived?** Call `GET /messages/:id` with the `messageId` from the send response. `delivered` means the problem is on the device; `failed` comes with a `failureReason`.
+
+### Problems you will hit
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Android: no consent prompt | The SMS arrived before `startSmsUserConsent` had started, or more than five minutes after | Send only from the listener's completion callback, and call `listen` again for each resend |
+| Android: no prompt for one user | The sender is saved in that user's contacts, or the phone has no Google Play services | None in code. Manual entry covers it |
+| Android: crash when registering the receiver | The app targets Android 14 (API level 34) or higher and registered without an export flag | `ContextCompat.registerReceiver` with `RECEIVER_EXPORTED`, as in the class above |
+| Android: prompt allowed, field still empty | The pattern expects a length you do not send | Match 4 to 6 digits, or the exact length of your own codes |
+| iOS: no suggestion above the keyboard | Custom keyboard, untagged field, or more than three minutes since the SMS | System keyboard, `oneTimeCode`, and run the Copy Code test |
+| iOS: tapping the suggestion fills one box or nothing | A delegate that rejects multi-character input | One field for the whole code |
+| Web or hybrid: WebOTP, `react-native-otp-verify` or `sms_autofill` never returns a code | Each needs a marker in the SMS (`@domain #code` or the app hash) | Use the consent-based path from this tutorial |
+
+## Going to production
+
+Before release, treat autofill as a speed-up layered on a code field that always works by hand. Google's User Consent overview makes the same point: the user is still shown a field to type into, because the SMS may arrive on a different device.
+
+- **Verify on the server, once per code.** Each code has 3 tries, so submit an autofilled code once and show `OTP_INVALID` to the user instead of retrying. On `OTP_ATTEMPTS_EXCEEDED` or `OTP_EXPIRED`, send a new OTP.
+- **Restart the listener on resend.** A resend is a new OTP with a new idempotency key, and on Android a new five-minute window. A 30 to 60 second resend timer keeps users under the 3-in-5-minutes limit.
+- **Remove `READ_SMS` and `RECEIVE_SMS` from the manifest.** Nothing in this tutorial uses them.
+- **Log the outcome.** Allowed, declined and timed out are separate outcomes in the Android class; record them next to verification success.
+- **Plan for the SMS that never arrives.** Autofill cannot help there; an [email fallback](/blog/sms-otp-email-fallback-architecture) can.
+- **Decide what a verified code grants.** The code proves the number, and [OTP session management](/blog/otp-session-management-best-practices) covers what you issue afterwards.
+
+## Frequently Asked Questions
+
+**Q: What is the best way to auto fill verification codes during signup on mobile?**
+
+A: On Android, use the SMS Retriever API if you can add your app hash to the SMS (no taps) and the SMS User Consent API if you cannot (one tap). On iOS set the field's content type to `oneTimeCode`, and on the web add `autocomplete="one-time-code"`. Keep manual entry everywhere.
+
+**Q: Can I use the SMS Retriever API with a StartMessaging OTP?**
+
+A: No. The Retriever hands over only a message that contains your 11-character app hash, and a StartMessaging OTP is one fixed message with no room for it. Use the SMS User Consent API, which needs nothing special in the message and costs the user one tap.
+
+**Q: Does Android OTP autofill need the READ_SMS permission?**
+
+A: No. Both Play services APIs work without `READ_SMS` or `RECEIVE_SMS`. The SMS User Consent API shares a single message with your app after the user allows it, and the inbox-reading route is delayed by three hours for most apps targeting Android 17 (API level 37) or higher, with exemptions such as the default SMS assistant app and connected device companion apps.
+
+**Q: Why does iOS not suggest my OTP above the keyboard?**
+
+A: Check that the field has the `oneTimeCode` content type, that it uses the system keyboard, and that the SMS arrived within the last three minutes. Then tap the code in Messages: if Copy Code appears, the system has recognised it, which is the test Apple documents.
+
+**Q: Does the WebOTP API work on iPhone?**
+
+A: No. MDN's compatibility data, read on 24 December 2026, lists no Safari support for `OTPCredential`. Safari fills codes through `autocomplete="one-time-code"` instead, and it honours the same `@domain #code` last line when a sender includes it.
+
+---
+
+Ship the reader class and the two one-line field changes, then run the Copy Code test and the deny test before you release. The next thing to build is the [resend cooldown](/blog/otp-resend-cooldown-implementation); to send the test messages, [create an account](https://app.startmessaging.com/register).

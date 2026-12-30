@@ -1,430 +1,288 @@
 ---
-title: "OTP Authentication for Real-Money Gaming Apps in India: MeitY 2026 Rules, KYC, and What to Build"
-description: "OTP authentication for real-money gaming apps in India: MeitY 2026 rules, OGRAI registration, age verification, KYC OTP flows, and anti-abuse controls."
+title: "Online Gaming OTP in India: E-Sports, Social Games, 2026 Rules"
+description: "Online gaming OTP in India after the 2025 Act: money games are prohibited, e-sports and social games are not. What the 2026 Rules say and which OTP flows fit."
 publishedAt: "2026-07-19"
-updatedAt: "2026-07-19"
+updatedAt: "2026-12-25"
 category: "use-cases"
 country: "in"
 author: "StartMessaging Team"
 keywords:
+  - "online gaming otp india"
   - "otp real money gaming india 2026"
   - "meity gaming app otp verification"
   - "age verification sms otp india gaming"
-  - "OGRAI compliance developer otp"
+  - "online gaming authority of india rules"
   - "kyc otp gaming app india"
   - "real money gaming otp india meity"
   - "fantasy sports otp verification india 2026"
-  - "gaming app withdrawal otp india compliance"
+  - "online gaming rules 2026 age verification"
 relatedSlugs:
   - "otp-gaming-fantasy-india"
   - "uidai-aadhaar-otp-rules"
   - "digilocker-eaadhaar-kyc-flow-india-developers"
-  - "dpdp-act-sms-otp-india-developer-compliance-guide-2027"
   - "otp-bombing-api-protection-india-developer-guide-2026"
 featured: false
-image: "/blog/images/otp-authentication-real-money-gaming-india-meity-2026-compliance.webp"
+summary: "Since 1 May 2026 India's Online Gaming Act prohibits every online money game, so only e-sports and online social games may operate. The 2026 Rules count age verification among user safety features without naming a method. A phone OTP proves control of a number, not age: use it for sign-in and step-up, and keep the age check separate."
 ---
 
-Vikram's team at a Bengaluru fantasy cricket startup had three weeks to comply. The Promotion and Regulation of Online Gaming Rules 2026, notified by MeitY and effective May 1, 2026, had turned their existing OTP flow — a basic phone verification at signup — into a compliance gap. The new rules require verifiable age checks to block minors, Indian data localisation for all player KYC and transaction records, real-time reporting of suspicious transactions to the newly formed Online Gaming Regulatory Authority of India (OGRAI), and mandatory platform registration. Every one of these requirements touches the authentication and OTP layer. Vikram's signup OTP was not enough. He needed separate OTP moments for age verification, withdrawal authorisation, and re-login after session expiry — each with different risk tolerances, template designs, and rate limiting strategies. This guide covers exactly what the MeitY 2026 rules demand from your OTP implementation, the specific flows to build, and the anti-abuse patterns that gaming apps need beyond what standard e-commerce or fintech platforms implement.
+Real-money gaming apps cannot lawfully be offered in India: the Promotion and Regulation of Online Gaming Act, 2025 has prohibited online money games, skill or chance, since 1 May 2026. For legal e-sports and online social games, the 2026 Rules list age verification as a user safety feature, name no method, and never say a phone OTP is enough.
 
----
+This playbook on online gaming OTP in India is for developers of fantasy, card, quiz and e-sports apps who are rebuilding sign-in under that law. It sets out the three OTP flows a legal gaming app still needs, quotes the Act and the Rules from the Gazette of India as read on 24 December 2026, and works out what the codes cost on an [OTP API](/otp-api) at ₹0.25 per delivered OTP. The Gazette text does not set registration for every platform, checks that players are 18 or older, data localisation or real-time transaction reporting as general duties. This is informational content, not legal advice.
 
-## Why Gaming Apps Need OTP Differently
+## Which OTP flows does a legal gaming app still need?
 
-Unlike e-commerce or banking, real-money gaming (RMG) apps have three distinct OTP moments, each with different stakes and user experience pressure:
+Three: a signup OTP that ties an account to a phone number, a re-login OTP that has to arrive before a match or tournament starts, and a step-up OTP before a sensitive account action. None of them is a duty named in the Act or the Rules. They are account security.
 
-| OTP Moment | Risk Level | UX Pressure | What's at Stake |
-| :--- | :--- | :--- | :--- |
-| **Signup KYC** | High | Medium — user is motivated to play | A minor slipping through age verification; a bonus abuser creating duplicate accounts |
-| **Re-login after session expiry** | Medium | Very High — user wants to rejoin a live contest | Abandonment if OTP delivery takes >10 seconds during a live IPL match |
-| **Withdrawal authorisation** | Critical | Low — user will wait for their money | Fraudulent cashout from a compromised account; compliance audit trail for OGRAI |
+| Flow | Trigger | What is at stake | Timing |
+|---|---|---|---|
+| Signup | A new account | Duplicate accounts made to collect sign-up and referral rewards | The code is valid for 5 minutes and allows 3 tries |
+| Re-login | The session expired or the player changed phone, often minutes before an event starts | The player misses the start and blames the app | Ask for the code before the lobby opens, not at the buzzer |
+| Step-up | A change of payout details for e-sport prize money, or account recovery | Someone else taking over the account | A fresh code for each action |
 
-In e-commerce, a failed OTP at checkout means a lost sale. In gaming, a failed OTP during a live fantasy contest means an angry user who may never return — and a support ticket during your highest-traffic window. Conversely, a weak OTP at withdrawal means real money leaving your platform to a fraudster, with OGRAI audit liability attached.
+All three send the same SMS, because every OTP through the API is one fixed message: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." It carries no game name and no amount, so your own screen has to say what the code is for. That fixed text is what lets you send [without your own DLT registration](/dlt-free-otp). If you need the game's name or an amount inside the SMS, that takes your own DLT header and template, and sending on your own header and templates is available on request.
 
-Each moment needs its own template, its own rate limits, and its own failure handling. Treating all three as the same `/send-otp` call is the mistake most gaming startups make — and the gap that MeitY 2026 compliance exposes.
+### Signup: one number, one account
 
----
+Send the code when the player submits a phone number, and create the account only after `POST /otp/verify` confirms it. Leave `variables` out of the send request and the API generates a 6-digit code; you keep `data.requestId` and never see the code. A verified number is the anchor every later control hangs on, including the device limits further down.
 
-## What MeitY 2026 Actually Requires from Your Authentication Stack
+### Re-login: the code that has to arrive before the match
 
-The Promotion and Regulation of Online Gaming Rules 2026 creates four compliance obligations that directly affect your OTP and authentication implementation:
+The risk in this flow is time, so remove the deadline where you can. Lengthen sessions on event days, prompt players to sign in again an hour before a tournament, and put a resend timer of 30 to 60 seconds on the code screen so an impatient player does not hit the limit of 3 OTPs to one number in 5 minutes. Follow slow codes with `GET /messages/:id`: a message is `sent` at first and ends as `delivered` or as `failed` with a `failureReason`. There are no delivery webhooks on the SMS API, so your backend polls.
 
-### 1. Age Verification — Block Minors
+### Step-up: a fresh code before a sensitive action
 
-The rules mandate that online gaming platforms must verify that every player is 18 years or older before allowing access to real-money games. A phone number OTP alone does not satisfy this — a 15-year-old can enter a parent's number. You need OTP as the first step in a multi-step age verification flow.
+Ask for a new code, not a still-valid session, before a player changes where prize money is paid or recovers an account. The Act's definition of an e-sport allows "performance-based prize money", so payout details exist in legal games and are worth protecting. Show the action on screen next to the code field, because the SMS cannot describe it.
 
-### 2. Indian Data Localisation
-
-All player KYC data and transaction records must reside on servers physically located in India. This affects where your OTP delivery logs, verification records, and session data are stored. If your SMS provider routes OTP delivery through servers outside India, or stores delivery logs in AWS us-east-1, you have a compliance gap.
-
-### 3. Real-Time Suspicious Transaction Reporting
-
-Platforms must report suspicious transactions to OGRAI in real time. This means your OTP verification layer needs to generate auditable event logs — not just "OTP sent" and "OTP verified," but structured records that include timestamps, device fingerprints, IP addresses, and transaction context (deposit, withdrawal, contest entry).
-
-### 4. OGRAI Registration
-
-Every RMG platform must register with OGRAI and maintain compliance records. Your OTP audit trail becomes part of your regulatory filing. Treat OTP logs as compliance artefacts, not just debugging data.
-
-| MeitY Requirement | What It Means for Your OTP Stack |
-| :--- | :--- |
-| Age verification (18+) | OTP + Aadhaar/DigiLocker age check before first real-money deposit |
-| Data localisation | OTP logs, KYC records, and session data on Indian servers only |
-| Suspicious transaction reporting | Structured OTP event logs with device/IP context for OGRAI |
-| OGRAI registration | OTP audit trail as part of compliance documentation |
-
----
-
-## Age Verification via OTP + Aadhaar Linkage
-
-A phone number confirms device possession. It does not confirm age. MeitY 2026 requires verifiable age checks, not self-declaration checkboxes. The compliant path combines mobile OTP with DigiLocker or Aadhaar XML verification to extract the date of birth from a government-issued identity document.
-
-### The Compliant Flow
-
-```
-User Signup Flow (Age-Verified):
-
-[Enter Phone] → [Send OTP] → [Verify OTP] → [Phone Confirmed]
-                                                     │
-                                                     ▼
-                                         [DigiLocker / Aadhaar Flow]
-                                                     │
-                                              ┌──────┴──────┐
-                                              │             │
-                                        [Age ≥ 18]    [Age < 18]
-                                              │             │
-                                              ▼             ▼
-                                       [KYC Complete]  [Registration
-                                       [Allow Deposit]  Blocked]
-```
-
-**Step 1 — Mobile OTP:** Send an SMS OTP to verify the user controls the phone number. This is your standard application OTP through your SMS provider.
-
-**Step 2 — DigiLocker document pull:** After phone verification, redirect the user to DigiLocker to consent to sharing their Aadhaar XML or driving licence. DigiLocker returns a signed XML document containing the date of birth. Parse the DOB field and calculate age. For details on the DigiLocker integration flow, see our guide on [DigiLocker and eAadhaar KYC for developers](/blog/digilocker-eaadhaar-kyc-flow-india-developers).
-
-**Step 3 — Age gate:** If the calculated age is below 18, block the registration. Do not allow the user to proceed to deposit or gameplay. Store the verification result (age-verified: true/false, verification method, timestamp) in your KYC database.
-
-### The Aadhaar Sub-AUA Licensing Requirement
-
-If you choose direct Aadhaar e-KYC (instead of DigiLocker), you need a Sub-AUA (Sub-Authentication User Agency) licence from UIDAI. This involves partnering with a licensed AUA/KUA, signing an agreement, and integrating with their API wrapper around UIDAI's authentication service. The OTP in this flow is issued by UIDAI — it is separate from your application OTP and flows through UIDAI's infrastructure, not your SMS provider. See our detailed breakdown of [UIDAI Aadhaar OTP rules](/blog/uidai-aadhaar-otp-rules) for the licensing and compliance details.
-
-For most gaming startups, the **DigiLocker path is simpler** — no Sub-AUA licence required, the user consents through a familiar interface, and the signed XML provides the DOB you need for age verification.
-
----
-
-## KYC OTP Flow for Withdrawals
-
-Withdrawal is the highest-risk OTP moment in a gaming app. Real money is leaving your platform. Under MeitY 2026, this transaction must be logged with full context for OGRAI reporting. The flow requires PAN verification (for TDS compliance on winnings above ₹10,000) and an OTP-gated confirmation before funds are released.
+The two calls are plain HTTPS. This module needs Node.js 18 or later and no packages.
 
 ```javascript
-// withdrawal-otp.js — OTP-gated withdrawal with audit logging
-const crypto = require('crypto');
+// step-up-otp.js
+import { randomUUID } from 'node:crypto';
 
-async function initiateWithdrawal(userId, amount, bankAccountId) {
-  // Step 1: Validate withdrawal eligibility
-  const user = await db.users.findById(userId);
+const API = 'https://api.startmessaging.com';
+const headers = {
+  'Content-Type': 'application/json',
+  'X-API-Key': process.env.STARTMESSAGING_API_KEY,
+};
 
-  if (!user.kycVerified) {
-    throw new Error('KYC verification required before withdrawal.');
-  }
-
-  if (!user.panVerified && amount > 10000) {
-    throw new Error('PAN verification required for withdrawals above ₹10,000.');
-  }
-
-  // Step 2: Create pending withdrawal record
-  const withdrawalId = crypto.randomUUID();
-  const bankAccount = await db.bankAccounts.findById(bankAccountId);
-
-  await db.withdrawals.create({
-    id: withdrawalId,
-    userId,
-    amount,
-    bankAccountLast4: bankAccount.accountNumber.slice(-4),
-    status: 'pending_otp',
-    createdAt: new Date(),
-    ipAddress: req.ip,
-    deviceFingerprint: req.body.fingerprint,
+// Call when a signed-in player asks to change payout details or recover the account.
+export async function startStepUp(phoneNumber) {
+  const response = await fetch(`${API}/otp/send`, {
+    method: 'POST',
+    headers: { ...headers, 'X-Idempotency-Key': randomUUID() },
+    body: JSON.stringify({ phoneNumber }), // +91 format; the API generates the code
   });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error.code); // for example RATE_LIMIT_EXCEEDED
 
-  // Step 3: Send withdrawal confirmation OTP
-  const otpResponse = await smsProvider.sendOtp(user.phone, {
-    template: 'withdrawal_confirmation',
-    variables: {
-      amount: amount.toLocaleString('en-IN'),
-      bankLast4: bankAccount.accountNumber.slice(-4),
-    },
-  });
-
-  // Step 4: Log for OGRAI compliance
-  await auditLog.record({
-    event: 'withdrawal_otp_sent',
-    userId,
-    withdrawalId,
-    amount,
-    phone: user.phone,
-    ipAddress: req.ip,
-    deviceFingerprint: req.body.fingerprint,
-    timestamp: new Date().toISOString(),
-    otpRequestId: otpResponse.requestId,
-  });
-
-  return { withdrawalId, message: 'OTP sent for withdrawal confirmation.' };
+  // Store requestId with the pending action. messageId is for GET /messages/:id.
+  const { requestId, messageId, expiresAt } = result.data;
+  return { requestId, messageId, expiresAt };
 }
 
-async function confirmWithdrawal(userId, withdrawalId, otpCode) {
-  const withdrawal = await db.withdrawals.findOne({
-    id: withdrawalId,
-    userId,
-    status: 'pending_otp',
+// Call with the code the player typed. Apply the change only when verified is true.
+export async function finishStepUp(requestId, otpCode) {
+  const response = await fetch(`${API}/otp/verify`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ requestId, otpCode }),
   });
+  const result = await response.json();
+  if (response.ok) return { verified: result.data.verified };
 
-  if (!withdrawal) {
-    throw new Error('Invalid or expired withdrawal request.');
-  }
-
-  // Verify OTP
-  const verified = await smsProvider.verifyOtp(withdrawal.phone, otpCode);
-
-  if (!verified) {
-    // Log failed attempt for fraud detection
-    await auditLog.record({
-      event: 'withdrawal_otp_failed',
-      userId,
-      withdrawalId,
-      ipAddress: req.ip,
-      timestamp: new Date().toISOString(),
-    });
-    throw new Error('Invalid OTP. Please try again.');
-  }
-
-  // OTP verified — process withdrawal
-  await db.withdrawals.update(withdrawalId, {
-    status: 'processing',
-    verifiedAt: new Date(),
-  });
-
-  // Log successful verification for OGRAI
-  await auditLog.record({
-    event: 'withdrawal_otp_verified',
-    userId,
-    withdrawalId,
-    amount: withdrawal.amount,
-    timestamp: new Date().toISOString(),
-  });
-
-  await payoutService.initiate(withdrawal);
-
-  return { status: 'processing', message: 'Withdrawal confirmed and processing.' };
+  // OTP_INVALID, OTP_ATTEMPTS_EXCEEDED, OTP_EXPIRED or OTP_ALREADY_VERIFIED
+  return {
+    verified: false,
+    code: result.error.code,
+    attemptsLeft: result.error.details?.attemptsLeft,
+  };
 }
 ```
 
-The audit logging in this flow is not optional — it is a MeitY 2026 compliance requirement. Every OTP send, every verification attempt (successful or failed), and every withdrawal initiation must be logged with sufficient context for OGRAI reporting. Store these logs on Indian servers with a minimum 5-year retention period.
+Verifying is free, a code works once, and the send call answers `403 FORBIDDEN` until the account's KYC is approved, which usually takes 1 to 2 business days. The [Node.js OTP tutorial](/blog/send-otp-nodejs) builds the full signup flow around the same two calls.
 
----
+## What do the Act and the 2026 Rules say, in the Gazette's own words?
 
-## DLT Templates for Gaming OTPs
+They say that offering an online money game is prohibited, that e-sports and online social games are the permitted categories, and that a new Online Gaming Authority of India decides which is which.
 
-Gaming OTPs fall under the **transactional** category in India's DLT framework. This matters because transactional messages can be sent 24/7 (no time restrictions), are not subject to DND preferences, and have higher delivery priority on operator networks. However, getting your DLT templates approved requires specific attention to gaming-related content.
+Three Gazette of India documents carry this, all read on 24 December 2026: [the Promotion and Regulation of Online Gaming Act, 2025](https://egazette.gov.in/WriteReadData/2025/265635.pdf) (No. 32 of 2025, assented to on 22 August 2025); [notification S.O. 1994(E)](https://egazette.gov.in/WriteReadData/2026/271977.pdf) of 22 April 2026, which appoints 1 May 2026 as the date the Act comes into force; and [the Promotion and Regulation of Online Gaming Rules, 2026](https://egazette.gov.in/WriteReadData/2026/271974.pdf), notified by the Ministry of Electronics and Information Technology (MeitY) as G.S.R. 303(E) on 22 April 2026 and in force from 1 May 2026. Two more notifications of the same day complete the set: S.O. 1992(E) constitutes the Authority, and S.O. 1993(E) authorises the police officer in charge of a cyber cell in a State or Union territory, and nodal cyber cell officers down to police station level, to investigate offences under the Act.
 
-### Template Examples for Gaming
+| Where | What the text says | What it means for your app |
+|---|---|---|
+| Act, section 2(1)(g) | An "online money game" is an online game, "irrespective of whether such game is based on skill, chance, or both", played by paying fees, depositing money or other stakes "in expectation of winning which entails monetary and other enrichment". E-sports are excluded | The definition turns on stakes and expected winnings, not on skill |
+| Act, sections 5, 6 and 7 | No person shall offer an online money game or online money gaming service, advertise one, or, as a bank or anyone else facilitating payments, facilitate a transaction towards payment for one | There is no lawful deposit or cash withdrawal flow to protect with an OTP |
+| Act, section 9 | Offering: imprisonment up to three years, a fine up to one crore rupees, or both. Advertising: up to two years, up to fifty lakh rupees, or both. Repeat offences carry higher minimums | The risk is criminal, not a compliance fine |
+| Act, section 2(1)(c) and (i) | An e-sport is recognised under the National Sports Governance Act, 2025 and registered with the Authority, may charge registration or participation fees and pay performance-based prize money, and "shall not involve the placing of bets, wagers or any other stakes". An online social game involves no stakes and may charge a subscription or one-time access fee | These are the two categories a sign-in flow can serve |
+| Rules, rule 3 | The Authority has a Chairperson, the Additional Secretary in MeitY, and five Joint Secretary level members. It is an attached office of MeitY with its head office in Delhi | The text calls it the Online Gaming Authority of India, or "the Authority" |
+| Rules, rules 8 to 10 | The Authority determines whether a game is an online money game in three cases: on its own motion, when a provider wants to offer an e-sport, or for a category of social games the Central Government notifies. It weighs fees or stakes, the expectation of winnings and the revenue model, and decides "as far as practicable" within ninety days | Not every game needs a determination |
+| Rules, rules 12 to 14 | Registration is required for an e-sport, and for a game or category the Central Government notifies or the Authority requires. A Certificate of Registration is valid for up to ten years. An online money game cannot be registered as an e-sport | The Rules do not make every platform register |
+| Rules, rule 2(1)(i) | "User safety features" are safeguards suited to a game's risk. The Explanation says they "include age verification or age gating mechanisms, time restrictions, parental controls, user reporting and grievance redressal mechanisms, counselling support, and fair-play and integrity monitoring tools" | Age checks are named. No age and no method is given |
+| Rules, rule 17 | Providers of social games and e-sports must follow any direction on "retention and storage of traffic data, metadata or other related information on computer resources located in India", for the period that direction specifies | Storage in India and a retention period arrive by direction. The Rules fix neither |
+| Rules, rule 20 | Every provider of a social game or e-sport keeps a working grievance mechanism, and a user can take an unresolved grievance to the Authority within thirty days | A support path is a duty in the text |
+| Act, section 12 | Failing to comply with a direction or order: a penalty up to ten lakh rupees, and possible suspension or cancellation of registration | Directions have teeth once they are issued |
 
-**Signup OTP:**
-```
-Welcome to {#var#}. Your verification code is {#var#}. Valid for {#var#} minutes. Do not share this code.
-```
+Read the user safety row with care. The Rules define those features, require an application for determination or registration to describe them along with "the targeted and intended user age group" (rule 23), and let the Authority issue directions, guidelines or codes of practice on user safety, "the user verifications", data retention and periodic compliance reporting (rule 6(4)). The Press Information Bureau's backgrounder of 30 April 2026 (read on 24 December 2026) calls the safety features mandatory. The detail of what a provider must build will come through those directions.
 
-**Withdrawal OTP:**
-```
-Withdrawal of Rs {#var#} to bank A/C ending {#var#}. Your OTP is {#var#}. Valid for 5 min. If not initiated by you, contact support immediately.
-```
+We found no direction or code of practice from the Authority on user verification when we searched on 24 and 25 December 2026. That is a search result, not proof that none exists, so check the Authority's and MeitY's own notices before you rely on this page. Petitions challenging the Act are listed as pending before the Supreme Court on the Supreme Court Observer's case page for Head Digital Works v Union of India (read on 25 December 2026), so the position can change.
 
-**Re-login OTP:**
-```
-Your {#var#} login OTP is {#var#}. Valid for {#var#} minutes. Do not share this with anyone.
-```
+Whether a particular game is an online money game is the Authority's call under rules 8 to 10, not a blog's. A contest where players pay an entry fee and expect cash winnings matches the words of section 2(1)(g), and the Act applies to services "operated from outside the territory of India" as well. Take legal advice on your own game before you build anything.
 
-### Approval Tips for Gaming Companies
+## Does a phone OTP count as age verification?
 
-- **Do not mention betting, gambling, or wagering** in template text. Use terms like "skill game," "contest," or "tournament." DLT portals have automated keyword filters that reject gambling-related language.
-- **Register templates under the "OTP" content type**, not "promotional." Promotional templates for gaming face stricter scrutiny and time-window restrictions.
-- **Include your brand name** in the sender ID and template footer. Unnamed gaming templates have higher rejection rates.
-- **Keep templates under 160 characters** where possible to avoid [multi-part SMS encoding issues](/blog/otp-160-character-limit-fix) that delay delivery.
+No text we read says it does, and it would be a weak claim anyway: an OTP proves that someone can read messages on a phone number, not how old that person is. A child can enter a parent's number.
 
-If DLT registration and template management is overhead your team does not want to handle, StartMessaging [handles DLT without separate registration](/dlt-free-otp) — your templates are pre-approved and managed on your behalf. For a deeper dive into DLT template rules, see our [DLT template approval guide](/blog/dlt-template-approval-guide).
+What the Rules do say is short. Age verification and age gating are among the safeguards in the Explanation to rule 2(1)(i). An application under rule 23 states the targeted and intended user age group. Rule 12 lists "risk of harm to users, including children" among the factors for requiring a game to register. Neither the Act nor the Rules sets an age, 18 or any other, and neither names a method.
 
----
+So build the two things apart:
 
-## Anti-Abuse for Gaming: Beyond Standard Rate Limiting
+- **The OTP is the account anchor.** It ties one account to one reachable number and gives you a channel for step-up checks.
+- **The age step is its own module.** Put it behind an interface so that a date-of-birth gate today can become a document check later without touching sign-in.
+- **Place the age step before anything paid or prize-bearing.** A player can create an account with the OTP alone; subscriptions, entry fees and prize eligibility wait for the age step. That is a design choice, not a quotation from the Rules.
 
-Gaming apps face a unique abuse pattern that e-commerce and banking do not: **multi-accounting for bonus exploitation.** Affiliate fraud rings create dozens of accounts using different phone numbers to claim welcome bonuses, referral rewards, and first-deposit matches. Standard per-number rate limiting does not catch this — each account uses a different number.
+Document-based checks are a different integration from an SMS OTP. Our notes on [DigiLocker and eAadhaar KYC](/blog/digilocker-eaadhaar-kyc-flow-india-developers) and on [Aadhaar OTP rules](/blog/uidai-aadhaar-otp-rules) cover what an app integrates there, and [video KYC](/blog/rbi-video-kyc-otp-verification-india) is a third route, used in banking. Which of these the Authority will accept for a registered game is not stated anywhere in the Rules.
 
-### Rate Limit by Device Fingerprint, Not Just Phone Number
+Payments are separate again. Rule 19 requires a bank, or anyone else facilitating payments, to follow the Authority's directions on verifying a game's Certificate of Registration before it facilitates payments for an e-sport or social game, and the payment's own authentication is the subject of our guide to [RBI's authentication directions](/blog/rbi-authentication-directions-2025-developer-guide). Your login OTP covers neither.
+
+## What do gaming OTPs cost at a realistic volume?
+
+At ₹0.25 per delivered OTP, a game with 50,000 monthly players spends about ₹31,250 a month on the assumptions below, and the busiest ten minutes of a tournament night need more planning than the monthly total.
+
+The assumptions are illustrative, so replace them with your own: every monthly player signs in by OTP twice a month, new signups equal 40% of the player base, step-up actions equal 10% of it, and every code is delivered.
+
+| Monthly players | Re-login OTPs (players × 2) | Signup OTPs (40%) | Step-up OTPs (10%) | Total OTPs | Cost at ₹0.25 each |
+|---|---|---|---|---|---|
+| 10,000 | 20,000 | 4,000 | 1,000 | 25,000 | ₹6,250 |
+| 50,000 | 1,00,000 | 20,000 | 5,000 | 1,25,000 | ₹31,250 |
+| 2,00,000 | 4,00,000 | 80,000 | 20,000 | 5,00,000 | ₹1,25,000 |
+
+An OTP is charged when the operator confirms delivery, and a failed message is not charged, so these are ceilings. The wallet is prepaid in INR with no monthly fee and no minimum commitment, which suits traffic that spikes on match nights and goes quiet between them. The only thing added is Razorpay's gateway fee when you top up: 2% plus GST on that fee. The [pricing page](/pricing) has the current figures.
+
+The spike is a rate question, not a price question. The documented [limits](/limits) are 200 requests in 10 seconds on send, the same on verify, and 1,200 requests a minute per IP across all endpoints. A login is at least one send and one verify, so one server address completes at most 1,200 ÷ 2 = 600 logins a minute, or 6,000 in the ten minutes before a final. If 20,000 players come back in those ten minutes, change the plan: longer sessions on event days, an earlier re-login prompt, a queue that waits for `Retry-After` when the API answers `429`, or a higher limit, which is available on request.
+
+## Which abuse controls does a gaming app need beyond per-number limits?
+
+It needs limits by device and by IP address, because the abuse gaming attracts is many accounts, each on a different phone number. The API's own limit of 3 OTPs to one number in 5 minutes does nothing against that pattern, and a per-number resend timer does nothing either.
+
+The module below keeps three counters in Redis with `ioredis`: the distinct numbers one device has asked codes for in 30 days, the OTP requests from one device in a day, and the signup requests from one IP in an hour. The thresholds are starting values to tune.
 
 ```javascript
-// gaming-anti-abuse.js — Multi-account detection for gaming OTP
-const Redis = require('ioredis');
+// gaming-otp-guard.js
+import Redis from 'ioredis';
+
 const redis = new Redis(process.env.REDIS_URL);
 
-const MAX_SIGNUPS_PER_DEVICE = 2;  // Allow 1 re-registration
+const MAX_NUMBERS_PER_DEVICE = 2;      // allows one change of number
 const MAX_OTP_PER_DEVICE_PER_DAY = 5;
-const DEVICE_WINDOW = 86400000; // 24 hours
+const MAX_SIGNUPS_PER_IP_PER_HOUR = 3;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
 
-async function checkGamingAbuseSignals(phoneNumber, fingerprint, ipAddress) {
+export async function checkOtpRequest(phoneNumber, deviceId, ipAddress) {
   const now = Date.now();
   const signals = [];
 
-  // Signal 1: How many different phone numbers has this device
-  // requested OTPs for?
-  if (fingerprint) {
-    const devicePhonesKey = `gaming:device-phones:${fingerprint}`;
-    await redis.sadd(devicePhonesKey, phoneNumber);
-    await redis.expire(devicePhonesKey, 2592000); // 30-day window
-    const uniquePhones = await redis.scard(devicePhonesKey);
-
-    if (uniquePhones > MAX_SIGNUPS_PER_DEVICE) {
-      signals.push({
-        type: 'multi_account',
-        severity: 'high',
-        detail: `Device fingerprint ${fingerprint.slice(0, 8)}... ` +
-          `has requested OTPs for ${uniquePhones} different numbers`,
-      });
-    }
-
-    // Signal 2: Total OTP requests from this device today
-    const deviceDayKey = `gaming:device-day:${fingerprint}`;
-    await redis.zremrangebyscore(deviceDayKey, 0, now - DEVICE_WINDOW);
-    const dayCount = await redis.zcard(deviceDayKey);
-
-    if (dayCount >= MAX_OTP_PER_DEVICE_PER_DAY) {
-      return {
-        allowed: false,
-        reason: 'Too many verification attempts. Try again tomorrow.',
-        signals,
-      };
-    }
-
-    await redis.zadd(deviceDayKey, now, `${now}:${phoneNumber}`);
-    await redis.expire(deviceDayKey, 86400);
+  // A number that belonged to a banned account cannot register again.
+  if (await redis.sismember('gaming:banned-phones', phoneNumber)) {
+    return { allowed: false, reason: 'This number cannot be used.', signals };
   }
 
-  // Signal 3: Is this phone number linked to any previously
-  // banned accounts?
-  const bannedHash = await redis.sismember(
-    'gaming:banned-phones',
-    phoneNumber
-  );
-  if (bannedHash) {
-    return {
-      allowed: false,
-      reason: 'This number cannot be used for registration.',
-      signals: [{ type: 'banned_number', severity: 'critical' }],
-    };
+  if (deviceId) {
+    // How many different numbers has this device asked codes for in 30 days?
+    const phonesKey = `gaming:device-phones:${deviceId}`;
+    await redis.sadd(phonesKey, phoneNumber);
+    await redis.expire(phonesKey, 30 * 24 * 60 * 60);
+    const numbers = await redis.scard(phonesKey);
+    if (numbers > MAX_NUMBERS_PER_DEVICE) {
+      signals.push({ type: 'many_numbers_one_device', numbers });
+    }
+
+    // How many OTP requests has this device made in the last 24 hours?
+    const dayKey = `gaming:device-day:${deviceId}`;
+    await redis.zremrangebyscore(dayKey, 0, now - DAY_MS);
+    if ((await redis.zcard(dayKey)) >= MAX_OTP_PER_DEVICE_PER_DAY) {
+      return { allowed: false, reason: 'Too many codes today. Try again tomorrow.', signals };
+    }
+    await redis.zadd(dayKey, now, `${now}:${phoneNumber}`);
+    await redis.expire(dayKey, 24 * 60 * 60);
   }
 
-  // Signal 4: Multiple registrations from the same IP in a
-  // short window (affiliate fraud pattern)
+  // How many signup requests came from this IP in the last hour?
   const ipKey = `gaming:ip-signups:${ipAddress}`;
-  await redis.zremrangebyscore(ipKey, 0, now - 3600000); // 1-hour window
-  const ipSignups = await redis.zcard(ipKey);
-
-  if (ipSignups > 3) {
-    signals.push({
-      type: 'ip_cluster',
-      severity: 'medium',
-      detail: `${ipSignups + 1} signup OTP requests from IP ` +
-        `${ipAddress} in the last hour`,
-    });
+  await redis.zremrangebyscore(ipKey, 0, now - HOUR_MS);
+  const fromIp = await redis.zcard(ipKey);
+  if (fromIp >= MAX_SIGNUPS_PER_IP_PER_HOUR) {
+    signals.push({ type: 'many_signups_one_ip', requests: fromIp + 1 });
   }
-
   await redis.zadd(ipKey, now, `${now}:${phoneNumber}`);
-  await redis.expire(ipKey, 3600);
+  await redis.expire(ipKey, 60 * 60);
 
-  // Allow the OTP but flag signals for fraud team review
-  return {
-    allowed: signals.every(s => s.severity !== 'critical'),
-    reason: signals.length > 0 ? 'Flagged for review' : null,
-    signals,
-  };
+  // Send the code, and hand any signals to whoever reviews reward claims.
+  return { allowed: true, reason: null, signals };
 }
-
-module.exports = { checkGamingAbuseSignals };
 ```
 
-The key difference from standard [OTP rate limiting](/blog/otp-rate-limiting-guide) is the 30-day device fingerprint window. A standard e-commerce rate limiter uses a 1-hour or 24-hour window because legitimate users may change phones. Gaming bonus abuse operates over days or weeks — the fraud ring creates accounts gradually to avoid triggering short-term rate limits. A 30-day device window catches this pattern. For more on protecting OTP endpoints from automated attacks, see our guide on [OTP bombing defence](/blog/otp-bombing-api-protection-india-developer-guide-2026).
+Call it before `startStepUp` or your signup send, and refuse when `allowed` is false. The 30-day device window is the part that differs from ordinary [OTP rate limiting](/blog/otp-rate-limiting-guide): reward abuse is spread over days to stay under hourly limits, so a short window never sees it. Signals are for review and for withholding a reward, not for blocking a login, because a shared hostel network or a family phone will trip them honestly. For scripted floods of your send endpoint, see the guide to [OTP bombing defence](/blog/otp-bombing-api-protection-india-developer-guide-2026).
 
----
+## In what order should you build it?
 
-## Data Localisation and OTP Logs
+Settle which side of the Act the game is on before any code, then build sign-in, then everything that depends on it.
 
-MeitY 2026 requires that all player KYC data and transaction records reside on servers physically located in India. This has direct implications for your OTP delivery infrastructure.
+1. **Decide the category with a lawyer.** If players pay to enter and expect winnings, read section 2(1)(g) again. If you plan an e-sport, plan for determination and registration with the Authority.
+2. **Open the OTP account and finish KYC.** Allow 1 to 2 business days before the first live send.
+3. **Ship signup and re-login.** One send, one verify, a resend timer and delivery polling.
+4. **Add the device and IP limits** before any sign-up or referral reward goes live.
+5. **Add the age step as its own module,** in front of anything paid or prize-bearing.
+6. **Add step-up OTP** on payout details and account recovery.
 
-### What "Data Localisation" Means for OTP Logs
+The shorter build guide, [OTP verification for e-sports and social gaming apps](/blog/otp-gaming-fantasy-india), covers the signup and re-login steps on their own.
 
-Your OTP delivery logs contain personal data: phone numbers, timestamps, IP addresses, device fingerprints, and transaction context (withdrawal amounts, account identifiers). Under MeitY 2026, all of this must be stored on Indian servers. This means:
+## What should you measure, and what should you log?
 
-- **Your OTP provider's delivery logs must reside in India.** If your SMS provider stores delivery receipts and message logs in data centres outside India, those logs are non-compliant.
-- **Your application's OTP database must be on Indian infrastructure.** Redis instances, PostgreSQL databases, and audit logs that store OTP records need to be in Indian regions (AWS ap-south-1 Mumbai, GCP asia-south1 Mumbai, Azure Central India).
-- **Backup and disaster recovery copies count.** If your database replicates to a region outside India for DR, the replicated OTP data is non-compliant.
+Measure delivery time on event nights first, because that is when a slow code costs you a player.
 
-This requirement overlaps with the [DPDP Act's data localisation provisions](/blog/dpdp-act-sms-otp-india-developer-compliance-guide-2027). If you are already DPDP-compliant for your OTP data handling, you likely meet MeitY 2026's localisation requirement as well — but verify that your SMS provider's infrastructure is also India-resident.
+- **Delivery time by hour:** `deliveredAt` minus `createdAt` from `GET /messages/:id`, compared between event hours and ordinary ones.
+- **Re-login completion:** verified ÷ sent in the 30 minutes before each event.
+- **OTPs per verified login:** a rising figure means resends, which means slow delivery or a confusing screen.
+- **Distinct numbers per device:** the counter from the guard module, reviewed weekly.
+- **Step-up failures per account:** repeated `OTP_INVALID` on payout changes is a takeover attempt until shown otherwise.
 
-### OTP Log Retention for OGRAI Audits
+Keep one structured record per OTP event so that a grievance or an account dispute can be answered.
 
-OGRAI can request OTP verification records as part of compliance audits. Retain the following fields for a minimum of 5 years:
+| Field | Example | Note |
+|---|---|---|
+| `requestId` | `98ed10e6-4314-4802-b64a-c63d06db6bef` | `data.requestId` from the send response |
+| `messageId` | `9fce002c-1519-422e-bff0-843a27dd3f0d` | For delivery status |
+| `userId` | `usr_12345` | Your own identifier |
+| `phoneHash` | a keyed hash of the number | Not the raw number |
+| `event` | `signup_verify`, `relogin`, `stepup_payout` | Which flow |
+| `status` | `verified`, `failed`, `expired` | The outcome |
+| `ipAddress`, `deviceId` | | Inputs to the guard module |
+| `timestamp` | `2026-12-24T14:30:00+05:30` | ISO 8601 |
 
-| Field | Purpose | Example |
-| :--- | :--- | :--- |
-| `otpRequestId` | Unique identifier for the OTP send event | `otp_req_7f8a2c3d` |
-| `userId` | Internal user identifier | `usr_12345` |
-| `phone` (hashed) | Masked or hashed phone number | `sha256(+919876543210)` |
-| `event` | Action type | `signup_verify`, `withdrawal_confirm` |
-| `status` | Verification result | `verified`, `failed`, `expired` |
-| `ipAddress` | Source IP of the request | `103.21.58.xxx` |
-| `deviceFingerprint` | Browser/device identifier | `fp_a1b2c3d4` |
-| `timestamp` | ISO 8601 timestamp | `2026-07-19T14:30:00+05:30` |
-| `amount` (if withdrawal) | Transaction amount | `₹5,000` |
-
-Hash or mask the phone number in long-term storage. Raw phone numbers in a 5-year archive create [DPDP data minimisation](/blog/otp-data-privacy-india) exposure. The OTP request ID provides the linkage if you need to trace back to the original phone number during a formal audit.
-
----
-
-## StartMessaging for Gaming Startups
-
-Gaming traffic is inherently spiky — IPL match nights, weekend tournaments, and seasonal events create 10–20x OTP volume surges followed by quiet periods. A provider that charges monthly minimums or requires committed volumes penalises this pattern.
-
-StartMessaging's [pay-as-you-go pricing](/pricing) at ₹0.25 per OTP with no monthly fees or volume commitments makes it natural for gaming startups running variable monthly volumes. You pay only for what you send. Other features relevant to gaming:
-
-- **No DLT registration required** — [StartMessaging handles DLT](/dlt-free-otp) on your behalf, including template management and scrubbing.
-- **Indian data residency** — delivery logs and OTP records are stored on Indian infrastructure, meeting MeitY 2026 localisation requirements.
-- **Built-in abuse detection** — edge-level filtering that drops sends to flagged number ranges before they hit the operator network, protecting against [SMS pumping](/blog/sms-pumping-fraud-india-otp-detection-prevention) and [OTP bombing](/blog/otp-bombing-api-protection-india-developer-guide-2026) attacks that gaming apps attract during high-profile events.
-- **Direct operator routing** — bypasses [grey-route intermediaries](/blog/direct-route-vs-grey-route-sms-india-otp-delivery) for faster delivery during peak traffic windows.
-
-[Get started with StartMessaging](https://app.startmessaging.com/register) — integrate in under 30 minutes with our [Node.js OTP guide](/blog/send-otp-nodejs).
-
----
+Make the retention period and the storage region configuration, not constants. Rule 17 lets a direction set both for traffic data and metadata, and no period is fixed in the Rules today. The handling of the phone numbers themselves is a data protection question, covered in [OTP data privacy under the DPDP Act](/blog/otp-data-privacy-india) and the [DPDP guide for SMS OTP](/blog/dpdp-act-sms-otp-india-developer-compliance-guide-2027).
 
 ## Frequently Asked Questions
 
-**Q: Does a fantasy sports app need DLT registration to send OTPs?**
+**Q: Are real-money gaming apps legal in India in 2026?**
 
-A: Yes, all SMS sent to Indian mobile numbers must pass through DLT-scrubbed routes, regardless of the sender's industry. Fantasy sports, rummy, and skill-game apps are not exempt. You need a registered principal entity (PE) ID, approved sender ID, and approved message templates. If you want to skip the DLT registration process, [StartMessaging handles DLT on your behalf](/dlt-free-otp) — you integrate the API and send OTPs without managing the DLT portal yourself.
+A: No. The Promotion and Regulation of Online Gaming Act, 2025 came into force on 1 May 2026 and prohibits offering any online money game, whether it is based on skill, chance or both. E-sports and online social games are permitted. Whether a specific game is an online money game is determined by the Online Gaming Authority of India.
 
-**Q: How do I verify age via OTP without Aadhaar?**
+**Q: Does a phone OTP satisfy the age verification requirement for online games?**
 
-A: OTP alone cannot verify age — it confirms phone number possession, not identity. Without Aadhaar, the alternative paths are: (1) DigiLocker document pull for a driving licence or passport, which contains the DOB; (2) PAN-based verification, which confirms the user is a taxpayer (implying 18+) but does not directly provide DOB; (3) Video KYC with a live agent who visually verifies a government ID. For most gaming apps, the DigiLocker path (see our [DigiLocker KYC guide](/blog/digilocker-eaadhaar-kyc-flow-india-developers)) combined with phone OTP is the most practical approach.
+A: Nothing in the Act or the 2026 Rules says so. The Rules list age verification or age gating among user safety features and name no method and no age. An OTP proves control of a phone number, so use it to anchor the account and keep the age check as a separate step.
 
-**Q: Can I use the same OTP template for login and withdrawal?**
+**Q: Does every gaming app have to register with the Online Gaming Authority of India?**
 
-A: You technically can under DLT rules if the template is generic enough. However, from a security perspective, you should not. Withdrawal OTPs should include the amount and destination bank account details in the message body so the user can verify the transaction context. A generic "Your OTP is `{#var#}`" template for a ₹50,000 withdrawal gives the user no way to detect a fraudulent request. Use separate templates — one for login/signup and one for [withdrawal confirmation with transaction context](/blog/otp-gaming-fantasy-india).
+A: Not under the Rules as notified. Rule 12 requires registration for a game offered as an e-sport, and for a game or category that the Central Government notifies or the Authority requires after a determination. An online money game is not eligible for registration as an e-sport, and offering one is prohibited.
 
-**Q: What happens if a minor completes OTP verification using a parent's phone number?**
+**Q: Do the 2026 Rules require gaming data to be stored in India?**
 
-A: Under MeitY 2026, the platform is liable for allowing an underage player to access real-money games. Phone OTP alone does not verify age — this is precisely why the rules require a second verification step (Aadhaar/DigiLocker). If your app allows real-money gameplay after only phone OTP, without age verification, you are non-compliant. The practical mitigation: gate real-money deposits (not just signup) behind the age verification flow. Allow the user to create an account with phone OTP, but block any deposit or contest entry until the DigiLocker/Aadhaar age check is complete.
+A: Not by themselves. Rule 17 says providers of online social games and e-sports must comply with any direction on retaining and storing traffic data, metadata or related information on computer resources located in India, for the period that direction specifies. We found no such direction on 24 and 25 December 2026.
 
-**Q: Does OGRAI require real-time OTP data sharing, or is it audit-based?**
+**Q: Does a gaming app need DLT registration to send OTPs?**
 
-A: The current MeitY 2026 framework is primarily audit-based — OGRAI can request records, and you must produce them within the specified timeframe. However, the suspicious transaction reporting requirement is real-time: if your fraud detection system flags an anomalous OTP pattern (e.g., multiple failed withdrawal OTP attempts from different IPs for the same account), you are expected to report it promptly. Build your OTP audit logging to support both use cases — structured event logs that can be queried for audits and webhook-triggered alerts for real-time suspicious activity reporting.
+A: Not on the StartMessaging OTP API, where every OTP goes out as one message that is already registered and you complete a one-time KYC. You need your own DLT header and template only to send your own wording, such as the game's name, and that route is available on request.
 
 ---
 
-MeitY 2026 transforms OTP from a simple signup gate into a compliance-critical infrastructure layer for gaming apps. The three OTP moments — signup KYC, re-login, and withdrawal — each require purpose-built flows with appropriate templates, rate limits, and audit logging. Build age verification as a two-step process (phone OTP + DigiLocker), log every OTP event with OGRAI-auditable context, rate limit by device fingerprint to catch multi-accounting, and store everything on Indian servers. If you need an OTP provider that handles DLT, offers pay-as-you-go pricing for spiky gaming traffic, and keeps delivery logs in India, [sign up for StartMessaging](https://app.startmessaging.com/register).
+Ship the signup OTP first, with the device limits beside it, and keep the age step and the log settings easy to change for the day the Authority issues its directions. To send the first test code, [create an account](https://app.startmessaging.com/register).

@@ -1,94 +1,149 @@
 ---
-title: "OTP Verification for Real Estate Apps in India"
-description: "Why real estate platforms in India use phone OTP for buyer verification, broker authentication, site visit scheduling, and lead quality. Patterns and pitfalls."
+title: "OTP Verification for Real Estate Apps in India: Site Visits"
+description: "Real estate app OTP in India: show which broker brought the buyer with a code at the site visit, plus enquiry checks, RERA limits on bookings and the cost."
 publishedAt: "2026-05-08"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: use-cases
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "real estate app otp"
-  - "broker verification india"
   - "site visit otp"
+  - "broker verification india"
   - "real estate lead verification"
   - "property app phone otp"
-  - "real estate sms india"
-  - "verified buyer real estate"
   - "real estate lead quality otp"
   - "property booking otp"
-  - "real estate app india"
+  - "channel partner lead registration"
 relatedSlugs:
-  - "otp-verification-flow"
+  - "otp-classifieds-olx-india"
   - "phone-verification-at-scale-best-practices"
-  - "otp-fintech-india"
+  - "otp-hyperlocal-services-india"
+  - "trai-sms-rules-india"
 featured: false
+summary: "In property sales an OTP is most useful at the site office. The buyer types a code on a screen that names the project and the broker, which leaves a dated record of who brought them. An enquiry code only filters wrong numbers. Neither is a booking or permission to market. At 3,500 codes a month the cost is ₹875."
 ---
 
+A real estate app OTP does its best work at the site office, where it answers a question that starts arguments: which broker brought this buyer? The buyer types a code on a screen that names the project and the broker, and your server keeps the time. Each delivered SMS costs ₹0.25, small beside one disputed commission.
 
-Real estate marketplaces in India live and die on lead quality. The
-        single highest-leverage signal is a verified phone number — it
-        filters brokers from buyers, prevents fake site-visit bookings, and
-        gives sales teams a callable number. Phone OTP is the cheapest and
-        fastest way to add this layer.
+This page is for teams building property portals, developer sales software and broker apps. It covers the visit code, when to check an enquiry, what the Real Estate (Regulation and Development) Act, 2016 (RERA) says about bookings and agents, and the monthly cost. The examples use the StartMessaging [OTP API](/otp-api).
 
+## How does an OTP show which broker brought the buyer?
 
-## Why OTP for Real Estate
+By having the buyer confirm it, in person, on a screen that says so. A broker's own entry in your system proves only that the broker had a phone number, which they may have bought in a list.
 
+1. **The broker registers the buyer.** They enter a name, a mobile number and the project. Your server saves this as a pending claim. Nothing is sent, and a pending claim blocks nobody.
+2. **The buyer arrives.** The front desk opens the claim on a tablet turned to the buyer. It shows the project, the broker's name and RERA registration number, and the last digits of the number on file.
+3. **The buyer taps "Send code".** Your server reads the number from the claim and calls `POST /otp/send`.
+4. **The buyer types the code on the tablet.** On success the claim becomes confirmed, with the time and the `requestId`.
+5. **The claim runs for a fixed period.** Use the one in your broker agreement, say 30 days, then release it.
 
-- Filters bot signups and broker spam from buyer leads.
-- Confirms intent before site visit slots are reserved.
-- Builds a callable phone book for the inside-sales team.
-- Satisfies RERA disclosure requirements for verified buyers.
+The tablet has to do the explaining, because the SMS cannot. Every code we send is one fixed message: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." It has no project, broker or slot in it. It also tells the buyer not to read the code out, so nobody at the desk should ask them to.
 
+**Do not let anyone edit the number on a claim.** If it is wrong, cancel the claim and start another. An edit box here is how a broker puts a friend's phone in the buyer's place. For the same reason, compare the number on the booking form with the one on the claim. A code lasts 5 minutes and allows 3 tries, so send it at the desk and not from the car.
 
+## What if two brokers claim the same buyer?
 
-## Lead Quality Improvement
+Let both register, and let the database accept only one confirmation. Checking first and saving afterwards leaves a gap when two desks act in the same second. A partial unique index closes it.
 
-Most property portals lose 60–80% of inbound leads to wrong or
-        garbage phone numbers. Adding a phone OTP step at form submission
-        drops the garbage rate to near zero. The cost (Rs 0.25 per OTP)
-        pays for itself the first time a sales rep doesn't waste 10
-        minutes calling a wrong number.
+```sql
+CREATE TABLE buyer_claims (
+  id            INTEGER PRIMARY KEY,  -- PostgreSQL: INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY
+  project_id    INTEGER NOT NULL,
+  -- +91 format, saved once and never edited
+  buyer_number  TEXT    NOT NULL CHECK (buyer_number LIKE '+91%' AND length(buyer_number) = 13),
+  broker_id     INTEGER NOT NULL,
+  otp_request   TEXT,              -- data.requestId from POST /otp/send
+  otp_message   TEXT,              -- data.messageId, for GET /messages/:id
+  confirmed_at  TEXT,              -- set after POST /otp/verify succeeds
+  released_at   TEXT               -- set when the claim runs out or the buyer changes broker
+);
 
+-- One live claim per buyer per project, whoever clicks first.
+CREATE UNIQUE INDEX one_live_claim
+  ON buyer_claims (project_id, buyer_number)
+  WHERE confirmed_at IS NOT NULL AND released_at IS NULL;
 
-## Site Visit Scheduling
+-- After POST /otp/verify succeeds. 0 rows changed means refuse.
+UPDATE buyer_claims
+   SET confirmed_at = CURRENT_TIMESTAMP
+ WHERE id = :claim AND otp_request = :request
+   AND confirmed_at IS NULL AND released_at IS NULL;
+```
 
-Site visits are expensive: a sales rep, fuel, an hour of time, and a
-        slot in the developer's diary. Require an OTP before
-        confirming the slot, and send a reminder OTP 24 hours before the
-        visit. No-show rates drop sharply.
+We ran it on 25 December 2026 in SQLite 3.54 and PostgreSQL 17, with two brokers claiming one buyer. The first confirmation was saved and the unique index refused the second. The second went through after the first was released, and a released claim could not be confirmed again. When five brokers confirmed at once, one succeeded in every round. We did not test the full flow against the live API.
 
+The buyer may prefer the second broker. Give them that choice on the tablet, record it as a release and a new claim, and tell both brokers in the app. The code is evidence for your agreement with brokers. It does not decide who is owed money.
 
-## Broker Verification
+## Should every property enquiry be verified?
 
-Brokers need a stronger check than buyers: phone OTP plus
-        document verification (RERA registration number, PAN). Use OTP as
-        the gate to start the document upload flow, then mark the broker
-        verified after manual review.
+Verify when the person asks for something that costs you time: a visit slot, a call back, or a price sheet. A code before they can see a floor plan sends away people who were only looking.
 
+- **What it catches:** mistyped numbers, made-up numbers, and a form filled in with someone else's phone.
+- **What it does not catch:** a real person who is not buying, or a broker posing as a buyer. Both hold a working phone.
+- **How to judge it:** compare the share of calls that reach the right person for a month before and a month after. We have found no primary source for how many property leads have wrong numbers, so use your own.
 
-## Buyer Verification at Booking
+**A verified number is not permission to market.** The code shows who holds the phone. Ask separately, with an unticked box, before sales calls about other projects or passing the number to brokers, and say which. TRAI's rules on inquiries, consent and calling series are in the [TRAI SMS rules guide](/blog/trai-sms-rules-india).
 
-For online booking of units (especially in launches and
-        pre-launches), pair OTP with the EMD payment. The OTP confirms the
-        buyer is real; the payment confirms intent. Re-OTP at the
-        sale-agreement step.
+**Buyers abroad.** A form can take a foreign number, but our SMS cannot reach one: anything outside `+91` is refused with `400 VALIDATION_ERROR`. Send those buyers a code by email.
 
+**Reminders are not OTPs.** The visit time, a map and a cancel button need your own words, which the OTP API cannot carry. Use email, or a utility template from your own WhatsApp Business Account through the [WhatsApp API](/whatsapp).
 
-## Integration Notes
+## What does RERA say about bookings and brokers?
 
+It limits what may sit behind your "Book now" button, and it says nothing about OTPs. We read the Gazette text of the [Act](https://udd.tripura.gov.in/sites/default/files/2023-10/The%20Real%20Estate%20%28Regulation%20And%20Development%20%29%20Act%2C%202016_compressed.pdf) on the Tripura urban development department's site on 25 December 2026. States add their own rules. This is informational content, not legal advice.
 
-- Place the OTP step right after the phone field, not at the end of a long form. Conversion is best when verification feels immediate.
-- Pre-fill the country code (+91) but allow international numbers for NRI buyers.
-- Send a confirmation SMS with the slot details after a successful site-visit booking.
-- Use [idempotency keys](/blog/idempotency-keys-otp) on send so a flaky network doesn't burn two OTPs.
+| Section | What it says | What your app should do |
+|---|---|---|
+| 3(1) | No promoter shall "advertise, market, book, sell or offer for sale" in a project that needs registration "without registering" it | Refuse to publish or take a booking until a registration number is saved. A verified buyer does not make a pre-launch booking lawful |
+| 13(1) | No more than "ten per cent of the cost" as an advance or application fee without a written, registered agreement for sale | Cap the online payment. No code replaces that agreement |
+| 9(1), 9(5) | Agents need registration, and must quote their number "in every sale" they facilitate | Make the number a required field, and show it on the claim screen |
+| 10(a) | Agents may not facilitate sales in a project that is not registered when it has to be | Block claims on such projects |
 
+Check the definition too if you run a portal. Section 2(zm) also counts as a real estate agent "a person who introduces, through any medium, prospective buyers and sellers to each other", and that part of the definition mentions no fee. Ask counsel whether your portal falls inside it.
 
+For brokers, then, the phone code is only the login. Compare the registration number with the state authority's public list before the account can make a claim.
 
-## FAQ
+## What does it cost for a month of leads and visits?
 
-See our 
-        [phone verification at scale guide](/blog/phone-verification-at-scale-best-practices) 
-        for the architectural picture, or 
-        [check pricing](/pricing).
+₹875 in the example below if you verify only people who ask for a slot, and ₹2,375 if you verify every enquiry. The volumes are assumptions for a developer with four projects on sale.
 
+| Code | Every enquiry | Only slot requests |
+|---|---|---|
+| Web enquiry | 8,000 | 2,000 |
+| Site visit | 1,200 | 1,200 |
+| Broker or staff sign-in on a new device | 300 | 300 |
+| **Codes a month** | **9,500** | **3,500** |
+| **Cost at ₹0.25** | **₹2,375** | **₹875** |
+
+Codes are charged only when the operator confirms delivery, and verifying is free. Razorpay's fee, 2% plus GST on that fee or about ₹24 on ₹1,000, is added when you top up the prepaid wallet; nothing else is added at checkout. The [pricing page](/pricing) has the current figures.
+
+An open enquiry form is also a target for scripts that send codes to a new number each time. Limit sends per device, per IP and per hour, as the [OTP rate limiting guide](/blog/otp-rate-limiting-guide) shows.
+
+## In what order should you build it?
+
+1. Finish KYC and mobile verification on the StartMessaging account. Approval usually takes 1 to 2 business days, and the API answers `403` until then.
+2. Write the claim period and the change-of-broker rule into the broker agreement. The software only applies them.
+3. Build the claim table, the tablet screen and the visit code.
+4. Add registration numbers for projects and brokers, and block what lacks one.
+5. Add the code to slot requests, and measure before widening it to all enquiries.
+
+Then track confirmed visits per broker, claims cancelled because of a wrong number, disputes per 100 bookings, and codes that end `failed` in `GET /messages/:id`. The [OTP for classifieds](/blog/otp-classifieds-olx-india) page covers owner-to-owner listings, where no sales desk stands between the two sides.
+
+## Frequently Asked Questions
+
+**Q: Can an OTP prove which channel partner brought a buyer?**
+
+A: It gives strong evidence. The buyer, at the site, confirms on their own number a screen that names the broker, and you keep the time. Who earns the commission still depends on your agreement with the brokers.
+
+**Q: Does RERA require OTP verification of property buyers?**
+
+A: We found no such duty in the Act, read on 25 December 2026. It requires registration of projects and agents and limits advance payments. Check your state's rules and your counsel's view for anything further.
+
+**Q: Can the OTP SMS show the project name or visit time?**
+
+A: No. Every OTP from the self-serve API is one fixed message with a fixed sender. Show the project on the screen where the code is typed, and send visit details by email or WhatsApp.
+
+---
+
+Start with the visit code at one project and compare broker disputes after a quarter. [Create a StartMessaging account](https://app.startmessaging.com/register) to begin the KYC.

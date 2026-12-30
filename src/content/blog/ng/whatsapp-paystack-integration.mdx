@@ -1,8 +1,8 @@
 ---
 title: "Integrating Paystack Payment Links with WhatsApp Business API"
-description: "Learn how to integrate Paystack payment links with WhatsApp Business API. Automate payment requests, send invoices via WhatsApp, and confirm with webhooks."
+description: "WhatsApp Paystack integration in Node.js: create a payment link, send it in a WhatsApp template, verify Paystack's new webhook signature and send a receipt."
 publishedAt: "2026-06-16"
-updatedAt: "2026-11-29"
+updatedAt: "2026-12-25"
 category: "tutorials"
 country: "ng"
 author: "StartMessaging Team"
@@ -12,64 +12,61 @@ keywords:
   - "automate whatsapp payments"
   - "whatsapp invoicing paystack"
   - "paystack webhook notification"
+  - "paystack-signature webhook signing secret"
   - "whatsapp payment link generator"
 relatedSlugs:
   - "whatsapp-fintech-nigeria-onboarding-alerts"
   - "whatsapp-social-commerce-nigeria"
-  - "ndpa-whatsapp-business-api-compliance-nigeria"
   - "whatsapp-chatbot-customer-service-nigeria"
+  - "whatsapp-business-verification-nigeria-blue-badge"
 featured: true
-summary: "To integrate Paystack with WhatsApp, call Paystack Initialize Transaction to get an access code, send it in an approved Utility template with a Pay Now URL button through POST /api/v1/messages, then verify the HMAC-SHA512 x-paystack-signature on the charge.success webhook and send a receipt template. Amounts go to Paystack in kobo."
+summary: "A WhatsApp Paystack integration has three calls. Ask Paystack for an access code with Initialize Transaction, send the code in an approved Utility template with a Pay Now button through POST /api/v1/messages, then verify the Paystack-Signature header on the charge.success webhook, check the amount, and send a receipt template. Paystack amounts are in kobo."
 ---
 
-To send a Paystack payment link on WhatsApp, initialize the transaction with Paystack to get a checkout link and access code, then send the access code in an approved Utility template with a Pay Now URL button through the StartMessaging API. Paystack confirms payment with a signed charge.success webhook, which triggers a receipt template. This tutorial shows each step in Node.js.
+A WhatsApp Paystack integration takes three calls: initialize a transaction with Paystack to get an access code, send that code in an approved WhatsApp template with a Pay Now button, and send a receipt when Paystack's signed `charge.success` webhook arrives. Meta charges US$0.0067 for each of the two messages to a Nigerian number.
 
-The StartMessaging WhatsApp API is built on Meta's official Cloud API. Every send goes to one endpoint, `POST https://waba-api.startmessaging.com/api/v1/messages`, authenticated with an API key in the `Authorization: Bearer sm_live_...` header. Create the key in the dashboard under **Developers → API keys** with the `messages:send` scope (it is shown once, so store it safely). See [Authentication](/ng/docs/whatsapp/authentication) for scopes and key management.
+This tutorial builds it in Node.js with Express, using the [StartMessaging WhatsApp API](/ng/whatsapp), which runs on Meta's official Cloud API. It uses Paystack's newer `Paystack-Signature` header, because Paystack has replaced the older `X-Paystack-Signature` check that many tutorials still teach. The code was run on 25 December 2026 against local stand-ins for both services, as described at the end of step 4. It was not run against the live Paystack or WhatsApp APIs.
 
----
+## How does a Paystack payment link work on WhatsApp?
 
-## How Does a Paystack Payment Link Work on WhatsApp?
+The customer gets a WhatsApp message with a button, taps it, and pays on Paystack's own checkout page in the browser. WhatsApp carries the link and the receipt, and no card or bank detail passes through the chat or your server.
 
-For Nigerian businesses, collecting payments directly via messaging solves a major user experience hurdle. Instead of asking a user to exit WhatsApp, open a web browser, navigate to a store page, and checkout, you deliver a single, clickable checkout link. When the customer clicks the link, they are redirected to a secure Paystack checkout page where they can pay via direct bank transfer, USSD, or debit card. Once the transaction completes, a webhook notifies your backend, allowing you to trigger a real-time receipt message back to the customer on WhatsApp.
+1. **Your server asks Paystack for a payment link.** Paystack returns an `access_code` and a checkout address that ends in it.
+2. **Your server sends a WhatsApp template.** The access code fills the end of the button's link.
+3. **Paystack calls your server when the payment succeeds.** Your server checks the signature and the amount, then sends the receipt.
 
-The architecture relies on three distinct operations:
-1. **Link Generation:** Your backend communicates with the Paystack API to initialize a transaction and retrieve a unique payment URL.
-2. **Message Delivery:** Your backend sends an approved WhatsApp template containing the payment link to the customer via the StartMessaging API.
-3. **Status Syncing:** Paystack sends a POST request (webhook) to your server when the customer pays, which triggers a confirmation message.
+The same three steps suit a [shop that takes orders in chat](/ng/blog/whatsapp-social-commerce-nigeria) and a [fintech sending account alerts](/ng/blog/whatsapp-fintech-nigeria-onboarding-alerts). Customers are right to be careful with payment links, so set a clear display name, and see our guide to [WhatsApp business verification in Nigeria](/ng/blog/whatsapp-business-verification-nigeria-blue-badge) if you want the verified badge.
 
-This model is highly scalable and fits various business sizes, from informal retail shops managing orders to automated fintech platforms.
+## Before you start: keys, secrets and two templates
 
----
+You need Node.js 18 or later, Express, a Paystack account, a StartMessaging workspace with WhatsApp connected, and two approved templates. Keep these values in environment variables:
 
-## Before You Start: Create the Templates
+| Variable | Where it comes from |
+|---|---|
+| `PAYSTACK_SECRET_KEY` | Paystack dashboard, API Configuration. Start with the test key |
+| `PAYSTACK_WEBHOOK_SECRET` | The same page, under Webhook Signing Secrets. It starts with `whsec_` |
+| `SM_API_KEY` | StartMessaging dashboard, **Developers → API keys**, with the scopes `messages:send`, `messages:read` and `webhooks:manage` |
+| `SM_WEBHOOK_SECRET` | Returned once when you create the webhook endpoint in step 4. It also starts with `whsec_`, so label the two clearly |
 
-A payment request is a business-initiated message, so it must be an approved template. Templates are created in the StartMessaging dashboard and reviewed by Meta; the API sends approved templates but does not create them (see [Message Templates](/ng/docs/whatsapp/message-templates)). For this tutorial, create two Utility templates in English (`en_US`):
+A payment request starts a conversation, so it has to be a template that Meta has approved. Create both of these in the StartMessaging dashboard as Utility templates in English (`en_US`). The API sends approved templates but does not create them.
 
-- **`invoice_payment_request`**: body `Hello {{1}}, your invoice {{2}} is ready. Tap the button below to pay securely with Paystack.` and a **Visit website** button named "Pay Now" with a dynamic URL `https://checkout.paystack.com/{{1}}`.
+- **`invoice_payment_request`**: body `Hello {{1}}, your invoice {{2}} is ready. Tap the button below to pay securely with Paystack.` and a **Visit website** button named "Pay Now" with the dynamic link `https://checkout.paystack.com/{{1}}`.
 - **`payment_confirmation`**: body `Thank you {{1}}. We have received your payment of {{2}} (reference {{3}}).`
 
-The template's **Send via API** panel in the dashboard shows exactly which values each template needs.
+Meta reviews each one, and says that can take up to 24 hours. Keep offers out of both, because Meta treats an update that carries a promotion as marketing. The customer must also have agreed to receive messages from your business; the [NDPA and WhatsApp guide](/ng/blog/ndpa-whatsapp-business-api-compliance-nigeria) covers consent in Nigeria.
 
----
+## Step 1: Create the Paystack payment link
 
-## Generating Paystack Payment Links Programmatically
-
-To start the process, we build a backend service that requests a payment link from Paystack's [Initialize Transaction](https://paystack.com/docs/api/transaction/#initialize) endpoint. The examples use Node.js 18+ with the built-in `fetch`.
-
-Keep your Paystack Secret Key in an environment variable. Paystack charges its own transaction fees; check [Paystack's pricing page](https://paystack.com/pricing) for the current local rates when calculating order values.
-
-Here is the code to initialize a payment link:
+Call Paystack's Initialize Transaction endpoint with the customer's email, the amount in kobo and your own reference. The fields below follow [Paystack's published API specification](https://github.com/PaystackOSS/openapi), read on 25 December 2026.
 
 ```javascript
-/**
- * Initializes a Paystack transaction and returns its checkout link
- * @param {string} email - Customer's billing email
- * @param {number} amountInKobo - Amount in kobo (e.g. ₦1,000 = 100000 kobo)
- * @param {string} reference - Unique transaction reference
- * @param {object} metadata - Data you want back on the webhook (phone, name)
- */
-export async function generatePaystackPaymentLink(email, amountInKobo, reference, metadata) {
-  const res = await fetch('https://api.paystack.co/transaction/initialize', {
+// payments.mjs
+const PAYSTACK_API = process.env.PAYSTACK_API ?? 'https://api.paystack.co';
+const SM_API = process.env.SM_API ?? 'https://waba-api.startmessaging.com';
+
+// amountInKobo: ₦5,000 is 500000. Returns the access code for the checkout link.
+export async function createPaymentLink({ email, amountInKobo, reference }) {
+  const res = await fetch(`${PAYSTACK_API}/transaction/initialize`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
@@ -78,242 +75,254 @@ export async function generatePaystackPaymentLink(email, amountInKobo, reference
     body: JSON.stringify({
       email,
       amount: amountInKobo,
+      currency: 'NGN',
       reference,
       callback_url: 'https://yourdomain.com/payment/callback',
-      metadata,
     }),
   });
   const body = await res.json();
-  if (!res.ok || !body.status) {
-    throw new Error(`Paystack initialization failed: ${body.message}`);
-  }
-  // authorization_url is https://checkout.paystack.com/<access_code>
-  return {
-    authorizationUrl: body.data.authorization_url,
-    accessCode: body.data.access_code,
-  };
+  if (!res.ok || !body.status) throw new Error(`Paystack: ${body.message}`);
+  // body.data.authorization_url is https://checkout.paystack.com/<access_code>
+  return body.data.access_code;
 }
 ```
 
-This helper receives the customer's email, the amount, a unique reference and a `metadata` object. Paystack accepts amounts in kobo (the sub-unit of the Naira), so a payment of ₦5,000 must be sent as `500000`. Paystack returns the `metadata` you pass here on the `charge.success` webhook, which is how we get the customer's WhatsApp number back later.
+Paystack takes amounts in the smallest unit of the currency, so ₦5,000 is sent as `500000`. The reference must be unique and may contain only letters, digits, `-`, `.` and `=`, so `INV-1042` works and `INV_1042` does not. Sending a used reference fails with "Duplicate Transaction Reference".
 
----
+`callback_url` is where the customer's browser goes after paying. Do not treat a visit to that page as proof of payment: anyone can open it. Step 3 is the proof.
 
-## Sending the Payment Request via the WhatsApp Business API
+## Step 2: Send the payment request on WhatsApp
 
-Now we send the link with the `invoice_payment_request` template. Templates are required to start a conversation or to reach a customer outside the 24-hour customer service window. Body variables go in `template.parameters` in order, and the dynamic part of the URL button goes in `template.buttonParameters` with `subType: "url"`. Because the template's button URL is `https://checkout.paystack.com/{{1}}`, we send only the Paystack `access_code`.
+Send the `invoice_payment_request` template with the customer's name, the invoice number and the access code. Body values go in `parameters` in order, and the changing end of the button's link goes in `buttonParameters`.
 
 ```javascript
-const SM_API = 'https://waba-api.startmessaging.com/api/v1/messages';
-
-/**
- * Sends a Paystack payment link to a customer via WhatsApp
- * @param {string} phoneNumber - Customer's WhatsApp number in E.164 (e.g. +2348030000000)
- * @param {string} customerName - First name of the customer
- * @param {string} invoiceId - Your invoice or order ID
- * @param {string} accessCode - The access_code returned by Paystack
- */
-export async function sendWhatsAppPaymentRequest(phoneNumber, customerName, invoiceId, accessCode) {
-  const res = await fetch(SM_API, {
+// payments.mjs, continued
+export async function sendTemplate({ to, name, parameters, buttonParameters, reference, key }) {
+  const res = await fetch(`${SM_API}/api/v1/messages`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${process.env.SM_API_KEY}`,
       'Content-Type': 'application/json',
-      'Idempotency-Key': `invoice-${invoiceId}-payment-request`,
+      'Idempotency-Key': key,
     },
     body: JSON.stringify({
-      to: phoneNumber,
+      to,
       type: 'template',
       template: {
-        name: 'invoice_payment_request',
+        name,
         language: 'en_US',
-        parameters: [{ text: customerName }, { text: invoiceId }],
-        buttonParameters: [{ index: 0, subType: 'url', text: accessCode }],
+        parameters: parameters.map((text) => ({ text })),
+        buttonParameters,
       },
-      clientReference: `invoice-${invoiceId}`,
+      clientReference: reference,
     }),
   });
   const body = await res.json();
   if (!res.ok) throw new Error(`${body.error.code}: ${body.error.message}`);
-  console.log(`Payment link sent to ${body.data.to}. Message ID: ${body.data.id}`);
   return body.data;
+}
+
+export function sendPaymentRequest(order, accessCode) {
+  return sendTemplate({
+    to: order.phone, // international format, such as +2348030000000
+    name: 'invoice_payment_request',
+    parameters: [order.name, order.reference],
+    buttonParameters: [{ index: 0, subType: 'url', text: accessCode }],
+    reference: order.reference,
+    key: `${order.reference}-payment-request`,
+  });
 }
 ```
 
-A `201 Created` response means WhatsApp accepted the message; `body.data` holds the message `id`, `status: "sent"`, the `conversationId` and your `clientReference`. The `Idempotency-Key` header makes a retry safe: the same key never sends twice. The `clientReference` comes back on every delivery webhook for this message, so you can match receipts to the invoice without storing our message id.
+A `201` response means WhatsApp accepted the message, and `data.id` is its id. The `Idempotency-Key` header makes a retry safe: for 24 hours, the same key with the same body returns the first answer and does not send again. `clientReference` comes back on every status event, so you can match a delivery to the invoice.
 
-Errors you should handle:
+Errors to handle:
 
 | HTTP | Code | What it means |
 |---|---|---|
-| 400 | `VALIDATION_ERROR` | The body is wrong; `error.message` names the field |
-| 402 | `META_PAYMENT_REQUIRED` | Add or fix the payment method in WhatsApp Manager |
-| 404 | `TEMPLATE_NOT_FOUND` | Check `template.name` and `template.language` |
+| 402 | `META_PAYMENT_REQUIRED` | Add or fix the payment method on your WhatsApp account with Meta |
+| 404 | `TEMPLATE_NOT_FOUND` | Check the template's name and language |
 | 422 | `TEMPLATE_NOT_APPROVED` | Meta has not approved the template yet |
-| 422 | `TEMPLATE_BUTTON_PARAM_REQUIRED` | The URL button value is missing from `buttonParameters` |
-| 422 | `CONTACT_OPTED_OUT` | The customer replied STOP; they must opt back in first |
-| 429 | `RATE_LIMIT_EXCEEDED` | Wait for the `Retry-After` seconds and retry |
+| 422 | `TEMPLATE_BUTTON_PARAM_REQUIRED` | The access code is missing from `buttonParameters` |
+| 422 | `CONTACT_OPTED_OUT` | The customer replied STOP and must opt back in first |
+| 429 | `RATE_LIMIT_EXCEEDED` | Wait for the seconds in `Retry-After`, then retry |
 
 The full list is in [Errors & Limits](/ng/docs/whatsapp/errors-and-limits).
 
----
+## Step 3: Confirm the payment with Paystack's webhook
 
-## How Do You Confirm a Paystack Payment with a Webhook?
+Treat the invoice as paid only after three checks: the webhook's signature is Paystack's, the reference is one of your orders, and the amount and currency match. Then send the receipt.
 
-After the customer pays, Paystack sends a webhook to your server. Paystack signs each event with the `x-paystack-signature` header: an HMAC-SHA512 of the request body, keyed with your Paystack **secret key**. Verify it against the raw body before trusting the event, answer with `200` quickly, then process `charge.success`.
+### Which Paystack signature header should you check?
 
-Below is an Express route that verifies the Paystack signature and sends the `payment_confirmation` template on WhatsApp:
+Check `Paystack-Signature`. [Paystack's support article on signing secrets](https://support.paystack.com/en/articles/11633026), read on 25 December 2026, describes two headers:
+
+| | Older method | Current method |
+|---|---|---|
+| Header | `X-Paystack-Signature` | `Paystack-Signature` |
+| Key | Your API secret key | A separate webhook signing secret |
+| What is signed | The body | A timestamp and the body |
+
+You receive the new header once you generate a signing secret in the dashboard. While your account still has a secret key, webhooks carry both headers, so an existing integration keeps working. If you delete the secret key, only the new one is sent. Create the signing secret first, because Paystack warns that with neither a secret key nor a signing secret it sends no live webhooks.
+
+The header looks like `t=1730800000,v1=key_id:signature`. The signature is an HMAC-SHA512 of the timestamp, a dot and the raw body. While a secret is being rotated there are two `v1` entries, and either may match.
 
 ```javascript
+// server.mjs
 import express from 'express';
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createPaymentLink, sendPaymentRequest, sendTemplate } from './payments.mjs';
 
-const router = express.Router();
-const SM_API = 'https://waba-api.startmessaging.com/api/v1/messages';
+export const app = express();
+const orders = new Map(); // reference -> order. Use your database in production.
 
-// Read the raw body so the signature is computed over the exact bytes Paystack sent
-router.post('/paystack-webhook', express.raw({ type: 'application/json' }), async (req, res) => {
-  const signature = Buffer.from(String(req.headers['x-paystack-signature'] ?? ''));
-  const expected = Buffer.from(
-    createHmac('sha512', process.env.PAYSTACK_SECRET_KEY).update(req.body).digest('hex'),
-  );
+export function verifyPaystack(rawBody, header, secret) {
+  if (!secret) return false; // an unset secret must never verify anything
+  const parts = String(header ?? '').split(',').map((part) => part.trim());
+  const timestamp = parts.find((part) => part.startsWith('t='))?.slice(2) ?? '';
+  // Refuse a missing timestamp, and anything more than 5 minutes from now.
+  if (!/^\d+$/.test(timestamp)) return false;
+  if (Math.abs(Date.now() / 1000 - Number(timestamp)) > 300) return false;
 
-  if (signature.length !== expected.length || !timingSafeEqual(signature, expected)) {
+  const expected = createHmac('sha512', secret).update(`${timestamp}.`).update(rawBody).digest();
+  return parts
+    .filter((part) => part.startsWith('v1='))
+    .some((part) => {
+      const received = Buffer.from(part.split(':')[1] ?? '', 'hex');
+      return received.length === expected.length && timingSafeEqual(received, expected);
+    });
+}
+
+export async function requestPayment(order) {
+  orders.set(order.reference, order);
+  const accessCode = await createPaymentLink(order);
+  return sendPaymentRequest(order, accessCode);
+}
+
+app.post('/webhooks/paystack', express.raw({ type: 'application/json' }), async (req, res) => {
+  const header = req.get('paystack-signature');
+  if (!verifyPaystack(req.body, header, process.env.PAYSTACK_WEBHOOK_SECRET)) {
     return res.sendStatus(401);
   }
-
-  // Acknowledge receipt immediately, then do the work
-  res.sendStatus(200);
+  res.sendStatus(200); // answer first, then do the work
 
   const event = JSON.parse(req.body.toString('utf8'));
   if (event.event !== 'charge.success') return;
 
-  const { amount, reference, metadata } = event.data;
-  const amountPaid = amount / 100; // kobo to Naira
+  const { reference, amount, currency } = event.data;
+  const order = orders.get(reference);
+  if (!order) return; // a payment that did not start here
+  if (currency !== 'NGN' || amount < order.amountInKobo) {
+    console.error(`${reference}: expected ${order.amountInKobo}, got ${amount} ${currency}`);
+    return;
+  }
+  if (order.paid) return; // Paystack can send the same event again
+  order.paid = true;
 
+  const naira = (amount / 100).toLocaleString('en-NG', { minimumFractionDigits: 2 });
   try {
-    await sendWhatsAppPaymentConfirmation(metadata.phone, metadata.name, reference, amountPaid);
+    await sendTemplate({
+      to: order.phone,
+      name: 'payment_confirmation',
+      parameters: [order.name, `₦${naira}`, reference],
+      reference,
+      key: `${reference}-receipt`, // a repeated webhook does not send a second receipt
+    });
   } catch (error) {
-    console.error('Error sending confirmation message:', error.message);
+    console.error(`${reference}: receipt not sent, ${error.message}`);
   }
 });
-
-/**
- * Sends a payment confirmation template via WhatsApp
- */
-async function sendWhatsAppPaymentConfirmation(phoneNumber, customerName, reference, amountPaid) {
-  const res = await fetch(SM_API, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${process.env.SM_API_KEY}`,
-      'Content-Type': 'application/json',
-      // Paystack may deliver the same event more than once; this key keeps it to one message
-      'Idempotency-Key': `paystack-${reference}-confirmation`,
-    },
-    body: JSON.stringify({
-      to: phoneNumber,
-      type: 'template',
-      template: {
-        name: 'payment_confirmation',
-        language: 'en_US',
-        parameters: [
-          { text: customerName },
-          { text: `₦${amountPaid.toFixed(2)}` },
-          { text: reference },
-        ],
-      },
-      clientReference: `paystack-${reference}`,
-    }),
-  });
-  const body = await res.json();
-  if (!res.ok) throw new Error(`${body.error.code}: ${body.error.message}`);
-  console.log(`Confirmation sent to ${body.data.to}`);
-}
-
-export default router;
 ```
 
-This controller verifies that the request originates from Paystack, reads the phone number and name you stored in `metadata` at initialization, and sends a transaction confirmation message. Because the key is derived from the Paystack reference, a repeated Paystack delivery does not send the customer a second receipt.
+Three choices here are deliberate. `express.raw` keeps the exact bytes Paystack signed; a JSON parser that runs first makes every check fail. The phone number comes from your own order record, not from the webhook. And the order is marked paid once, before the receipt goes out. In a database, do that in one step, `UPDATE orders SET status = 'paid' WHERE reference = $1 AND status = 'pending'`, and ship or send the receipt only if it changed one row.
 
----
+Add `https://yourdomain.com/webhooks/paystack` as your webhook address in the Paystack dashboard. Test and live modes have separate signing secrets, so change `PAYSTACK_WEBHOOK_SECRET` when you switch.
 
-## Tracking Delivery with StartMessaging Webhooks
+## Step 4: Find out whether the link reached the customer
 
-To know whether the payment request actually reached the customer, add a StartMessaging webhook endpoint in **Developers → Webhooks → Add endpoint** and subscribe to `message.delivered`, `message.read` and `message.failed`. Each delivery is signed with your endpoint's secret: an HMAC-SHA256 of `X-SM-Timestamp`, a dot and the raw body, keyed with the whole `whsec_...` secret. Here is the verification function from the [Webhooks docs](/ng/docs/whatsapp/webhooks#verify-signatures):
+Create a StartMessaging webhook endpoint for delivery results, so a payment link that never arrives does not sit unnoticed. You create it with one API call:
+
+```bash
+curl -X POST "https://waba-api.startmessaging.com/api/v1/webhooks" \
+  -H "Authorization: Bearer sm_live_your_api_key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "url": "https://yourdomain.com/webhooks/startmessaging",
+    "description": "Payment links",
+    "events": ["message.delivered", "message.failed"]
+  }'
+```
+
+The response includes `data.secret` once: store it as `SM_WEBHOOK_SECRET`. Our signature is not the same as Paystack's. It is an HMAC-SHA256 of the `X-SM-Timestamp` header, a dot and the raw body, and it arrives in `X-SM-Signature`.
 
 ```javascript
-import { createHmac, timingSafeEqual } from "node:crypto";
-
-// rawBody: the request body exactly as received (a Buffer or string),
-// before any JSON parsing. secret: the whole "whsec_..." string.
-export function verifySignature(rawBody, headers, secret) {
-  const timestamp = String(headers["x-sm-timestamp"] ?? "");
-  // Refuse a missing timestamp, and anything older than 5 minutes.
+// server.mjs, continued
+export function verifyStartMessaging(rawBody, headers, secret) {
+  const timestamp = String(headers['x-sm-timestamp'] ?? '');
   if (!/^\d+$/.test(timestamp)) return false;
   if (Math.abs(Date.now() / 1000 - Number(timestamp)) > 300) return false;
 
   const expected = Buffer.from(
-    createHmac("sha256", secret)
-      .update(`${timestamp}.`)
-      .update(rawBody)
-      .digest("hex"),
+    createHmac('sha256', secret).update(`${timestamp}.`).update(rawBody).digest('hex'),
   );
-
-  // While a secret is being rotated, several signatures arrive; accept any.
-  return String(headers["x-sm-signature"] ?? "")
-    .split(",")
+  return String(headers['x-sm-signature'] ?? '')
+    .split(',')
     .some((part) => {
-      const signature = Buffer.from(part.trim().replace(/^v1=/, ""));
-      // Compare byte lengths first: timingSafeEqual throws on a mismatch.
-      return (
-        signature.length === expected.length &&
-        timingSafeEqual(signature, expected)
-      );
+      const received = Buffer.from(part.trim().replace(/^v1=/, ''));
+      return received.length === expected.length && timingSafeEqual(received, expected);
     });
 }
-```
 
-And a route that uses it:
-
-```javascript
-router.post('/webhooks/startmessaging', express.raw({ type: 'application/json' }), (req, res) => {
-  if (!verifySignature(req.body, req.headers, process.env.SM_WEBHOOK_SECRET)) {
+app.post('/webhooks/startmessaging', express.raw({ type: 'application/json' }), (req, res) => {
+  if (!verifyStartMessaging(req.body, req.headers, process.env.SM_WEBHOOK_SECRET)) {
     return res.sendStatus(401);
   }
-  const event = JSON.parse(req.body.toString('utf8'));
   res.sendStatus(200); // answer within 5 seconds, then do the work
 
-  // Deduplicate on event.id in your database: delivery is at least once
+  const event = JSON.parse(req.body.toString('utf8'));
   if (event.type === 'message.failed') {
     const { clientReference, failureCode, failureReason } = event.data.message;
-    // e.g. clientReference "invoice-INV-1042": email the payment link instead
-    console.warn(`WhatsApp send failed for ${clientReference}: ${failureCode} ${failureReason}`);
+    console.warn(`${clientReference}: not delivered, ${failureCode} ${failureReason}`);
   }
 });
+
+if (process.env.PORT) app.listen(process.env.PORT);
 ```
 
-If a customer is not on WhatsApp, the message cannot be delivered. StartMessaging has no automatic SMS fallback, so send the link by email or through your own SMS provider when you receive `message.failed`.
+If a customer is not on WhatsApp, the message fails and there is no automatic fallback, so send the link by email when the send answers `422 MESSAGE_UNDELIVERABLE` or `message.failed` arrives. Events can repeat, so record each `event.id` and skip one you have seen. The [webhooks documentation](/ng/docs/whatsapp/webhooks) covers retries and secret rotation.
 
----
+### What we ran
+
+We extracted the code above from this page and ran it on 25 December 2026 with Node.js 26.4 and Express 5.3, against two small local servers standing in for Paystack and StartMessaging. The payment request went out with the access code, and a signed `charge.success` produced one receipt for ₦5,000.00. A changed body, an old timestamp and a missing header each got a 401, and an underpaid order got no receipt. The same event sent again, once and three times together, sent nothing more, and an unset signing secret got a 401. We also signed a body and checked it with the verifier Paystack publishes in its documentation samples; it and ours agreed. Run it again with your Paystack test key before you go live.
+
+## What does each paid invoice cost?
+
+Each paid invoice uses two utility templates, so Meta charges 2 × US$0.0067 = US$0.0134 for a Nigerian number, before tax. At ₦1,396.96 to the dollar, the Central Bank of Nigeria's rate for 24 December 2026, that is about ₦18.72. For 1,000 invoices it is US$13.40, about ₦18,719. The rate is from [Meta's pricing page](https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing), read on 25 December 2026, and Meta charges only for delivered messages.
+
+Two other bills are separate. Paystack takes its own fee on each payment, listed at `paystack.com/pricing`. StartMessaging charges a flat plan and nothing per message: Developer is free for 100 API messages a month, which covers 50 paid invoices, and paid sizes start at ₹100 a month for 1,000 messages, with no taxes or payment fees added. Plans are billed in Indian rupees; the [Nigeria pricing guide](/ng/blog/whatsapp-business-api-pricing-nigeria) shows them in naira.
 
 ## Frequently Asked Questions
 
-**Q: Do customers need to have a registered card to pay via WhatsApp payment links?**
+**Q: Can customers pay without a card?**
 
-A: No, Paystack supports multiple payment options including direct bank transfers, USSD codes (such as *737#), and card payments. This is highly beneficial in Nigeria, where bank transfers are the preferred transaction method for most digital shoppers.
+A: Yes. Paystack's API specification lists bank transfer, USSD and other channels beside cards, and the checkout page shows the ones enabled for your account. You can limit them for one transaction by adding a `channels` list to the initialize call.
 
-**Q: Are there additional fees when integrating Paystack with StartMessaging?**
+**Q: Does the customer pay inside WhatsApp?**
 
-A: There are three separate costs. Paystack charges its own transaction fee (see [Paystack's pricing](https://paystack.com/pricing)). StartMessaging charges only your plan and never charges per message: the Developer plan is free for 100 API messages a month, with paid sizes from ₹100/month; see [pricing](/ng/pricing). Meta bills WhatsApp messages directly to your own WhatsApp Business Account at its published rates, using the payment method you add in WhatsApp Manager. Since 1 October 2026 Meta charges every delivered template message, including utility templates like these payment requests and receipts, even inside the 24-hour customer service window. Rates vary by country and category; see [Meta's rate card](https://developers.facebook.com/docs/whatsapp/pricing).
+A: No. The Pay Now button opens Paystack's checkout page in the browser. WhatsApp delivers the link and, after your server confirms the payment, the receipt.
 
-**Q: Can I send dynamic payment links without a website or web server?**
+**Q: Is X-Paystack-Signature still valid?**
 
-A: You will need a simple backend server or cloud function to handle the API calls to Paystack and StartMessaging. If you do not run a traditional server, you can deploy these functions serverless using platforms like AWS Lambda or Vercel Serverless Functions.
+A: It still arrives while your Paystack account has a secret key, but it is the older method. Paystack's support article says a signing secret lets your server verify webhooks without your secret key, using the `Paystack-Signature` header, and that only the new header is sent once you delete the secret key. New integrations should start with the new one.
 
-**Q: How do I handle transactions that are not completed on Paystack?**
+**Q: What if the customer never pays?**
 
-A: Paystack handles the checkout interface and shows failure states directly to the customer. To follow up on links that were never paid, check the transaction with Paystack's [Verify Transaction](https://paystack.com/docs/api/transaction/#verify) endpoint (`GET https://api.paystack.co/transaction/verify/:reference`) after a set time, and if it is still unpaid, send a reminder template on WhatsApp.
+A: Check the reference with Paystack's verify endpoint, `GET https://api.paystack.co/transaction/verify/:reference`, after a set time. If `data.status` is not `success`, send one reminder template with the same link. Do not send reminders to someone who has replied STOP; the API refuses them with `CONTACT_OPTED_OUT`.
+
+**Q: Do I need my own server for this?**
+
+A: You need somewhere to run the code and receive two webhooks, but it can be a serverless function on any host that gives you the raw request body. The secret keys must stay on that server and never go into a web page or mobile app.
 
 ---
 
-Automating your payment flows using a whatsapp paystack integration minimises friction and optimises your invoicing process. By generating links on the fly, delivering them within chat, and verifying via webhooks, you create a seamless transaction experience for your customers. Start building by asking [our sales team](/ng/contact) to open your workspace (with a 14-day Business trial), then connecting your WhatsApp Business Account and creating your templates. For every request field, see the [Send Messages documentation](/ng/docs/whatsapp/send-message).
+To go live, you need a connected WhatsApp number and two approved templates. Self-serve sign-up does not take Nigerian mobile numbers yet, so [ask our sales team](/ng/contact) to open your workspace with a 14-day trial of Business, and keep the [Send Messages documentation](/ng/docs/whatsapp/send-message) open while you build.

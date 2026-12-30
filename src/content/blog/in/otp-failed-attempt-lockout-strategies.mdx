@@ -1,8 +1,8 @@
 ---
-title: "OTP Failed Attempt Lockout Strategies"
-description: "How to design lockout after repeated failed OTP entries: per-request and per-account limits, backoff, unlock pathways, and balancing security with UX."
+title: "OTP Failed Attempt Lockout Strategies: Limits and Unlocking"
+description: "OTP lockout design: limits per code, per phone and per IP, a Redis script that counts each try before the check, ways to unlock, and what RBI and SEBI ask for."
 publishedAt: "2026-05-20"
-updatedAt: "2026-11-29"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
@@ -11,131 +11,251 @@ keywords:
   - "failed otp attempts"
   - "otp brute force protection"
   - "account lockout otp"
+  - "otp lockout redis"
   - "rate limiting login"
 relatedSlugs:
   - "otp-expiry-attempt-limits"
   - "otp-rate-limiting-guide"
-  - "prevent-otp-fraud"
+  - "otp-verification-flow"
+  - "otp-security-best-practices"
 featured: false
-summary: "Lock out OTP guessing at three levels: invalidate a request after 3 wrong entries, lock a phone for 60 minutes after 10 failures in an hour and for 24 hours after 30 in a day, and block an IP after 50 failures in 15 minutes. A 6-digit code has 1,000,000 combinations."
+summary: "Lock out OTP guessing on three counters: 3 tries per code, 10 wrong tries an hour and 30 a day per phone number, and 50 in 15 minutes per IP address. Count every try before comparing the code, in one atomic step. Give each known device its own counter, so a stranger cannot shut that device out."
 ---
 
-A 4-digit OTP can be brute-forced in under 2 minutes if nothing limits the guesses.
+An OTP lockout should work at three levels. End a code after 3 tries. Lock a phone number for 60 minutes after 10 wrong tries in an hour, and for 24 hours after 30 in a day. Block an IP address for 15 minutes after 50 wrong tries. Count each try before you compare the code, or parallel guesses slip past every limit.
 
-An OTP lockout strategy works at three levels. Invalidate a request after 3 wrong entries. Lock a phone number for 60 minutes after 10 failures in an hour, and for 24 hours after 30 in a day. Block an IP address after 50 failures across accounts in 15 minutes. Too-aggressive limits lock out real users, so each tier needs an unlock path.
+This guide is for a developer who already limits tries on a single code and wants to stop someone who keeps asking for new ones. It covers the numbers and why they fit together, a tested Redis script, ways back in for a real user, and what Indian regulators' own texts say. If you use an [OTP API](/otp-api) that checks codes, the first level is done for you and the other two are still yours. How long a code lives and why 3 tries is the right figure are in [OTP expiry and attempt limits](/blog/otp-expiry-attempt-limits).
 
-## The Mathematical Risk: Why Lockouts are Mandatory
+## Why does a 6-digit code need a lockout?
 
-To understand the necessity of lockout controls, consider the math behind OTP entropy. 
+Because the code is short, and only the limit stops a script from trying values until one works. Say a script sends 100 guesses a second.
 
-- A **4-digit OTP** has only 10,000 possible combinations (0000–9999). A server processing 100 requests per second can brute-force a 4-digit code in less than 2 minutes.
-- A **6-digit OTP** has 1,000,000 combinations (000000–999999). While stronger, a distributed botnet making parallel API calls can brute-force it in under an hour without [rate limits](/blog/otp-rate-limiting-guide) or lockouts.
+| Code | Possible values | What 100 guesses a second achieve with no limit |
+|---|---|---|
+| 4 digits | 10,000 | Every value tried in 100 seconds |
+| 6 digits | 1,000,000 | 30,000 values in the 5 minutes a code lives, a 3% chance per code |
 
-This low entropy is a deliberate trade-off: we use short codes because humans cannot easily read, remember, or type a 16-character alphanumeric string sent via SMS. Because we accept low entropy in the code itself, we must enforce strict security constraints on the verification engine. Lockouts are the primary mechanism to enforce these constraints.
+Three percent sounds safe until the script asks for a new code each time one expires. The chance of missing 23 codes in a row is 0.97 multiplied by itself 23 times, which is about 0.50. So a 6-digit code with no limit falls, with even odds, in under two hours.
 
-## How Should You Lock Out Failed OTP Attempts?
+A limit of 3 tries per code changes that to 3 in 1,000,000 per code. It still leaves the second problem. A new code brings 3 new tries, so a limit that lives only on the code resets whenever the attacker asks. [NIST SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html), read on 25 December 2026, closes that door in one sentence: "Generating a new authentication secret SHALL NOT reset the failed authentication count."
 
-A resilient lockout architecture operates at three distinct levels: the individual verification request, the user account/phone number, and the global IP or device footprint.
+## Which limits should you set?
 
-### Tier 1: Per-Request Lockout
+Three levels, each aimed at a different way of guessing. These are starting values. Adjust them to your own traffic.
 
-The per-request level is the first line of defense. It limits how many verification attempts are allowed on a single generated OTP.
+| Level | Limit | What happens | Who it stops |
+|---|---|---|---|
+| The code | 3 tries | The code ends, and the user asks for a new one | Guessing at one code |
+| The phone number, by hour | 10 wrong tries in an hour | No checks for 60 minutes | Guessing across several codes |
+| The phone number, by day | 30 wrong tries in a day | No checks for 24 hours, and an alert to you | The same, done patiently |
+| The IP address | 50 wrong tries in 15 minutes | No checks from there for 15 minutes | One machine working through many numbers |
 
-- **Rule:** Allow a maximum of 3 incorrect entries per generated request ID.
-- **Action:** On the third failed entry, permanently invalidate the active request ID in your cache or database. The user must request a brand-new OTP.
-- **Why it matters:** This restricts the probability of guessing a 6-digit code to 3 in 1,000,000 (0.0003%), rendering automated guessing mathematically impossible for a single session.
+None of these sees a botnet that tries a few codes at each of many numbers from many addresses, so also alert on the total of wrong codes per minute.
 
-### Tier 2: Per-Account / Per-Phone Lockout
+The numbers are chosen to agree with each other and with the published guidance.
 
-Attackers bypass per-request lockouts by triggering new OTP sends and guessing a few times per session. This is known as cross-request brute forcing or SMS bombing. To stop this, you must track cumulative failures on a specific phone number or user account.
+- **Ten an hour is not harsh.** NIST's usability notes say to "Allow at least 10 entry attempts" where a person types the code. Four codes in a row have to go wrong before the first lock.
+- **Thirty a day matches the send limit.** Our [rate limiting guide](/blog/otp-rate-limiting-guide) suggests at most 10 codes a day to one number, and 10 × 3 = 30. Against 1,000,000 values that is a 0.003% chance a day.
+- **There is an outer limit.** NIST tells a verifier to disable the authenticator after no more than 100 failures in a row. At 30 a day a determined guesser reaches that on the fourth day. Keep a running count of failures since the last success, and at 100 require account recovery. NIST counts per account, and then a stranger can push the owner into recovery in four days. Counting known devices apart, as described below, prevents that. It is looser than NIST's text, so check first if you have to follow it.
+- **The IP limit must be loose.** Offices, campuses and mobile operators put many people behind one address. That is why it blocks for 15 minutes and not for a day. For IPv6, count the /64 prefix, because one subscriber usually controls every address in it.
 
-- **Hourly Lockout:** If a phone number accumulates 10 failed verifications across multiple sessions within 1 hour, lock the account from requesting or verifying OTPs for 60 minutes.
-- **Daily Lockout:** If a phone number accumulates 30 failed verifications within 24 hours, lock the account for 24 hours and trigger an alert.
-- **Persistent Storage:** Track these metrics in a fast in-memory datastore like [Redis](/blog/otp-redis-vs-sql-storage), using the phone number's hash as the key.
+A lock with fixed steps is easy to explain to a user. The alternative is a wait that grows after each exhausted code, for example 30 seconds, 1 minute, 5 minutes, 15 minutes and then an hour. It is kinder to someone who makes one mistake, and it is the schedule in our attempt limits guide. Use either, but not both on the same counter.
 
-### Tier 3: Network / Device Lockout
+## How do you count tries so that the limit holds?
 
-If an attacker targets multiple accounts from a single IP address or client device, you must block the source.
+Count the try first, in one atomic step, and compare the code only if the count allowed it. This is the order for every check:
 
-- **Rule:** Track failures by IP address and device fingerprint.
-- **Action:** If an IP address accumulates 50 failed verifications across different accounts within a 15-minute window, block the IP from making authentication calls.
-- **UX Consideration:** Be careful in India, where many mobile users share dynamic IP addresses on carrier networks (Jio, Airtel). Enforce shorter IP bans (15 minutes) to avoid locking out unrelated users on the same tower.
+1. Find the request. Refuse an unknown, expired or used one.
+2. Check all the counters, and refuse if any is full. If none is, add this try to all of them. The check and the addition are one step in the store.
+3. Only now compare the submitted code with the stored hash, in constant time.
+4. **If it is wrong,** return how many tries are left. The count is already done.
+5. **If it is right,** mark the request as used, clear the phone counters, and start the session for the phone number stored with the request.
 
----
+The order of steps 2 and 3 is what makes the limit real. If you read the counter, compare the code and only then add 1, guesses sent at the same moment all read the same low number and all get compared. A limit of 3 then stops nothing.
 
-## Designing the Lockout Flow: Caching and Database Schema
+This module does step 2 with a Lua script, which Redis runs as a single unit.
 
-Enforcing these tiers requires a low-latency tracking layer. You should never query your main SQL database on every verification attempt, as this makes you vulnerable to Denial of Service (DoS) attacks. Instead, use Redis to store transient attempt counters.
+```javascript
+// lockout.mjs: failed-try counters that survive a new code. Node.js 18 or newer, ioredis.
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { Redis } from 'ioredis';
 
-Here is a conceptual schema of how to structure attempt tracking in Redis:
+export const redis = new Redis(process.env.REDIS_URL ?? 'redis://127.0.0.1:6379');
 
+const MINUTE = 60;
+const HOUR = 60 * MINUTE;
+const RULES = [
+  { name: 'request', max: 3, window: 5 * MINUTE, lock: 5 * MINUTE },
+  { name: 'phone-hour', max: 10, window: HOUR, lock: HOUR },
+  { name: 'phone-day', max: 30, window: 24 * HOUR, lock: 24 * HOUR },
+  { name: 'ip', max: 50, window: 15 * MINUTE, lock: 15 * MINUTE },
+];
+
+// Phone numbers and IP addresses do not belong in key names. The secret lives outside Redis.
+const hide = (value) => createHmac('sha256', process.env.LOCKOUT_HMAC_KEY).update(value).digest('hex');
+
+// The device cookie is signed together with the phone number it was issued for.
+const sign = (id, phone) => createHmac('sha256', process.env.DEVICE_COOKIE_KEY).update(`${id}|${phone}`).digest('base64url');
+
+/** After a successful login: the value for that browser's device cookie. */
+export function newDeviceCookie(phone) {
+  const id = randomBytes(16).toString('base64url');
+  return `${id}.${sign(id, phone)}`;
+}
+
+/** The device id, but only if the cookie was issued for this same phone number. */
+export function deviceFrom(cookie, phone) {
+  const [id, mac = ''] = String(cookie ?? '').split('.');
+  const given = Buffer.from(mac);
+  const right = Buffer.from(sign(id, phone));
+  return given.length === right.length && timingSafeEqual(given, right) ? id : undefined;
+}
+
+// `device` is what deviceFrom() returned for the number being checked, never the raw cookie.
+// A known device gets its own phone counters. Everyone else shares one pair per number.
+function keysFor({ requestId, phone, ip, device }) {
+  const who = hide(device ? `${phone}|${device}` : phone);
+  return [`lock:request:${requestId}`, `lock:phone:1h:${who}`, `lock:phone:24h:${who}`, `lock:ip:15m:${hide(ip)}`];
+}
+
+// Refuse if any counter is full, and report the lock that lasts longest.
+// Otherwise count this try on all four. It is all one step.
+// ARGV holds max, window and lock, in seconds, for each key.
+const TAKE_TRY = `
+  local full, wait = 0, -2
+  for i, key in ipairs(KEYS) do
+    local used = tonumber(redis.call('GET', key) or '0')
+    local ttl = redis.call('TTL', key)
+    if used >= tonumber(ARGV[i * 3 - 2]) and ttl > wait then full, wait = i, ttl end
+  end
+  if full > 0 then return { 0, full, wait } end
+  for i, key in ipairs(KEYS) do
+    local used = redis.call('INCR', key)
+    if used == 1 then redis.call('EXPIRE', key, ARGV[i * 3 - 1]) end
+    if used == tonumber(ARGV[i * 3 - 2]) then redis.call('EXPIRE', key, ARGV[i * 3]) end
+  end
+  return { 1, tonumber(ARGV[1]) - tonumber(redis.call('GET', KEYS[1])), 0 }`;
+
+/** Call this BEFORE comparing the code. If it refuses, do not compare. */
+export async function takeTry(attempt) {
+  const limits = RULES.flatMap((rule) => [rule.max, rule.window, rule.lock]);
+  const [ok, value, ttl] = await redis.eval(TAKE_TRY, 4, ...keysFor(attempt), ...limits);
+  if (ok === 1) return { allowed: true, triesLeft: value };
+  return { allowed: false, lockedBy: RULES[value - 1].name, retryAfter: ttl };
+}
+
+// A right code clears the phone counters. The IP address gets back only the one try just taken,
+// so nobody can wipe an IP counter by verifying a phone of their own.
+const CLEAR = `
+  redis.call('DEL', KEYS[1], KEYS[2])
+  if redis.call('EXISTS', KEYS[3]) == 1 then redis.call('DECR', KEYS[3]) end
+  return 1`;
+
+/** Call this after a right code, once the request is marked as used. */
+export async function clearAfterSuccess(attempt) {
+  await redis.eval(CLEAR, 3, ...keysFor(attempt).slice(1));
+}
 ```
-# Track verification attempts on a single request ID (Expires in 5 minutes)
-Key: "otp:request:attempts:{requestId}"
-Value: Integer (Init: 0, Max: 3)
-TTL: 300 seconds
 
-# Track total hourly failures on a phone number (Expires in 1 hour)
-Key: "otp:phone:failures:hourly:{phoneNumberHash}"
-Value: Integer (Init: 0, Max: 10)
-TTL: 3600 seconds
+Your verify route calls `takeTry` with the request id, the phone number stored with that request, the caller's address, and `deviceFrom(cookie, phone)` as the `device`. If `allowed` is false, answer `429` with `Retry-After` set to `retryAfter`, and do not touch the code. Read the address from a proxy you trust, never from a header the client can set.
 
-# Track total daily failures on a phone number (Expires in 24 hours)
-Key: "otp:phone:failures:daily:{phoneNumberHash}"
-Value: Integer (Init: 0, Max: 30)
-TTL: 86400 seconds
-```
+We ran it on 25 December 2026 with Node.js 26.4.0, ioredis 6.2.0 and a local Valkey 9.1.2 server, which speaks the Redis protocol:
 
-When a user submits a code, your verification controller should follow this logic path:
+| Fired in parallel | Tries that were allowed |
+|---|---|
+| 200 tries at one code | 3 |
+| 200 tries over 20 codes for one phone, from 100 addresses | 10 |
+| 200 tries at 200 phones from one address | 50 |
+| 400 tries at one phone from 400 addresses, with 20 device cookies earned on a different number | 10 |
+| 2,000 tries at 2,000 phones from 2,000 addresses | 2,000 |
 
-1. Check if the `phoneNumberHash` daily or hourly failure keys exist and exceed the thresholds. If yes, reject the request with a `423 Locked` status.
-2. Verify if the `requestId` is valid and active.
-3. Check if the request attempt counter exceeds 3. If yes, invalidate the request ID and reject.
-4. Increment the attempt counter for that request ID.
-5. If the submitted code is incorrect:
-   - Increment the hourly and daily failure counters for the phone number.
-   - If the request attempts reach 3, delete/invalidate the request.
-   - Return a `400 Bad Request` indicating the code is wrong and how many attempts remain.
-6. If the submitted code is correct:
-   - Reset the hourly and daily failure counters for the phone number.
-   - Authorize the session.
+The last row is the botnet from the section above. No counter per number or per address can see it, which is why the total needs an alert.
 
----
+Four details in the module are easy to get wrong.
 
-## India-Specific Regulatory Context: RBI, SEBI, and DPDP
+- **The lock starts at the last allowed try.** If the counter simply expired an hour after the first failure, a tenth failure at minute 59 would lock the number for one minute. The second `EXPIRE` restarts the clock when the limit is reached.
+- **The longest lock is the one it reports.** The thirtieth wrong try of a day can fill the hourly counter as well. If the script stopped at the first full counter, it would tell the user an hour when the answer is a day, and an alert on `phone-day` would never fire.
+- **A success does not clear the IP counter.** Otherwise an attacker verifies their own phone every 40 tries and carries on.
+- **On Redis Cluster** the four keys must share a hash tag, or the script is refused.
 
-In India, secure authentication is not just a best practice; it is mandated by regulators:
+**If StartMessaging checks the code,** the first row is enforced for you. `POST /otp/verify` allows 3 tries and then answers `400 OTP_ATTEMPTS_EXCEEDED`, and `OTP_INVALID` tells you `attemptsLeft`. Keep the module as it is, with `data.requestId` as the `requestId`. Its `request` rule uses the same number, so the two agree. Call `takeTry` before you call the API. The API does not count failures across codes, and it sees your server's address, not your user's.
 
-- **RBI (Reserve Bank of India) [2FA](/blog/what-is-2fa) Mandate:** The RBI requires Additional Factor of Authentication (AFA) for all card-not-present transactions. Security guidelines state that merchant and banking nodes must restrict OTP attempts to prevent fraud.
-- **SEBI (Securities and Exchange Board of India) Guidelines:** For trading apps, SEBI requires strict multi-factor authentication. Stockbrokers must implement brute-force protections to secure demat accounts.
-- **DPDP Act (Digital Personal Data Protection Act, 2023):** Under the DPDP Act, organizations are legally responsible for implementing "reasonable security safeguards" to prevent personal data breaches. Allowing brute-force entry due to missing lockouts can be classified as negligence, leading to significant fines.
+## How does a locked-out user get back in?
 
----
+Give every lock an end that the user can see, and give the long one a second way out.
 
-## How Do Users Unlock After an OTP Lockout?
+| Lock | The way out |
+|---|---|
+| The code is used up | Ask for a new code |
+| The phone number, for an hour | It ends by itself. Say when: "Too many wrong codes. Try again after 4:35 pm" |
+| The phone number, for a day | A recovery code, an authenticator app set up earlier, or your support team |
+| The IP address | It ends in 15 minutes. A CAPTCHA can let a real person through sooner |
 
-When a user is locked out, you must provide a clear path to recover access. Without this, your customer support desk will be overwhelmed with tickets.
+Tell people how many tries are left and how long a lock lasts. NIST's usability notes ask for both, and an attacker learns nothing from it that they could not count for themselves.
 
-1. **Time-Based Auto-Unlock:** For minor lockouts (hourly tier), allow the system to auto-unlock when the Redis key expires. Inform the user: *"Too many failed attempts. Please try again in 1 hour."*
-2. **Alternative Channel Verification:** If a phone number is locked out due to SMS verification issues, allow the user to unlock the account by clicking a secure verification link sent to their registered email address.
-3. **Manual Support Escalation:** For daily or high-security lockouts, require manual verification by support agents. The agent should verify secondary identity proofs (such as video verification or KYC checks) before manually resetting the Redis failure keys.
+Two ways out need care.
+
+- **An email link may lift the lock, but it should not sign the user in.** NIST does not accept email for authentication, because a mailbox may be protected by a password alone. After the link, the user still has to pass a normal login.
+- **Support must check who is calling.** An attacker who is locked out can phone your helpdesk too. Verify identity from details that are not in the account's own profile page, record who lifted the lock and why, and send a notice to the account's email and phone.
+
+## How do you keep a stranger from locking a user out?
+
+Give each device that has logged in before its own counter. Without that, a lock is a weapon: anyone who knows a phone number can type ten wrong codes and shut its owner out for an hour.
+
+It is cheap to do. Ten tries need four codes, so each hour of lockout costs the attacker nothing and costs you up to 4 × ₹0.25 = ₹1 in messages, plus four unwanted SMS on the victim's phone.
+
+OWASP describes the answer under the name device cookies (`community.owasp.org`, read on 25 December 2026). After a successful login, set the value from `newDeviceCookie(phone)` in a long-lived `Secure`, `HttpOnly` cookie, and make sure that signing out does not delete it, as our guide to [sessions after an OTP](/blog/otp-session-management-best-practices) explains. A later attempt that carries a valid one is counted against that device alone. Attempts without one share a counter for the number, and only that counter gets locked by a stranger. In our test, a known device could still try while the number was locked for everyone else.
+
+The phone number has to be part of the signature. OWASP's steps include a check that the cookie "represents the user who is actually trying to authenticate". Without it, an attacker collects cookies by logging in to an account of their own, and each one buys ten more tries an hour at a stranger's number.
+
+Two gaps remain. A user on a new phone shares the counter that a stranger can fill, day after day, so the second way out above must work during a lock. And a known device still needs a code: a stranger who uses up the number's sends blocks that too, so put the bot check in front of the send.
+
+Three more measures help, and NIST lists all of them as optional techniques:
+
+1. A bot check before the code is sent, for callers you do not know.
+2. A wait that grows, so that a single mistake costs seconds.
+3. Risk signals, such as the address and the pace of requests, that decide who sees the bot check.
+
+A CAPTCHA does not replace the lock. OWASP's Authentication Cheat Sheet says it should be seen as something that makes guessing slower and more expensive, "rather than as a preventative". Limits on sending belong in front of all this, because an attacker who cannot make you send codes has nothing to guess. The guide to [OTP bombing](/blog/otp-bombing-api-protection-india-developer-guide-2026) covers that side.
+
+## What do RBI, SEBI and the data protection rules say?
+
+RBI and SEBI both ask the businesses they regulate to lock out repeated failures, and neither sets a number. The data protection rules do not mention lockouts. We read these texts on 25 December 2026.
+
+| Text | Who it covers | What it says about failed attempts |
+|---|---|---|
+| RBI, [Commercial Banks – Digital Payment Security Controls Directions, 2026](https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=13642&Mode=0), RBI/DoS/2026-27/411, 31 July 2026, paragraphs 50 and 51 | Commercial banks. RBI/DoS/2026-27/462 of the same date says the same to NBFCs that issue credit cards | "The bank shall set down the maximum number of failed login or authentication attempts after which access to the digital payment product / service is blocked." It must also have "a secure procedure in place to re-activate the access", and must notify the customer of failed attempts |
+| SEBI, [Cybersecurity and Cyber Resilience Framework](https://www.sebi.gov.in/legal/circulars/aug-2024/cybersecurity-and-cyber-resilience-framework-cscrf-for-sebi-regulated-entities-res-_85964.html), 20 August 2024 | Stock brokers and the other entities SEBI regulates | "Account access lock policies after failure attempts shall be implemented for all accounts." Annexure-G adds, as an illustration, that after "a reasonable number of failed login attempts" the account can be locked until a reset "via an out-of-band channel validation" |
+| DPDP Rules, 2025, rule 6 (`meity.gov.in`), which applies from 13 May 2027 | Anyone who handles personal data | "Reasonable security safeguards", including access control, logs and monitoring. No word on OTPs or lockouts |
+
+The RBI text replaced its 2021 Master Direction on the same subject for these institutions, so a policy that still cites the 2021 paragraphs needs updating.
+
+SEBI's annexure gives three examples of a reset: a unique link sent to the registered email, a random OTP by SMS to the registered number, or a manual reset by the broker after checking identity. If your lock was caused by wrong SMS codes, pick one of the other two.
+
+If you are not in the first two rows, the numbers in this guide are good practice and not a legal duty. This is informational content, not legal advice.
 
 ## Frequently Asked Questions
 
-**Q: Should a failed attempt reset the expiration timer of the OTP?**
+**Q: How many failed OTP attempts should trigger a lockout?**
 
-A: No. The expiration timer (usually 5 minutes) must remain fixed from the moment the OTP is generated. Resetting or extending the timer on failed attempts gives an attacker more time to conduct brute-force queries.
+A: End a single code after 3 tries. Lock the phone number for an hour after 10 wrong tries across codes, and for a day after 30. NIST SP 800-63B sets an outer limit of 100 failures in a row, after which the user should go through account recovery.
 
-**Q: Should we inform the user if their account is locked, or should we silently fail?**
+**Q: Should asking for a new OTP reset the failed attempts?**
 
-A: For user experience, you should inform the user that they are temporarily locked out due to too many failed entries and tell them when they can try again. Do not provide specific system details (like the exact attempt count remaining) to keep attackers guessing.
+A: No. The new code gets its own 3 tries, but the count on the phone number continues. Clear it only after a right code. Otherwise a script gets fresh guesses by pressing Resend.
 
-**Q: Can we use CAPTCHAs instead of locking out accounts?**
+**Q: Should I tell the user how many attempts are left?**
 
-A: CAPTCHAs are a useful tool to prevent bot-driven automated attempts, but they do not replace lockouts. Advanced bots can solve basic CAPTCHAs, and a persistent human attacker can still brute-force accounts manually. Use CAPTCHAs as an entry gate and lockouts as the final defense.
+A: Yes. NIST's usability guidance asks for clear feedback on the attempts that remain and on how long a wait will last. An attacker can count their own tries, so hiding the number only confuses real users.
 
-**Q: How do we prevent attackers from intentionally locking out legitimate users?**
+**Q: Can a CAPTCHA replace an OTP lockout?**
 
-A: This is a classic Denial of Service (DoS) vulnerability. If an attacker knows a user's phone number, they can intentionally input wrong codes to lock them out. To mitigate this, combine lockouts with strict client IP limits and device cookies. If the lockout is triggered from a different IP and device than the user's active session, lock the untrusted device fingerprint while allowing the user to authenticate from their verified browser.
+A: No. It slows a script down, and some scripts get past it. Use it before the code is sent and as a way to keep people on shared networks moving, and keep the count as the control that cannot be argued with.
 
-If you want to simplify your security stack, consider using a managed API. StartMessaging's [OTP verification engine](/otp-api) handles per-request lockout tracking automatically, invalidating sessions after 3 incorrect entries and protecting your application from brute-force exploits. Sign up for a [StartMessaging account](https://app.startmessaging.com/register) to get started.
+**Q: Does StartMessaging lock out failed OTP attempts?**
+
+A: For each code, yes. A code allows 3 tries and then answers `OTP_ATTEMPTS_EXCEEDED`. Failures across several codes, limits per user IP address and unlocking are on your side, because the API does not know your users.
+
+---
+
+Add the count on the phone number first, since that is the gap a limit per code leaves open. To have the code itself created, checked and limited for you, [create a StartMessaging account](https://app.startmessaging.com/register). A delivered OTP costs [₹0.25](/pricing) and checking it is free.

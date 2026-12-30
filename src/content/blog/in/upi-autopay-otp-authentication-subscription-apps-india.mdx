@@ -1,8 +1,8 @@
 ---
-title: "UPI Autopay + OTP: Authentication Flows for Subscription Apps in India (2026)"
-description: "Learn how upi autopay otp india works for subscription apps. Implement NPCI mandate authentication flows, first-debit verification, and SMS failover steps."
+title: "UPI AutoPay OTP: What a Subscription App Really Needs (2027)"
+description: "UPI AutoPay in India needs no OTP from your subscription app: UPI PIN, RBI's ₹15,000 and ₹1 lakh limits, the 24-hour notice, and where an SMS OTP does fit."
 publishedAt: "2026-06-16"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: "use-cases"
 country: "in"
 author: "StartMessaging Team"
@@ -12,155 +12,164 @@ keywords:
   - "subscription app otp india"
   - "upi recurring payment otp"
   - "upi autopay authentication flow"
+  - "rbi e-mandate framework 2026"
+  - "upi autopay 15000 limit"
 relatedSlugs:
-  - "how-to-send-transactional-sms-india"
-  - "best-bulk-sms-api-india-2026"
-  - "promotional-vs-transactional-sms-india-decision-guide"
-  - "otp-delivery-rates-india"
+  - "otp-fintech-india"
+  - "rbi-authentication-directions-2025-developer-guide"
+  - "sms-otp-bnpl-apps-india-kyc-rbi-compliance"
+  - "pay-as-you-go-wallet-inr-sms-api"
 featured: false
+summary: "A UPI AutoPay mandate is approved with the customer's UPI PIN, not with an OTP from the merchant. RBI's E-mandate Framework of 21 April 2026 lets later debits run without approval up to ₹15,000, or ₹1 lakh for three categories, after a notice 24 hours before. An SMS OTP belongs only to your own account's phone check."
 ---
 
-Subscription business models are expanding rapidly in India. Streaming services, SaaS providers, newsletter publications, and utility operators rely on recurring billing. Before the launch of UPI Autopay by the National Payments Corporation of India (NPCI), subscription payments in India were restricted to credit cards or net banking mandates.
+A UPI AutoPay mandate in India needs no OTP from your subscription app. The customer approves the mandate and the first payment with a UPI PIN. Later debits of up to ₹15,000 run without any approval, and a larger one needs the PIN again. Your own SMS OTP has one job: confirming the phone number on your account.
 
-Operating a recurring payment service requires strict customer verification. NPCI rules dictate that setting up a recurring mandate requires user confirmation. This is where upi autopay otp india comes in. Subscription apps must integrate SMS verification flows during mandate creation, first-debit verification, and high-value transactions. This guide details the payment mandate lifecycle and demonstrates how to integrate OTP validation points within your backend subscription flow.
+This guide is for developers of streaming, SaaS, learning and membership apps that collect through a payment gateway. It sets out who does what at each step, what the Reserve Bank's 2026 framework says about limits and notices, and where a code from an [OTP API](/otp-api) belongs. It has a small tested function for checking a debit before you raise it. This is informational content, not legal advice.
 
-## The Mechanics of UPI Autopay Mandates and the Role of OTP
+## Who authenticates each step of a UPI AutoPay mandate?
 
-A UPI Autopay transaction differs from a standard one-click UPI transfer. It is a structured contract (mandate) between a customer, their bank, and your subscription merchant account. The mandate authorizes your system to auto-debit a specific amount at predefined intervals (weekly, monthly, or yearly).
+The customer does, inside their UPI app, every time approval is needed. Your backend asks the gateway to start each step and waits for the result.
 
-The mandate lifecycle has three distinct authentication steps:
+| Step | What the customer does | Who validates it | An OTP from you? |
+|---|---|---|---|
+| Create the mandate | Opens the request in the UPI app and enters the UPI PIN | The customer's own bank (the issuer) | No |
+| First payment | Usually taken with the mandate, under the same approval | The same | No |
+| Later debit up to the limit | Nothing | Nobody: it runs on the mandate | No |
+| Later debit above the limit | Enters the UPI PIN on the due date | The same | No |
+| Pause or cancel | Confirms with the UPI PIN in the UPI app | The same | No |
 
-### 1. Mandate Creation (The Verification Gate)
-When a customer selects a subscription plan, your app initiates a mandate creation request with your payment gateway (e.g., Razorpay or Cashfree). The customer approves the mandate inside their UPI app (like Google Pay, PhonePe, or BHIM) by entering their UPI PIN. To confirm the phone number linked to the billing profile, your backend triggers an SMS OTP verification.
+Google Pay's [AutoPay help page](https://support.google.com/pay/india/answer/10452280?hl=en) (read on 25 December 2026) lists these PIN rules: once at set-up for standard payments under ₹15,000, and on each due date above that. A code typed on your own screen authorises nothing in this flow, because your server is not the party that validates the payment.
 
-### 2. The First Debit Authentication
-Under NPCI guidelines, if the first debit occurs immediately during signup, it is bundled with the mandate registration. For delayed first debits, your system must trigger a pre-debit notification to the customer. This notification is sent via SMS at least 24 hours before the actual debit occurs, informing the user of the upcoming charge.
+Mandates on cards follow the same RBI framework with a different factor. There the card issuer validates the customer, and the page or code it uses is its own.
 
-### 3. High-Value Transaction Re-Authentication
-For recurring debits exceeding ₹15,000, regulations mandate an Additional Factor of Authentication (AFA). Your application cannot debit a customer's account for ₹20,000 automatically without sending a real-time OTP that the user must enter on your screen to authorize that specific payment cycle.
+We could not open NPCI's own circulars for this page: its site refused our requests. So nothing here is quoted from NPCI, and the points that rest on a gateway's or an app's documentation are marked as such.
 
-## NPCI Guidelines for Mandate Execution and Verification
+## What does RBI's 2026 framework say?
 
-NPCI regulations protect consumers from unauthorized recurring charges. The framework imposes clear boundaries on how merchants communicate with subscribers.
+It sets the approval, the limits and the notices for recurring payments by card, prepaid instrument and UPI, and it replaced eight earlier circulars. The source is the [Digital Payments – E-mandate Framework, 2026](https://www.rbi.org.in/Scripts/BS_ViewMasDirections.aspx?id=13374), RBI/DPSS/2026-27/396, dated 21 April 2026 and effective the same day (read on 25 December 2026).
 
-When setting up a mandate, the merchant must register a unique Mandate Reference Number (UMRN). Every transaction notification sent to the customer must reference this UMRN. Telecom operator filters match transaction SMS bodies against approved template formats containing this UMRN identifier.
+| Paragraph | What it says |
+|---|---|
+| 4(a) | A mandate is registered only after an additional factor of authentication (AFA) is validated |
+| 4(b), 4(c) | Each mandate has a validity period. For variable amounts, the customer can set a maximum |
+| 4(e) | Changing or withdrawing a mandate needs AFA, validated by the issuer |
+| 5(a) | The first payment needs AFA, which may be combined with registration |
+| 6(a) | The issuer sends a notice at least 24 hours before each debit |
+| 6(c) | The customer can opt out of one debit or of the whole mandate |
+| 7 | The issuer sends a notice after each debit |
+| 8(a) | Recurring payments up to ₹15,000 each may run without AFA. Above that, AFA is needed |
+| 8(b) | The limit is ₹1,00,000 for insurance premiums, mutual fund subscriptions and credit card bills |
+| 10(a) | The customer cannot be charged for using the e-mandate facility |
+| 10(c) | The acquirer makes sure that the merchants it on-boards comply |
 
-The pre-debit SMS is not optional. If your system fails to deliver the pre-debit alert 24 hours in advance, the customer's bank will reject the auto-debit request. This makes SMS delivery speeds and routing reliability critical. If a carrier network queues your pre-debit alerts for 12 hours during peak periods, you risk missing the regulatory notification window.
+The word OTP does not appear in the framework. It says AFA, and it takes the meaning of a factor from RBI's 2025 authentication directions, where a PIN and an SMS based OTP are both listed. For UPI the factor in use is the PIN. The [guide to those directions](/blog/rbi-authentication-directions-2025-developer-guide) covers the definition.
 
-## Walking Through the Complete Mandate Lifecycle Flow
+A plan's category decides its limit, so a software subscription cannot use the ₹1,00,000 figure. Loan instalments are not among the three categories either, so the ₹15,000 limit applies to a [BNPL repayment](/blog/sms-otp-bnpl-apps-india-kyc-rbi-compliance). Gateways add caps of their own: Cashfree's AutoPay page (`cashfree.com/docs/payments/subscription/upi-autopay`, read on 25 December 2026) lists a maximum mandate amount for each merchant category, and holds every account to ₹15,000 until it enables larger debits.
 
-A typical subscription registration and debit flow involves coordination between the user's browser, your backend server, the payment gateway, and the SMS route.
+## Who sends the 24-hour notice?
 
-```
-[User Browser]       [App Backend]       [Payment Gateway]       [StartMessaging]
-      |                    |                     |                     |
-      |-- 1. Select Plan ->|                     |                     |
-      |                    |-- 2. Create Mand ->|                     |
-      |                    |<-- 3. Return SDK ---|                     |
-      |<-- 4. Show UPI ----|                     |                     |
-      |-- 5. Enter PIN --->|                     |                     |
-      |   (UPI App Auth)   |-- 6. Trigger OTP ------------------------>|
-      |                    |                     |                     | (Send SMS)
-      |<-- 7. Enter OTP ---|                     |                     |
-      |-- 8. Verify OTP -->|                     |                     |
-      |                    |-- 9. Confirm Mand ->|                     |
-      |                    |<-- 10. Active Mand -|                     |
-```
+The issuer, which is the customer's bank or wallet, and not your app. Paragraph 6(a) puts the duty on the issuer, and paragraph 6(b) lists the minimum content: the merchant's name, the amount, the date and time of the debit, the mandate's reference number and the reason.
 
-The user selects a plan, prompting your backend to initialize a mandate with the payment gateway. The SDK launches the UPI app where the user inputs their PIN. Once the gateway triggers a [webhook](/blog/webhooks-otp-delivery-status-guide) indicating pending authorization, your backend calls StartMessaging to send a verification code, confirming the user's phone matches the UPI profile. Only after verifying the code does the backend confirm the mandate activation with the gateway.
+Paragraph 4(d) lets the customer choose how to receive it "among available options (SMS, email, etc.)". The framework does not make SMS the only channel.
 
-## Node.js Integration: Triggering OTPs at Lifecycle Events
+In practice your gateway sets the notice in motion when a charge is scheduled. Cashfree's page says it sends the notice, retries hourly for up to 7 attempts in total, and lets the charge fail for that cycle if none succeeds. Razorpay's FAQ (`razorpay.com/docs/payments/recurring-payments/upi/faqs`, read the same day) says later charges start 25 hours after the notice. So raise charges early, and read your gateway's cut-off times before you promise a debit date.
 
-We will write a [Node.js](/blog/send-otp-nodejs) router implementation that handles the core lifecycle events: mandate registration, pre-debit alerting, and re-authentication.
+You may send a courtesy reminder of your own by email or in the app. Our OTP API cannot send one. Every message through it is one fixed OTP text, "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.", with no room for an amount, a date or a merchant name. A renewal reminder by SMS needs a template registered for that wording.
+
+## Where does your own SMS OTP fit?
+
+On your account, before and around the payment, never in place of the PIN.
+
+| Moment | Why a code helps | What it does not do |
+|---|---|---|
+| Sign-up, before checkout | Shows that the customer can read SMS on the number you will use for receipts and support | It does not show that the number is the one linked to their UPI account |
+| Login on a new device | A second factor beside the password | It does not approve a payment |
+| Changing the phone number, or cancelling by phone support | Shows that the person holds the number on record | It should not stand alone, because a [SIM swap](/blog/sim-swap-fraud-india-otp-developer-defence-guide) moves the number to someone else |
+
+The build is two calls: `POST /otp/send` with the number, then `POST /otp/verify` with the request id and the typed code. The [Node.js OTP tutorial](/blog/send-otp-nodejs) has a complete, tested version. A code lasts 5 minutes, allows 3 tries and works once.
+
+Do not make cancelling harder than subscribing. The customer can cancel in the UPI app without you, so a code in front of your own cancel button adds a step and protects nothing.
+
+The cost is small beside the plan price. Say 20,000 people sign up in a month and each gets one code: 20,000 × ₹0.25 = ₹5,000 at most, because an undelivered OTP is not charged. Razorpay's fee, 2% plus GST on that fee, is added when the wallet is topped up, as the [pricing page](/pricing) explains.
+
+## Check a debit before you raise it
+
+Two questions decide what the customer will experience: is the amount above the limit, and is there time for the notice? This function answers both for any debit after the first. The first payment always needs approval (paragraph 5(a)). On a variable mandate, check the customer's own maximum (paragraph 4(c)) first, because the function does not know it.
 
 ```javascript
-// subscription-flow.js
+// debit-rules.mjs: what a recurring debit after the first one needs under RBI's
+// E-mandate Framework, 2026. Node.js 18 or newer, no packages. Amounts are in rupees.
+const LIMIT = 15_000; // paragraph 8(a)
+const HIGHER_LIMIT = 100_000; // paragraph 8(b)
+const HIGHER = new Set(['insurance_premium', 'mutual_fund', 'credit_card_bill']);
+const NO_NOTICE = new Set(['fastag_topup', 'ncmc_topup']); // paragraph 6(d)
+const DAY = 24 * 60 * 60 * 1000;
 
-const API_KEY = process.env.STARTMESSAGING_KEY || 'sm_live_your_key_here';
-const SMS_ENDPOINT = 'https://api.startmessaging.com/otp/send';
-
-// Helper: Dispatch transactional notifications
-async function sendSmsNotification(phone, variables, templateId = null) {
-  try {
-    const response = await fetch(SMS_ENDPOINT, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': API_KEY
-      },
-      body: JSON.stringify({
-        phoneNumber: phone,
-        templateId: templateId,
-        variables: variables
-      })
-    });
-
-    const result = await response.json();
-    return response.ok ? { success: true, messageId: result.data.messageId } : { success: false, error: result.message };
-  } catch (err) {
-    return { success: false, error: err.message };
-  }
-}
-
-// Handler 1: Triggered during Mandate creation step
-export async function handleMandateCreation(userId, userPhone, mandateId) {
-  console.log(`[Mandate Setup] Initializing for User ${userId}. Mandate ID: ${mandateId}`);
-  
-  const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
-  
-  // Store otpCode in database associated with userId and mandateId for validation
-  
-  const alertResult = await sendSmsNotification(userPhone, {
-    otp: otpCode,
-    appName: 'SubSpace India'
-  });
-
-  return alertResult;
-}
-
-// Handler 2: Triggered 24 hours prior to recurring debit
-export async function sendPreDebitAlert(userPhone, customerName, amount, debitDate, umrn) {
-  console.log(`[Pre-Debit Alert] Scheduling notification for UMRN: ${umrn}`);
-  
-  // Dynamic variables matching pre-approved DLT templates
-  const messageVars = {
-    otp: umrn, // We map the transaction ID/UMRN into the required otp parameter
-    appName: `SubSpace: Debit of Rs ${amount} scheduled on ${debitDate}`
+export function debitNeeds({ amount, category = 'other', debitAt }) {
+  if (!Number.isFinite(amount) || amount <= 0) throw new RangeError('amount must be above zero');
+  const due = new Date(debitAt).getTime();
+  if (debitAt == null || Number.isNaN(due)) throw new RangeError('debitAt is not a date');
+  return {
+    // True: the customer approves this debit too, so warn them in your app.
+    customerMustApprove: amount > (HIGHER.has(category) ? HIGHER_LIMIT : LIMIT),
+    // The issuer's notice has to reach the customer by this time at the latest.
+    noticeBy: NO_NOTICE.has(category) ? null : new Date(due - DAY).toISOString(),
   };
-
-  const alertResult = await sendSmsNotification(userPhone, messageVars);
-  return alertResult;
 }
 ```
 
-The script manages two distinct paths. First, during mandate creation, we dispatch an OTP code. Second, prior to execution, we format a pre-debit notification mapping the UMRN and debit amount into our variables.
+For a debit due at 6 am IST on 1 February 2027, it gave these answers:
 
-## Managing Mandate Delivery Edge Cases
+| Amount and category | `customerMustApprove` | `noticeBy` |
+|---|---|---|
+| ₹499, other | `false` | `2027-01-31T00:30:00.000Z` |
+| ₹15,000, other | `false` | `2027-01-31T00:30:00.000Z` |
+| ₹15,001, other | `true` | `2027-01-31T00:30:00.000Z` |
+| ₹60,000, insurance premium | `false` | `2027-01-31T00:30:00.000Z` |
+| ₹1,00,001, mutual fund | `true` | `2027-01-31T00:30:00.000Z` |
+| ₹1,000, FASTag top-up | `false` | `null` |
 
-When running mandate notification flows, you will encounter telecom routing edge cases specific to India.
+The file passed `node --check` and ran on Node.js 26.4.0 on 25 December 2026. An amount of zero and an unreadable date each threw a `RangeError`. No gateway was called. Treat it as a planning aid: your gateway's answer decides, because it also knows your merchant category and its own cut-off times.
 
-If a user uses a dual-SIM setup, their active data connection might be on Jio while their bank-registered number is on Airtel. When your app triggers the pre-debit alert, signal delays or operator routing changes can delay delivery. If the pre-debit alert is delivered late (less than 24 hours before execution), bank engines will automatically reject your payment request.
+When `customerMustApprove` is true, tell the customer in your app a day before, and expect some of those debits to lapse. An annual plan of ₹18,000 needs the customer present on every renewal. The same plan at ₹1,500 a month does not.
 
-To mitigate this, configure your scheduler to trigger pre-debit notifications 28 to 30 hours before execution. You must also implement fallback routes. StartMessaging handles carrier-level routing, using multi-operator paths to keep SMS delivery times below 5 seconds. If a carrier's queue latency spikes, traffic shifts automatically to alternate routes.
+## What fails, and what should your backend do?
 
-StartMessaging charges exactly ₹0.25/OTP for transactional messages sent to Indian numbers. With a minimum wallet top-up of ₹1,000, developers can implement these verification loops without upfront setup contracts.
+Most failures come back from the gateway as an event, so build around those events. The behaviour below is from Cashfree's page. Check your own gateway's version.
+
+| What happened | What it means | What to do |
+|---|---|---|
+| The notice never succeeded | No debit is attempted in this cycle | Offer a one-time payment link |
+| Low balance or a brief bank problem | The gateway retries on the same day | Wait for the final event before you email anyone |
+| Closed account or cancelled mandate | No retry will work | Ask for a new mandate |
+| The customer paused the mandate | Only the customer can resume it | Pause access by your own policy, and say how to resume |
+| Above the limit and not approved | The debit does not run | Show the amount due with a payment link |
+
+Give access from the gateway's signed webhook or an API check, not from the browser's return page. Keep a grace period of a day or two, because a debit that needs a retry can finish late.
 
 ## Frequently Asked Questions
 
-**Q: Is OTP verification mandatory for all UPI Autopay amounts?**
+**Q: Is an OTP required to set up UPI AutoPay?**
 
-A: UPI Autopay mandate setup always requires UPI PIN authorization inside the customer's UPI app. For individual recurring payments, OTP verification is only mandatory for transaction amounts exceeding ₹15,000. Transactions under this limit are debited automatically without user intervention.
+A: No OTP from the merchant is required. The customer approves the mandate in the UPI app with the UPI PIN, which serves as the additional factor that RBI's framework asks for at registration. Setting up the UPI app or a new PIN has its own bank checks, which are separate from your subscription.
 
-**Q: What happens if a user misses the pre-debit OTP verification window?**
+**Q: What is the UPI AutoPay limit without a PIN?**
 
-A: For transactions over ₹15,000, if the user fails to input the OTP code before the validation window expires (usually 5–10 minutes), the auto-debit request fails. Your backend must listen for the gateway's payment failure webhook and prompt the user to re-authorize the payment inside your application.
+A: ₹15,000 for each recurring payment, and ₹1,00,000 for insurance premiums, mutual fund subscriptions and credit card bill payments, under paragraph 8 of RBI's E-mandate Framework, 2026. A payment above the limit needs the customer's approval on the day.
 
-**Q: Can subscription apps send pre-debit alerts via WhatsApp instead of SMS?**
+**Q: Must the pre-debit notice go by SMS?**
 
-A: NPCI and RBI rules state that pre-debit notifications must be sent via SMS to the customer's registered mobile number. While you can send duplicate notifications on WhatsApp or email to improve visibility, the SMS route remains the official compliance path.
+A: No. The framework makes the issuer send it at least 24 hours before the debit and lets the customer choose among the available options, naming SMS and email. It is the issuer's message, so a WhatsApp or email reminder from you is an extra and does not replace it.
 
-**Q: How does a subscription platform handle [DLT registration](/blog/what-is-dlt-registration-india) for pre-debit messages?**
+**Q: Can StartMessaging send pre-debit or renewal reminders by SMS?**
 
-A: Pre-debit messages contain transaction details and must use approved Service Implicit [DLT templates](/blog/dlt-template-variables-rules-india). If you route through StartMessaging, you can leverage pre-approved transactional templates to dispatch these notifications instantly, eliminating the standard 2-week DLT setup phase.
+A: Not through the self-serve OTP API, which sends one fixed OTP message and nothing else. Our terms say that other SMS types, and sending on your own DLT header and templates, are available on request.
 
-Ready to automate your recurring payment notifications? Register for a developer account at [StartMessaging Dashboard](https://app.startmessaging.com) and begin integrating mandate authentication flows.
+**Q: Which RBI circulars on e-mandates still apply?**
+
+A: The April 2026 framework repealed eight, including those of 21 August 2019, 16 June 2022 and 22 August 2024. A guide that cites one of them may still state a correct limit, but quote the 2026 text. For the wider picture of who sends which code, see [OTP for fintech](/blog/otp-fintech-india).
+
+---
+
+Leave the mandate to the UPI PIN, and confirm the phone number once at sign-up. To add that check, [create a StartMessaging account](https://app.startmessaging.com/register); a one-time KYC of 1 to 2 business days comes before live sending.

@@ -1,8 +1,8 @@
 ---
-title: "What is OTP? A Complete Guide for Developers and Users (2026)"
+title: "What Is OTP? Meaning, Full Form, Types and How It Works"
 description: "OTP (one-time password) explained: how it works, where it is used, the differences between SMS OTP, TOTP, HOTP and voice OTP, and how to add OTP to your app."
 publishedAt: "2026-04-22"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
@@ -19,175 +19,177 @@ relatedSlugs:
   - "what-is-totp"
   - "how-otp-works-step-by-step"
   - "sms-otp-vs-whatsapp-otp"
-  - "otp-security-best-practices"
 featured: false
+summary: "OTP stands for one-time password: a short code, usually 6 digits, that works once and expires within minutes. It reaches you by SMS, email or WhatsApp, or comes from an authenticator app, and proves you hold that phone or device. This guide covers how OTPs work, the types, their limits and how to add one to an app."
 ---
 
+An OTP (one-time password) is a short numeric code, usually 6 digits, that is valid for a single login or transaction and for a few minutes only. It reaches you by SMS, email or WhatsApp, or comes from an authenticator app, and typing it proves that you hold that phone or device right now.
 
-If you have logged into a banking app, paid online, or signed up for an
-        Indian e-commerce site recently, you have used an OTP. The four-, six-,
-        or eight-digit code that landed on your phone? That is a One-Time
-        Password — and it is the single most common second factor of
-        authentication on the internet today.
+This guide answers **"what is OTP?"** for users and for developers. It covers how a code is generated and checked, the types you will meet (SMS OTP, voice OTP, TOTP and HOTP), where OTPs are used, what they do and do not protect against, and how to add verification to your own application with an [OTP API](/otp-api).
 
+## What OTP Means
 
-This guide answers the question 
-        **"what is OTP?"** from both the user's
-        and the developer's perspective. It covers what an OTP is, how it
-        is generated and verified, the different types of OTPs you will
-        encounter, where OTPs are used, their strengths and weaknesses, and how
-        to add OTP-based verification to your own application.
+OTP stands for one-time password. It is a short, automatically generated code that authenticates a user for a single transaction or session. Three properties define it:
 
+- **Single use.** Once it has been used, or has expired, it cannot be used again. [NIST SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html) (revision 4, read on 25 December 2026) requires a verifier to accept a given code "only once".
+- **Time-bound.** The same document treats a code sent to a phone as invalid "unless completed within 10 minutes". Our API uses 5 minutes, and our guide to [OTP expiry and attempt limits](/blog/otp-expiry-attempt-limits) explains how to pick the figure.
+- **A second channel or device.** The code arrives through a channel separate from the one being authenticated, such as SMS, email or a voice call, or it is produced on a device the user holds, such as an authenticator app. An attacker who has stolen only the password cannot finish the login. When an app uses just one of the two, the choice is closer: see [OTP vs password](/blog/otp-vs-password-which-safer).
 
-## OTP — Definition
-
-An **OTP (One-Time Password)** is a short, automatically
-        generated code that authenticates a user for a single transaction or
-        session. The defining properties of an OTP are:
-
-
-
-- **Single use.** Once consumed (or once it expires), it cannot be used again.
-- **Time-bound.** Most OTPs expire within 5–10 minutes of being issued.
-- **Out-of-band delivery.** The code is delivered through a different channel from the one being authenticated — usually SMS, email, voice call, or an authenticator app — so an attacker who has stolen one channel cannot complete the login alone.
-
-
-
-Compare this to a regular password, which is reusable, has no built-in
-        expiry, and lives entirely on the user's side. OTPs trade the
-        memorability of a password for stronger guarantees about 
-        *who* is on the other end of the session.
-
+Compare this with a regular password, which is reusable, has no built-in expiry and lives in the user's memory. An OTP trades the memorability of a password for a stronger guarantee about *who* is on the other end of the session.
 
 ## How OTP Works
 
-At a high level, OTP-based verification has three actors: the user, your
-        application, and an OTP service (such as 
-        [StartMessaging](/otp-api)). The flow is straightforward:
+OTP verification has three actors: the user, your application and an OTP service such as StartMessaging. The flow is the same whatever the product:
 
+1. **The user starts the flow.** They enter their phone number to log in or to confirm a payment.
+2. **Your backend asks the OTP service to send a code.** With StartMessaging that is `POST /otp/send` with the phone number. The platform generates a 6-digit code, sends it by SMS and returns a request id. The code itself is never returned to your server. You may send your own 4 to 6 digit code instead.
+3. **The user types the code into your app.**
+4. **Your backend asks the service to check it.** `POST /otp/verify` takes the request id and the code the user typed. The right code returns `verified: true`; a wrong, expired or used code returns an error. Each code is valid for 5 minutes, allows 3 tries and works once.
+5. **You issue a session**, a cookie or a token, to the verified user.
 
-
-- **User triggers the flow.** They enter their phone number to log in or to confirm a payment.
-- **Your backend generates a 4–6 digit code and asks the OTP service to send it.** The service stores a hashed copy with an expiry timestamp, dispatches it to the user's phone via SMS, voice, or WhatsApp, and returns a request ID you use to verify.
-- **The user types the code into your app.**
-- **Your backend asks the OTP service to verify.** The service compares the submitted code to the hash, checks expiry and attempt counts, and returns  `{ verified: true }` or an error.
-- **You issue a session** (JWT, cookie, etc.) to the authenticated user.
-
-
-
-The exact crypto used to generate the code differs by OTP type
-        (described in the next section), but the verification model is always
-        the same: hash the input and compare in constant time, never expose the
-        plaintext code on your servers, and never log it.
-
+How the code is produced differs by OTP type, as the next section shows. If you check codes yourself, the rules do not change with the type: store a keyed hash and never the code, compare in constant time, enforce the expiry and an attempt limit, and never write the code to a log. The whole sequence, with its failure paths, is in our [OTP verification flow](/blog/otp-verification-flow) guide.
 
 ## Types of OTP
 
-The acronym "OTP" covers a small family of related schemes.
-        The four you will encounter most often:
+"OTP" covers a small family of related schemes. These are the ones you will meet.
 
 ### SMS OTP
 
-A code sent over SMS. By far the most common in India because it works
-        on every phone, requires no app install, and is well understood by end
-        users. The trade-off is delivery cost (Rs 0.10–0.30 per message) and
-        SIM-swap risk. See our 
-        [deep dive on SMS OTP](/blog/what-is-sms-otp).
+A random code sent in a text message. It works on every mobile phone and needs no app. The trade-offs are a cost for every message, ₹0.25 per delivered OTP on StartMessaging, and exposure to SIM-swap fraud. The same kind of code can travel by email or WhatsApp; see [SMS OTP vs WhatsApp OTP](/blog/sms-otp-vs-whatsapp-otp). For the SMS route itself, see our [deep dive on SMS OTP](/blog/what-is-sms-otp).
 
 ### Voice OTP
 
-Identical to SMS OTP except the code is read aloud over an automated
-        voice call. Useful as a fallback when SMS is blocked or for visually
-        impaired users. 
-        [SMS vs Voice OTP comparison](/blog/voice-otp-vs-sms-otp-india) 
-        breaks down when each is appropriate.
+The same code, read aloud on an automated voice call. It helps where a text cannot be read, for example on a landline or for a user who cannot see the screen. StartMessaging does not offer voice OTP. Our [SMS vs Voice OTP comparison](/blog/voice-otp-vs-sms-otp-india) breaks down when each is appropriate.
 
 ### TOTP (Time-Based OTP)
 
-Generated by an authenticator app (Google Authenticator, Authy, 1Password)
-        from a shared secret. The current 30-second time window is hashed with
-        the secret to derive a 6-digit code. No SMS cost, no SIM-swap risk,
-        works offline. Read our explainer on 
-        [what TOTP is and how it works](/blog/what-is-totp).
+A code computed by an authenticator app from a secret it shares with the server. [RFC 6238](https://www.rfc-editor.org/rfc/rfc6238) (May 2011, read on 25 December 2026) defines it as `TOTP = HOTP(K, T)`, where `K` is the secret and `T` counts time steps, with a default step of 30 seconds. The app and the server compute the same code for the same step, so nothing is sent: there is no SMS cost and no SIM-swap risk, and it works offline. The RFC also says a verifier "MUST NOT accept the second attempt" of a code it has already accepted. Read our explainer on [what TOTP is and how it works](/blog/what-is-totp).
 
 ### HOTP (Counter-Based OTP)
 
-Like TOTP but instead of time, a monotonically increasing counter is
-        hashed. Older hardware tokens (RSA SecurID-style) are the canonical
-        example.
+The older scheme that TOTP is built on. [RFC 4226](https://www.rfc-editor.org/rfc/rfc4226) (December 2005, read on 25 December 2026) defines `HOTP(K,C) = Truncate(HMAC-SHA-1(K,C))`: a key known only to the token and the server, and a counter `C` that increases with each code, in place of the clock. The RFC requires a code of at least 6 digits.
 
 ### Flash-call / silent authentication
 
-A newer pattern where the carrier verifies possession of a number
-        without any user-facing code. Faster and cheaper but less compatible. 
-        [When to choose silent authentication over OTP](/blog/silent-authentication-vs-otp-india) 
-        explores the trade-offs.
-
+Methods that confirm possession of a phone number without a code for the user to type. StartMessaging does not offer them. [When to choose silent authentication over OTP](/blog/silent-authentication-vs-otp-india) explores the trade-offs.
 
 ## Where OTPs Are Used
 
-OTPs show up almost any time a system needs to verify either 
-        *identity* or *intent*:
+OTPs appear wherever a system needs to verify either *identity* or *intent*:
 
+- **Login and signup.** Phone-number login on consumer apps, passwordless flows, and a second factor after a password.
+- **Payments and high-value transactions.** A second factor on a card payment, and a confirmation code before money or securities move, such as a mutual fund redemption or a change to a demat account.
+- **Account recovery.** Resetting a password, changing a phone number, recovering an account.
+- **Sensitive actions.** Withdrawing funds, changing a beneficiary, deleting data, placing a large order.
+- **Delivery handoff.** A delivery partner hands over an order, or you collect a parcel from a locker, against a code.
 
+### OTP guides by industry
 
-- **Login & signup.** Phone-number-based auth on consumer apps, password-less login flows, and second-factor checks after a password.
-- **Payments & high-value transactions.** RBI-mandated additional-factor authentication on Indian card payments, UPI transactions over a threshold, mutual-fund redemptions, demat-account changes.
-- **Account-recovery flows.** Reset password, change phone number, recover deleted account.
-- **Sensitive actions.** Withdraw funds, change beneficiary, delete data, place a large order.
-- **Delivery handoff.** Food-delivery driver hands over the order, courier delivers a Bluetooth lock, you pick up a parcel from a locker.
+The same send-and-verify flow sits behind very different products. What changes from one industry to the next is the regulator, the moments that need a code, and the volume. Each guide below covers one industry in India.
 
-
+| Sector | Industry | Guide |
+|---|---|---|
+| Finance | Fintech | [2FA, KYC and transaction OTPs](/blog/otp-fintech-india) |
+| Finance | NBFC and loan apps | [A compliance-first guide for lenders](/blog/otp-nbfc-loan-apps-india) |
+| Finance | Buy now, pay later | [KYC, loan disbursal and RBI compliance](/blog/sms-otp-bnpl-apps-india-kyc-rbi-compliance) |
+| Finance | Stock broking | [SEBI's two-factor rules for trading apps](/blog/otp-stock-broking-apps-india) |
+| Finance | Mutual funds | [OTP for mutual fund apps](/blog/otp-mutual-fund-apps-india) |
+| Finance | Insurance | [OTPs for insurance apps](/blog/otp-insurance-apps-india) |
+| Finance | Crypto exchanges and Web3 | [OTP for crypto exchanges and Web3 apps](/blog/otp-crypto-web3-india) |
+| Finance | Subscriptions on UPI AutoPay | [Authentication flows for subscription apps](/blog/upi-autopay-otp-authentication-subscription-apps-india) |
+| Commerce | E-commerce | [Login, payment and delivery OTPs](/blog/otp-ecommerce-india) |
+| Commerce | Cash on delivery | [OTP verification for CoD orders](/blog/cash-on-delivery-otp-verification-india-ecommerce-cod-fraud) |
+| Commerce | ONDC sellers and logistics | [How sellers and logistics providers handle OTP](/blog/ondc-sms-otp-verification-sellers-logistics-india) |
+| Commerce | Food delivery and logistics | [Delivery handoff and rider OTPs](/blog/otp-food-delivery-logistics) |
+| Commerce | Travel and hotel booking | [OTP for travel and hotel booking apps](/blog/otp-travel-hotel-booking-india) |
+| Commerce | Event ticketing | [OTP for ticketing and bookings](/blog/otp-event-ticketing-india) |
+| Commerce | Classifieds marketplaces | [OTP for classifieds apps](/blog/otp-classifieds-olx-india) |
+| Commerce | Real estate | [OTP verification for real estate apps](/blog/otp-real-estate-india) |
+| Health, education and public services | Healthcare and telemedicine | [OTP for healthcare and telemedicine apps](/blog/otp-healthcare-telemedicine) |
+| Health, education and public services | Digital health (ABDM) | [A compliance guide for digital health apps](/blog/sms-otp-digital-health-india-abdm-teleconsultation-2026) |
+| Health, education and public services | EdTech | [Student and exam verification](/blog/otp-edtech-student-verification) |
+| Health, education and public services | Schools and coaching | [OTP for school and coaching apps](/blog/otp-school-coaching-apps-india) |
+| Health, education and public services | Government and citizen services | [OTP for citizen services apps](/blog/otp-government-citizen-services-india) |
+| Health, education and public services | NGOs | [Donor verification](/blog/otp-ngo-donor-verification-india) |
+| Consumer apps and local services | E-sports and social games | [OTP verification for e-sports and social gaming apps](/blog/otp-gaming-fantasy-india) |
+| Consumer apps and local services | Dating | [OTP for dating apps](/blog/otp-dating-apps-india) |
+| Consumer apps and local services | Matrimony | [OTP for matrimony apps](/blog/otp-matrimony-apps-india) |
+| Consumer apps and local services | Job portals | [OTP for job portal apps](/blog/otp-job-portal-india) |
+| Consumer apps and local services | Hyperlocal services | [Salons, plumbers and tutors](/blog/otp-hyperlocal-services-india) |
+| Consumer apps and local services | Salon and spa booking | [OTP for salon and spa booking apps](/blog/otp-salon-spa-booking-india) |
+| Consumer apps and local services | Gyms and fitness | [OTP for gym and fitness apps](/blog/otp-gym-fitness-apps-india) |
+| Consumer apps and local services | Coworking and memberships | [OTP for coworking and membership apps](/blog/otp-coworking-membership-india) |
 
 ## Why OTPs Matter for Security
 
-A correctly implemented OTP defends against three of the most common
-        attacks on user accounts:
+A correctly implemented OTP step defends an account against three attacks:
 
+- **Credential stuffing.** A password leaked from another site is not enough to log in without the code.
+- **Password guessing.** A guessed password still needs the code, and the code has its own attempt limit. With 3 tries at a 6-digit code, a random guess has a 3 in 1,000,000 chance.
+- **Session theft on shared computers.** A sensitive action can ask for a fresh code, which someone using a borrowed session cannot supply without the phone.
 
+### Limitations of OTP
 
-- **Credential stuffing.** Even if an attacker has your email/password from an unrelated breach, they cannot log in without the OTP.
-- **Brute-forcing passwords.** The OTP step throttles attempts and adds an unbypassable delay.
-- **Session theft on shared computers.** The user must actively prove possession of their phone to extend or escalate a session.
+OTP is not a complete defence, and it is better to be plain about what it does *not* stop:
 
-
-
-OTP is not a complete defence — see the limitations section — but it
-        raises the cost of attack by orders of magnitude. NIST, ISO/IEC 27001,
-        India's RBI, and SEBI all explicitly require OTP or an equivalent
-        second factor for sensitive flows.
-
-
-## Limitations of OTP
-
-It is important to be honest about what OTPs do *not* protect
-        against:
-
-
-
-- **Phishing.** A fake login page that proxies the OTP to the real site in real time can complete the login. TOTP and FIDO2 (passkeys) are stronger here.
-- **SIM swapping.** An attacker socially engineers the telco into porting the victim's number, then receives the OTPs. Read our guide on  [protecting users from SIM swap attacks](/blog/sim-swap-otp-protection-india) .
-- **Bot-driven traffic pumping.** Attackers trigger OTP sends at scale to inflate your SMS bill.  [How to defend against OTP traffic pumping](/blog/otp-bot-attacks-traffic-pumping)  covers the full playbook.
-
-
+- **Phishing.** A fake login page can pass the code to the real site while it is still valid. This is true of every code a user types, from an SMS or from an authenticator app: NIST SP 800-63B says such authenticators "SHALL NOT be considered phishing-resistant", and that phishing resistance requires cryptographic authentication, which is what passkeys (FIDO2) provide.
+- **SIM swapping.** An attacker persuades the mobile operator to move the victim's number to a new SIM, then receives the codes. NIST classes the phone network as a restricted channel for these codes. Read our guide on [protecting users from SIM swap attacks](/blog/sim-swap-otp-protection-india).
+- **Bot-driven traffic pumping.** Attackers trigger OTP sends at scale to run up your SMS bill. [How to defend against OTP traffic pumping](/blog/otp-bot-attacks-traffic-pumping) covers the defences.
 
 ## How to Add OTP to Your App
 
-The fastest path is to call a managed OTP API rather than build the
-        cryptography, retry logic, and DLT compliance yourself. With
-        StartMessaging it is two HTTP calls:
+The fastest path is to call a managed OTP API instead of building code generation, expiry, attempt counting and DLT registration yourself. With StartMessaging it is two HTTP calls. The first sends a code:
 
-      
-```
-// 1. Send (your server generates the 4-6 digit code)
-POST /otp/send  { "phoneNumber": "+919876543210", "variables": { "otp": "482910" } }
-// → { data: { otpRequestId, messageId, status: "queued" } }
-
-// 2. Verify (requestId = otpRequestId from step 1)
-POST /otp/verify  { "requestId": "...", "otpCode": "482910" }
-// → { data: { verified: true } }
+```bash
+curl -X POST https://api.startmessaging.com/otp/send \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -H "X-Idempotency-Key: $(uuidgen)" \
+  -d '{
+    "phoneNumber": "+919876543210"
+  }'
 ```
 
+The response is `201 Created`, shown here as the [SMS OTP API reference](/docs/sms/send-sms) gives it. It never contains the code.
+
+```json
+{
+  "success": true,
+  "statusCode": 201,
+  "requestId": "req_fe3d7ab51f4a40be",
+  "timestamp": "2026-12-22T10:56:59.898Z",
+  "data": {
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "expiresAt": "2026-12-22T11:01:59.894Z",
+    "attemptsLeft": 3,
+    "messageId": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+    "status": "sent",
+    "phoneNumber": "+919876543210",
+    "createdAt": "2026-12-22T10:56:59.894Z"
+  }
+}
+```
+
+Keep `data.requestId` on your server. The second call checks the code the user typed against it:
+
+```bash
+curl -X POST https://api.startmessaging.com/otp/verify \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -d '{
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "otpCode": "482913"
+  }'
+```
+
+A correct code answers `200` with `data.verified` set to `true`. A wrong code answers `400 OTP_INVALID`, and a code that is out of tries, expired or already used answers `400 OTP_ATTEMPTS_EXCEEDED`, `410 OTP_EXPIRED` or `409 OTP_ALREADY_VERIFIED`.
+
+What to know before you build on it:
+
+- A delivered OTP costs ₹0.25, charged when the operator confirms delivery. A failed message is not charged, and verifying is free.
+- The SMS API accepts Indian mobile numbers in `+91` format and sends by SMS only.
+- There are no delivery webhooks on the SMS API. Poll `GET /messages/:id` with the `messageId` to see `delivered` or `failed`.
+- A new account verifies a mobile number and submits a one-time KYC, usually approved within 1 to 2 business days. Until then the API answers `403`.
 
 Concrete walk-throughs for the most popular stacks: 
         [Node.js](/blog/send-otp-nodejs), 
@@ -198,42 +200,36 @@ Concrete walk-throughs for the most popular stacks:
         and many more in our 
         [developer tutorial library](/blog).
 
-
 ## OTP in the Indian Context (DLT, TRAI)
 
-India is unique in that every entity sending bulk SMS — including OTPs
-        — must register on the DLT (Distributed Ledger Technology) platform run
-        by telecom operators, with pre-approved templates and a registered
-        sender ID. This adds 1–4 weeks of compliance work and an ongoing
-        template-approval process.
+In India a business that sends SMS in bulk, OTPs included, has to be registered on the telecom operators' DLT (Distributed Ledger Technology) platforms under TRAI's TCCCPR, 2018. TRAI's Advice to Senders page (trai.gov.in, read on 25 December 2026) lists what any sender of "OTP, Transactional messages, Service messages or commercial messages" in bulk must complete: registration as a Principal Entity, assignment of a header, which is the sender ID, and registration of a content template for each message.
 
+The category of the message matters as well. Since TRAI's Third Amendment of 18 September 2026, an OTP for authentication, such as app login, password reset or two-factor authentication, is a service message. A payment OTP sent within thirty minutes of a transaction the customer started is transactional.
 
-StartMessaging absorbs this entirely: 
-        [we run the DLT compliance for you](/dlt-free-otp), so
-        your team can ship OTP login the same day. We handle PE-ID
-        registration, sender-ID approval, and TRAI message-scrubbing rules. See
-        our 
-        [DLT registration explainer](/blog/what-is-dlt-registration-india) 
-        if you want to understand what is happening on our side.
-
+Through the StartMessaging API [you need no DLT registration of your own](/dlt-free-otp), because every OTP goes out as one approved message on our registration: `Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.` The wording and the sender name are fixed, and the message carries no app or brand name. Our terms of use say other SMS types, and sending on your own DLT header and templates, are available on request. See our [DLT registration explainer](/blog/what-is-dlt-registration-india) for what registration involves when you do it yourself. This is informational content, not legal advice.
 
 ## Frequently Asked Questions
 
+**Q: What is the full form of OTP?**
+
+A: OTP stands for one-time password. It is a short code, usually 6 digits, that works for a single login or transaction and expires within minutes. You receive it by SMS, email or WhatsApp, or read it from an authenticator app.
+
 **Q: How long does a typical OTP remain valid?**
 
-A: Most OTPs are valid for 5 to 10 minutes. A shorter lifespan reduces the window of opportunity for an attacker to intercept and use the code. For high-security transactions, like banking or password resets, a 2 to 3-minute expiry is recommended.
+A: Plan for 5 minutes and never more than 10. NIST SP 800-63B treats a code sent to a phone as invalid unless it is used within 10 minutes. Every OTP sent through the StartMessaging API is valid for 5 minutes, allows 3 tries and works once.
 
 **Q: What is the difference between SMS OTP and TOTP?**
 
-A: SMS OTP delivers the code via a cellular network to the user's mobile phone, requiring network reception and incurring transaction fees. TOTP (Time-Based One-Time Password) is generated offline by an authenticator app using a shared secret key and the current time, making it free and immune to SIM-swapping.
+A: An SMS OTP is a random code that a server generates and texts to your phone, so it needs mobile coverage and costs the sender a message. A TOTP is computed by an authenticator app from a shared secret and the current time, with a new code every 30 seconds by default under RFC 6238, so it works offline and a SIM swap cannot capture it.
 
 **Q: Is it safe to store OTPs in plain text in the database?**
 
-A: No, OTPs should never be stored in plain text. You should hash them using a secure hashing algorithm (like SHA-256) before saving them to your database, similar to how you store passwords. This prevents exposure in case of a database leak.
+A: No. If you verify codes yourself, store a keyed hash, HMAC-SHA-256 with a secret kept outside the database, and compare hashes. A plain SHA-256 of a 6-digit code protects little, because all 1,000,000 values can be tried quickly. If your OTP provider verifies the code, you store only its request id.
 
 **Q: What is the best length for an OTP?**
 
-A: A 6-digit OTP is the industry standard, offering a good balance between security (1 in a million guessing probability) and user convenience. 4-digit codes are sometimes used for low-risk actions but are easier to brute-force, while 8-digit codes can be frustrating for users to type.
+A: Six digits. NIST SP 800-63B requires codes sent out of band to be at least six decimal digits, and RFC 4226 sets the same minimum for HOTP. A 6-digit code has 1,000,000 values, so one random guess has a 1 in 1,000,000 chance. Longer codes are safer and slower to type.
 
-Ready to ship phone-number-based auth? [Sign up for a StartMessaging account](https://app.startmessaging.com/register) and send your first OTP in five minutes — at Rs 0.25 per OTP, no DLT registration required.
+---
 
+To add phone verification to your app, [create a StartMessaging account](https://app.startmessaging.com/register). After a one-time KYC, usually approved within 1 to 2 business days, each delivered OTP costs ₹0.25, and you need no DLT registration of your own.

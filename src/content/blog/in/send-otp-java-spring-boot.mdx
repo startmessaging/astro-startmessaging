@@ -1,110 +1,1003 @@
 ---
-title: "Send OTP via SMS from Java and Spring Boot"
-description: "Spring Boot 3 + RestClient calling a TRAI-compliant OTP SMS API: JSON, env-based keys, and patterns for DLT-backed transactional SMS from JVM backends."
+title: "Send OTP in Spring Boot: Java SMS Verification with RestClient"
+description: "Send OTP in Spring Boot 4 with RestClient: two REST endpoints for SMS verification, an error-code map, Bucket4j rate limits and a mocked test. Java 17, no SDK."
 publishedAt: "2026-04-17"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "Java OTP SMS"
-  - "Spring Boot OTP"
-  - "Send OTP Java"
-  - "RestClient OTP API"
-  - "StartMessaging Java"
-  - "SMS OTP Spring Security"
-  - "OTP SMS API India Java"
-  - "DLT SMS integration Java"
-  - "TRAI SMS API REST"
-  - "transactional SMS API Spring Boot"
-  - "bulk SMS OTP Java"
-  - "SMS gateway API Java India"
+  - "send otp in spring boot"
+  - "spring boot otp verification"
+  - "java send otp sms"
+  - "otp login spring boot"
+  - "spring boot restclient example"
+  - "spring boot sms otp api"
+  - "mockrestserviceserver restclient"
+  - "bucket4j rate limit spring boot"
 relatedSlugs:
   - "send-otp-nodejs"
-  - "idempotency-keys-otp"
-  - "sms-api-key-rotation-developers"
+  - "send-otp-kotlin-android"
+  - "send-otp-dotnet-csharp"
+  - "send-otp-go-golang"
 featured: false
+summary: "A Spring Boot 4.2 service needs no OTP table for phone login. StartMessaging generates and texts the 6-digit code on POST /otp/send and checks it on POST /otp/verify; your app keeps only the request id in the session. This tutorial adds timeouts, an error-code map, rate limits and a test that sends no SMS."
 ---
 
+To send OTP in Spring Boot you need two REST endpoints and no OTP table. `POST /auth/otp/send` asks the [StartMessaging OTP API](/otp-api) to generate a 6-digit code and text it to a +91 number; `POST /auth/otp/verify` has the same API check the code, then starts a Spring Security session. This tutorial builds both on Spring Boot 4.2 and Java 17 with `RestClient`, in about an hour.
 
-We already published hands-on guides for 
-        [Node.js](/blog/send-otp-nodejs)
-        , 
-        [Python](/blog/send-otp-python)
-        , and 
-        [PHP/Laravel](/blog/send-otp-php-laravel)
-        . This article is the **Java / Spring Boot** counterpart—new
-        code samples, not copy-pasted explanations of DLT or pricing.
+Three of the tutorials that come up for this search, opened on 24 December 2026, were written in 2022 or earlier: one targets Spring Boot 2.7.4, another still extends `WebSecurityConfigurerAdapter`, and none shows a rate limit or an automated test. Both are here, with client timeouts and an error-code map.
 
+You need:
 
-## Why This Guide Exists
+- JDK 17 or later and Maven 3.6.3 or later
+- A StartMessaging account with the one-time KYC and mobile verification finished, and an API key (it starts with `sm_live_`)
+- Wallet balance: ₹0.25 per delivered OTP, nothing for verifying
+- curl, to check the result
 
-Enterprise and fintech teams in India often standardize on JVM backends.
-        They need a Spring-friendly shape: beans, properties, and HTTP clients
-        that fit existing patterns. See 
-        [API documentation](/otp-api) 
-        for exact paths and headers.
+## Set up the project and the API key
 
+Setup is one Maven project, seven dependencies and one environment variable. The code below was compiled and run on these versions, all current on 24 December 2026:
 
-## Configuration and Secrets
+| Piece | Version |
+|---|---|
+| Java | 17, the minimum for Spring Boot 4.2 |
+| Spring Boot | 4.2.1, which brings Spring Framework 7.1.1 and Spring Security 7.2.1 |
+| Bucket4j | 8.23.0 |
+| Maven | 3.9.16 |
 
-Store the API key in environment variables or Spring Cloud Secret—not in
-        source control. Align with 
-        [key rotation](/blog/sms-api-key-rotation-developers) 
-        practices.
-```yaml
-# application.yml (example)
-startmessaging:
-  api-key: \${STARTMESSAGING_API_KEY}
-  base-url: https://api.startmessaging.com
+Create a Maven project with `spring-boot-starter-parent` 4.2.1 as its parent and give it these dependencies:
+
+```xml
+<dependencies>
+  <dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-webmvc</artifactId>
+  </dependency>
+  <dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-restclient</artifactId>
+  </dependency>
+  <dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-validation</artifactId>
+  </dependency>
+  <dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-security</artifactId>
+  </dependency>
+  <dependency>
+    <groupId>com.bucket4j</groupId>
+    <artifactId>bucket4j_jdk17-core</artifactId>
+    <version>8.23.0</version>
+  </dependency>
+  <dependency>
+    <groupId>com.github.ben-manes.caffeine</groupId>
+    <artifactId>caffeine</artifactId>
+  </dependency>
+  <dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-test</artifactId>
+    <scope>test</scope>
+  </dependency>
+</dependencies>
 ```
 
+In Spring Boot 4 `RestClient` has its own starter, and `spring-boot-starter-web` is deprecated in favour of `spring-boot-starter-webmvc`. Bucket4j is the only version you manage yourself.
 
-## Send OTP Request
+The key never goes in a file. `application.yml` reads it from the environment and sets the two HTTP client timeouts:
 
-Use Spring 6.1+ `RestClient` to POST JSON matching your
-        template. Replace placeholders with your template ID and variables.
+```yaml
+startmessaging:
+  base-url: https://api.startmessaging.com
+  api-key: ${STARTMESSAGING_API_KEY:}
+
+spring:
+  http:
+    clients:
+      connect-timeout: 3s
+      read-timeout: 10s
+```
+
+The trailing colon in `${STARTMESSAGING_API_KEY:}` gives the variable an empty default. A missing key then trips the `@NotBlank` on this record and startup stops with `Reason: must not be blank`; the problems table shows what happens without the colon:
+
 ```java
-record OtpSendRequest(
-    String phoneNumber,
-    String templateId,
-    Map<String, String> variables
-) {}
+package com.example.otp;
 
-// RestClient bean
-public OtpSendResponse sendOtp(OtpSendRequest body) {
-  return restClient.post()
-      .uri("/otp/send")
-      .header("X-API-Key", apiKey)
-      .body(body)
-      .retrieve()
-      .body(OtpSendResponse.class);
+import jakarta.validation.constraints.NotBlank;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.validation.annotation.Validated;
+
+@Validated
+@ConfigurationProperties("startmessaging")
+public record StartMessagingProperties(@NotBlank String baseUrl, @NotBlank String apiKey) {
 }
 ```
 
+A record is bound through its constructor, so there are no setters. The application class scans for it:
 
-Map response fields to your persistence layer the same way you would in
-        Node or Python: store requestId for verification and status polling.
+```java
+package com.example.otp;
 
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.context.properties.ConfigurationPropertiesScan;
 
-## Verify and Status
+@SpringBootApplication
+@ConfigurationPropertiesScan
+public class OtpApplication {
 
-Follow the same verification sequence as in 
-        [the OTP verification flow](/blog/otp-verification-flow)
-        . Use 
-        [idempotency keys](/blog/idempotency-keys-otp) 
-        on send if your client retries POST requests.
+    public static void main(String[] args) {
+        SpringApplication.run(OtpApplication.class, args);
+    }
+}
+```
 
+With that in place the app refuses to start without a key.
 
-## Next Steps
+## Step 1: A typed client with RestClient, timeouts and error codes
 
-Add integration tests with mocks per 
-        [staging and testing OTP](/blog/testing-otp-flows-staging-sandboxes)
-        , then wire Spring Security so only authenticated admins can trigger
-        bulk test sends.
+The client is one class that owns the base URL, the `X-API-Key` header and the JSON shapes, and turns every error response into one exception that carries `error.code`. Start with the exception:
 
+```java
+package com.example.otp;
 
-## FAQ
+import org.springframework.http.HttpStatusCode;
 
-See FAQ above.
+public class StartMessagingException extends RuntimeException {
 
+    private final HttpStatusCode status;
+    private final String code;
+    private final Integer attemptsLeft;
+    private final String retryAfter;
+
+    public StartMessagingException(HttpStatusCode status, String code, String message,
+                                   Integer attemptsLeft, String retryAfter) {
+        super(code + ": " + message);
+        this.status = status;
+        this.code = code;
+        this.attemptsLeft = attemptsLeft;
+        this.retryAfter = retryAfter;
+    }
+
+    public HttpStatusCode status() { return status; }
+
+    public String code() { return code; }
+
+    public Integer attemptsLeft() { return attemptsLeft; }
+
+    public String retryAfter() { return retryAfter; }
+}
+```
+
+It keeps the HTTP status, the code, `attemptsLeft` when the platform sends it, and the `Retry-After` header. The client is built from the `RestClient.Builder` that [Spring Boot pre-configures](https://docs.spring.io/spring-boot/reference/io/rest-client.html), which is where the two timeouts are applied:
+
+```java
+package com.example.otp;
+
+import java.io.IOException;
+import java.time.Duration;
+import java.time.Instant;
+
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import org.springframework.core.ParameterizedTypeReference;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.stereotype.Component;
+import org.springframework.web.client.ResourceAccessException;
+import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClient.RequestHeadersSpec.ConvertibleClientHttpResponse;
+import org.springframework.web.client.RestClientException;
+
+@Component
+public class StartMessagingClient {
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record OtpSent(String requestId, Instant expiresAt, int attemptsLeft,
+                          String messageId, String status) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record OtpVerified(boolean verified, String phoneNumber, Instant verifiedAt) {
+    }
+
+    record SendBody(String phoneNumber) {
+    }
+
+    record VerifyBody(String requestId, String otpCode) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record Envelope<T>(T data) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record ErrorEnvelope(ErrorBody error) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record ErrorBody(String code, String message, ErrorDetails details) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record ErrorDetails(Integer attemptsLeft) {
+    }
+
+    private static final Duration IN_PROGRESS_WAIT = Duration.ofSeconds(2);
+
+    private static final ParameterizedTypeReference<Envelope<OtpSent>> SENT =
+            new ParameterizedTypeReference<>() {
+            };
+    private static final ParameterizedTypeReference<Envelope<OtpVerified>> VERIFIED =
+            new ParameterizedTypeReference<>() {
+            };
+
+    private final RestClient restClient;
+
+    public StartMessagingClient(RestClient.Builder builder, StartMessagingProperties properties) {
+        this.restClient = builder
+                .baseUrl(properties.baseUrl())
+                .defaultHeader("X-API-Key", properties.apiKey())
+                .build();
+    }
+
+    public OtpSent sendOtp(String phoneNumber, String idempotencyKey) {
+        SendBody body = new SendBody(phoneNumber);
+        try {
+            return post("/otp/send", body, idempotencyKey, SENT);
+        } catch (ResourceAccessException timeout) {
+            // Same key on purpose, so no second SMS can go out. If the first call
+            // finished, this returns its response. If it is still running, the
+            // platform answers 409 IDEMPOTENCY_IN_PROGRESS: wait, then ask once more.
+            try {
+                return post("/otp/send", body, idempotencyKey, SENT);
+            } catch (StartMessagingException e) {
+                if (!"IDEMPOTENCY_IN_PROGRESS".equals(e.code())) {
+                    throw e;
+                }
+                pause(IN_PROGRESS_WAIT);
+                return post("/otp/send", body, idempotencyKey, SENT);
+            }
+        }
+    }
+
+    private static void pause(Duration wait) {
+        try {
+            Thread.sleep(wait.toMillis());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    public OtpVerified verifyOtp(String requestId, String otpCode) {
+        return post("/otp/verify", new VerifyBody(requestId, otpCode), null, VERIFIED);
+    }
+
+    private <T> T post(String path, Object body, String idempotencyKey,
+                       ParameterizedTypeReference<Envelope<T>> type) {
+        return restClient.post()
+                .uri(path)
+                .contentType(MediaType.APPLICATION_JSON)
+                .headers(headers -> {
+                    if (idempotencyKey != null) {
+                        headers.set("X-Idempotency-Key", idempotencyKey);
+                    }
+                })
+                .body(body)
+                .exchange((request, response) -> {
+                    if (response.getStatusCode().isError()) {
+                        throw toException(response);
+                    }
+                    Envelope<T> envelope = response.bodyTo(type);
+                    if (envelope == null || envelope.data() == null) {
+                        throw new StartMessagingException(response.getStatusCode(),
+                                "EMPTY_RESPONSE", "The response had no data", null, null);
+                    }
+                    return envelope.data();
+                });
+    }
+
+    private StartMessagingException toException(ConvertibleClientHttpResponse response)
+            throws IOException {
+        ErrorBody error = null;
+        try {
+            ErrorEnvelope envelope = response.bodyTo(ErrorEnvelope.class);
+            if (envelope != null) {
+                error = envelope.error();
+            }
+        } catch (RestClientException notJson) {
+            // A proxy error page, for example. Fall through to UNKNOWN_ERROR.
+        }
+        String code = error != null && error.code() != null ? error.code() : "UNKNOWN_ERROR";
+        String message = error != null && error.message() != null ? error.message() : "No error body";
+        Integer attemptsLeft = error != null && error.details() != null
+                ? error.details().attemptsLeft() : null;
+        String retryAfter = response.getHeaders().getFirst(HttpHeaders.RETRY_AFTER);
+        return new StartMessagingException(response.getStatusCode(), code, message,
+                attemptsLeft, retryAfter);
+    }
+}
+```
+
+Four decisions in that file, with every field taken from the [SMS OTP API reference](/docs/sms/send-sms):
+
+1. **The send body is `phoneNumber` and nothing else.** Leaving out `variables` makes the platform generate the 6-digit code. The response never contains it, so your service cannot log a code it has never seen.
+2. **`Envelope` reads only `data`.** The response carries two ids: `data.requestId` is the OTP request you verify with; the top-level `requestId` names the HTTP call, for support.
+3. **`exchange`, not `retrieve`.** Status handlers do not run inside `exchange`, so the lambda checks the status and converts the error JSON with the same message converters. A body that is not JSON, such as a proxy's HTML error page, becomes `UNKNOWN_ERROR`.
+4. **Retry with the same key.** `RestClient` reports a connect or read timeout as `ResourceAccessException`, and after a timeout you cannot know whether the SMS went. `sendOtp` repeats the call with the same [idempotency key](/blog/idempotency-keys-otp): within 24 hours the same key and request return the first response, with no second SMS and no charge. If the first call is still running, the platform answers `409 IDEMPOTENCY_IN_PROGRESS` instead, so the client waits 2 seconds and asks once more.
+
+That safety costs time: in the worst case a send holds a request thread for 10 + 2 + 10 = 22 seconds.
+
+## Step 2: The send endpoint keeps the request id on the server
+
+`POST /auth/otp/send` validates the number, calls the client with one idempotency key per OTP, and stores `data.requestId` in the HTTP session instead of handing it to the caller:
+
+```java
+package com.example.otp;
+
+import java.time.Instant;
+import java.util.UUID;
+
+import com.example.otp.StartMessagingClient.OtpSent;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Pattern;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.ResponseStatus;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+public class SendOtpController {
+
+    static final String OTP_REQUEST_ID = "otp.requestId";
+
+    private static final Logger log = LoggerFactory.getLogger(SendOtpController.class);
+
+    public record SendRequest(
+            @NotNull(message = "phoneNumber is required")
+            @Pattern(regexp = "^\\+91[6-9]\\d{9}$",
+                    message = "Enter an Indian mobile number as +91 and ten digits")
+            String phoneNumber,
+            UUID attempt) { // optional: the caller keeps it until a send works
+    }
+
+    public record SendResponse(Instant expiresAt, int attemptsLeft) {
+    }
+
+    private final StartMessagingClient startMessaging;
+    private final OtpRateLimiter rateLimiter;
+
+    public SendOtpController(StartMessagingClient startMessaging, OtpRateLimiter rateLimiter) {
+        this.startMessaging = startMessaging;
+        this.rateLimiter = rateLimiter;
+    }
+
+    @PostMapping("/auth/otp/send")
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    public SendResponse send(@Valid @RequestBody SendRequest body, HttpServletRequest request) {
+        rateLimiter.checkSend(request.getRemoteAddr(), body.phoneNumber());
+
+        // One key per OTP. The client reuses it if the first call times out, and a
+        // press after a reload brings the same attempt, so it repeats the same send.
+        UUID attempt = body.attempt() != null ? body.attempt() : UUID.randomUUID();
+        OtpSent sent = startMessaging.sendOtp(body.phoneNumber(), attempt + ":" + body.phoneNumber());
+        if (sent.expiresAt().isBefore(Instant.now())) { // an old attempt replayed a dead code
+            sent = startMessaging.sendOtp(body.phoneNumber(), UUID.randomUUID().toString());
+        }
+        log.info("OTP sent, requestId={} messageId={}", sent.requestId(), sent.messageId());
+
+        // The request id stays on the server. The caller only holds the session cookie.
+        request.getSession(true).setAttribute(OTP_REQUEST_ID, sent.requestId());
+        return new SendResponse(sent.expiresAt(), sent.attemptsLeft());
+    }
+}
+```
+
+The pattern accepts `+91` and ten digits starting 6 to 9, so Bean Validation refuses a malformed number before the method runs and it costs no API call. `OtpRateLimiter` arrives in step 4; the project compiles once that class exists.
+
+A do-it-yourself OTP flow needs somewhere to keep the code: an entity or a cache entry, an expiry and an attempt counter. None of that exists here. The platform holds the code, its 5-minute expiry and its 3 tries; your side of the state is one string in the session. The caller gets `expiresAt` and `attemptsLeft` for its countdown and nothing it could replay against the API.
+
+The answer is `202 Accepted` on purpose: `sent` means the SMS was handed to the operator, not that it reached the phone. For the app that calls it, see the [Kotlin and Android tutorial](/blog/send-otp-kotlin-android).
+
+The caller decides what is a new OTP. A web page makes `attempt` with `crypto.randomUUID()`, keeps it in `sessionStorage` until a send works or 5 minutes have passed, then makes a new one, so "Resend" gets a new key. With a key made in the controller, a second code went out when the page was reloaded during a slow send, and when every answer to the first press was lost; with `attempt`, both texted one. The limit in step 4 still answers 429 for the first 30 seconds after a reload. After that the press returns the first send, and the code already on the phone works.
+
+## Step 3: The verify endpoint and the error-code map
+
+`POST /auth/otp/verify` takes only the code, reads the request id from the session, asks the platform to check it, and on success signs the user in with Spring Security. The controller also exposes `/me`, so there is something protected to test:
+
+```java
+package com.example.otp;
+
+import java.util.Map;
+import java.util.Set;
+
+import com.example.otp.StartMessagingClient.OtpVerified;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import jakarta.servlet.http.HttpSession;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Pattern;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.authority.AuthorityUtils;
+import org.springframework.security.core.context.SecurityContext;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.web.context.SecurityContextRepository;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+public class VerifyOtpController {
+
+    // After any of these the code can never succeed, so the user needs a new one.
+    private static final Set<String> FINISHED = Set.of(
+            "OTP_EXPIRED", "OTP_ATTEMPTS_EXCEEDED", "OTP_ALREADY_VERIFIED", "NOT_FOUND");
+
+    public record VerifyRequest(
+            @NotNull(message = "code is required")
+            @Pattern(regexp = "^\\d{4,6}$", message = "Enter the code from the SMS")
+            String code) {
+    }
+
+    public record VerifyResponse(String phoneNumber) {
+    }
+
+    private final StartMessagingClient startMessaging;
+    private final OtpRateLimiter rateLimiter;
+    private final SecurityContextRepository securityContextRepository;
+
+    public VerifyOtpController(StartMessagingClient startMessaging, OtpRateLimiter rateLimiter,
+                               SecurityContextRepository securityContextRepository) {
+        this.startMessaging = startMessaging;
+        this.rateLimiter = rateLimiter;
+        this.securityContextRepository = securityContextRepository;
+    }
+
+    @PostMapping("/auth/otp/verify")
+    public VerifyResponse verify(@Valid @RequestBody VerifyRequest body, HttpServletRequest request,
+                                 HttpServletResponse response) {
+        rateLimiter.checkVerify(request.getRemoteAddr());
+
+        HttpSession session = request.getSession(false);
+        String requestId = session == null
+                ? null : (String) session.getAttribute(SendOtpController.OTP_REQUEST_ID);
+        if (requestId == null) {
+            throw new ApiException(HttpStatus.CONFLICT, "OTP_NOT_REQUESTED",
+                    "Request a code first.", null);
+        }
+
+        OtpVerified verified;
+        try {
+            verified = startMessaging.verifyOtp(requestId, body.code());
+        } catch (StartMessagingException e) {
+            if (FINISHED.contains(e.code())) {
+                session.removeAttribute(SendOtpController.OTP_REQUEST_ID);
+            }
+            throw e;
+        }
+        if (!verified.verified()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "OTP_INVALID",
+                    "That code is not right.", null);
+        }
+        session.removeAttribute(SendOtpController.OTP_REQUEST_ID);
+
+        // New session id at login, then store who logged in. The phone number is
+        // the one the platform sent the code to, not one the caller typed just now.
+        request.changeSessionId();
+        Authentication authentication = UsernamePasswordAuthenticationToken.authenticated(
+                verified.phoneNumber(), null, AuthorityUtils.createAuthorityList("ROLE_USER"));
+        SecurityContext context = SecurityContextHolder.createEmptyContext();
+        context.setAuthentication(authentication);
+        SecurityContextHolder.setContext(context);
+        securityContextRepository.saveContext(context, request, response);
+
+        return new VerifyResponse(verified.phoneNumber());
+    }
+
+    @GetMapping("/me")
+    public Map<String, String> me(Authentication authentication) {
+        return Map.of("phoneNumber", authentication.getName());
+    }
+}
+```
+
+Two calls carry the login. Since Spring Security 6 a `SecurityContext` you set by hand is not kept between requests unless you save it, as its reference shows under [storing the authentication manually](https://docs.spring.io/spring-security/reference/servlet/authentication/session-management.html). `request.changeSessionId()` replaces the session id, because the session was created while the caller was anonymous. The principal is `data.phoneNumber` from the verify response: the number the platform texted, not one the caller supplies now.
+
+The security configuration opens the two OTP endpoints and protects everything else:
+
+```java
+package com.example.otp;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.authentication.HttpStatusEntryPoint;
+import org.springframework.security.web.context.HttpSessionSecurityContextRepository;
+import org.springframework.security.web.context.SecurityContextRepository;
+
+@Configuration
+public class SecurityConfig {
+
+    @Bean
+    SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+        return http
+                .authorizeHttpRequests(auth -> auth
+                        .requestMatchers("/auth/otp/**", "/error").permitAll()
+                        .anyRequest().authenticated())
+                .csrf(csrf -> csrf.ignoringRequestMatchers("/auth/otp/**"))
+                .exceptionHandling(ex -> ex
+                        .authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)))
+                .build();
+    }
+
+    @Bean
+    SecurityContextRepository securityContextRepository() {
+        return new HttpSessionSecurityContextRepository();
+    }
+}
+```
+
+`/error` is permitted for a reason the problems table gives. The two OTP endpoints are exempt from CSRF so that curl and mobile apps can call them; if a browser page on your own site calls them with cookies, keep CSRF protection on and send the token.
+
+Refusals that start on your side use a small exception:
+
+```java
+package com.example.otp;
+
+import java.time.Duration;
+
+import org.springframework.http.HttpStatus;
+
+public class ApiException extends RuntimeException {
+
+    private final HttpStatus status;
+    private final String code;
+    private final Duration retryAfter;
+
+    public ApiException(HttpStatus status, String code, String message, Duration retryAfter) {
+        super(message);
+        this.status = status;
+        this.code = code;
+        this.retryAfter = retryAfter;
+    }
+
+    public HttpStatus status() { return status; }
+
+    public String code() { return code; }
+
+    public Duration retryAfter() { return retryAfter; }
+}
+```
+
+One `@RestControllerAdvice` turns every failure into the same JSON shape:
+
+```java
+package com.example.otp;
+
+import com.fasterxml.jackson.annotation.JsonInclude;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.client.ResourceAccessException;
+
+@RestControllerAdvice
+public class OtpExceptionHandler {
+
+    private static final Logger log = LoggerFactory.getLogger(OtpExceptionHandler.class);
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record ApiError(String code, String message, Integer attemptsLeft) {
+    }
+
+    @ExceptionHandler(StartMessagingException.class)
+    ResponseEntity<ApiError> platformError(StartMessagingException e) {
+        return switch (e.code()) {
+            case "OTP_INVALID" -> error(HttpStatus.BAD_REQUEST, e.code(),
+                    "That code is not right.", e.attemptsLeft(), null);
+            case "OTP_ATTEMPTS_EXCEEDED" -> error(HttpStatus.BAD_REQUEST, e.code(),
+                    "Too many wrong tries. Request a new code.", 0, null);
+            case "OTP_EXPIRED" -> error(HttpStatus.GONE, e.code(),
+                    "That code has expired. Request a new one.", null, null);
+            case "OTP_ALREADY_VERIFIED" -> error(HttpStatus.CONFLICT, e.code(),
+                    "That code was already used. Request a new one.", null, null);
+            case "RATE_LIMIT_EXCEEDED" -> error(HttpStatus.TOO_MANY_REQUESTS, e.code(),
+                    "Too many requests. Try again later.", null, e.retryAfter());
+            case "VALIDATION_ERROR" -> error(HttpStatus.BAD_REQUEST, e.code(),
+                    "Check the mobile number and the code.", null, null);
+            case "NOT_FOUND" -> {
+                // The stored request id is not on this account, so it can never verify.
+                log.error("StartMessaging does not know the request id: {}", e.getMessage());
+                yield error(HttpStatus.CONFLICT, "OTP_NOT_REQUESTED",
+                        "Request a new code.", null, null);
+            }
+            default -> {
+                // Bad key, unfinished KYC, empty wallet, failed send, an idempotency
+                // conflict or a send still in progress: ours to fix, not the user's.
+                log.error("StartMessaging refused the call: {} {}", e.status(), e.getMessage());
+                yield error(HttpStatus.SERVICE_UNAVAILABLE, "OTP_UNAVAILABLE",
+                        "We cannot send a code right now. Try again shortly.", null, null);
+            }
+        };
+    }
+
+    @ExceptionHandler(ApiException.class)
+    ResponseEntity<ApiError> apiError(ApiException e) {
+        String retryAfter = e.retryAfter() == null
+                ? null : String.valueOf(e.retryAfter().toSeconds() + 1);
+        return error(e.status(), e.code(), e.getMessage(), null, retryAfter);
+    }
+
+    @ExceptionHandler(MethodArgumentNotValidException.class)
+    ResponseEntity<ApiError> invalidBody(MethodArgumentNotValidException e) {
+        String message = e.getBindingResult().getFieldErrors().stream()
+                .findFirst()
+                .map(fieldError -> fieldError.getDefaultMessage())
+                .orElse("Invalid request");
+        return error(HttpStatus.BAD_REQUEST, "VALIDATION_ERROR", message, null, null);
+    }
+
+    @ExceptionHandler(ResourceAccessException.class)
+    ResponseEntity<ApiError> platformUnreachable(ResourceAccessException e) {
+        log.error("StartMessaging did not answer", e);
+        return error(HttpStatus.GATEWAY_TIMEOUT, "OTP_TIMEOUT",
+                "We cannot send a code right now. Try again shortly.", null, null);
+    }
+
+    private ResponseEntity<ApiError> error(HttpStatus status, String code, String message,
+                                           Integer attemptsLeft, String retryAfter) {
+        ResponseEntity.BodyBuilder response = ResponseEntity.status(status);
+        if (retryAfter != null) {
+            response.header(HttpHeaders.RETRY_AFTER, retryAfter);
+        }
+        return response.body(new ApiError(code, message, attemptsLeft));
+    }
+}
+```
+
+Read as a table, that `switch` is the error-code to HTTP-status map:
+
+| The platform answers | Your endpoint answers | The caller should |
+|---|---|---|
+| `400 OTP_INVALID` | `400 OTP_INVALID` with `attemptsLeft` | Let the user retype |
+| `400 OTP_ATTEMPTS_EXCEEDED` | `400 OTP_ATTEMPTS_EXCEEDED` | Request a new code |
+| `410 OTP_EXPIRED` | `410 OTP_EXPIRED` | Request a new code |
+| `409 OTP_ALREADY_VERIFIED` | `409 OTP_ALREADY_VERIFIED` | Request a new code |
+| `400` or `429 RATE_LIMIT_EXCEEDED` | `429`, with `Retry-After` when the platform sent one | Wait |
+| `404 NOT_FOUND` | `409 OTP_NOT_REQUESTED`, logged | Request a new code |
+| `409 IDEMPOTENCY_IN_PROGRESS` | Handled in the client: wait 2 seconds, ask once more. Still running after that: `503 OTP_UNAVAILABLE` | Try later |
+| `409 IDEMPOTENCY_CONFLICT` | `503 OTP_UNAVAILABLE`, logged: a key was reused for another number, a bug on your side | Try later |
+| `401`, `403`, `INSUFFICIENT_BALANCE`, `OTP_SEND_FAILED`, anything unknown | `503 OTP_UNAVAILABLE`, real code in your log | Try later |
+| No answer after one retry | `504 OTP_TIMEOUT` | Try later |
+
+The 503 row is deliberate. A `401` from the platform means your key is wrong, and an empty wallet is your problem too; passing a 401 through would tell every client its own session ended. Both become one 503, and the real status and code go to your log. If a send is still in progress after the wait, an SMS can arrive with no request id stored, and the user asks for a new code. The controller also clears the stored request id after `OTP_EXPIRED`, `OTP_ATTEMPTS_EXCEEDED`, `OTP_ALREADY_VERIFIED` and `NOT_FOUND`, since that code can never succeed; a wrong code leaves it in place.
+
+## Step 4: Rate limit per IP and per phone
+
+Two keys need a limit before the API is called: the caller's IP, so one client cannot spray numbers, and the phone number, so one number cannot be flooded. The platform enforces its own: 3 OTPs to one mobile number in 5 minutes (then `400 RATE_LIMIT_EXCEEDED`) and 200 requests in 10 seconds on send and on verify (then `429` with `Retry-After`). Limits on your side refuse abuse one call earlier and add the 30 to 60 second resend timer the reference recommends.
+
+[Bucket4j](https://bucket4j.com/) does the counting. A Caffeine cache holds one bucket per key, so idle keys expire and the map cannot grow without bound:
+
+```java
+package com.example.otp;
+
+import java.time.Duration;
+import java.util.function.Supplier;
+
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import io.github.bucket4j.Bucket;
+import io.github.bucket4j.ConsumptionProbe;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Component;
+
+@Component
+public class OtpRateLimiter {
+
+    // Idle buckets are dropped after 15 minutes, longer than the longest
+    // refill period below, so dropping one never resets a limit early.
+    private final Cache<String, Bucket> buckets = Caffeine.newBuilder()
+            .maximumSize(200_000)
+            .expireAfterAccess(Duration.ofMinutes(15))
+            .build();
+
+    public void checkSend(String ip, String phoneNumber) {
+        consume("send-ip:" + ip, () -> Bucket.builder()
+                .addLimit(limit -> limit.capacity(10).refillIntervally(10, Duration.ofMinutes(10)))
+                .build());
+        consume("send-phone:" + phoneNumber, () -> Bucket.builder()
+                .addLimit(limit -> limit.capacity(1).refillIntervally(1, Duration.ofSeconds(30)))
+                .addLimit(limit -> limit.capacity(3).refillIntervally(3, Duration.ofMinutes(5)))
+                .build());
+    }
+
+    public void checkVerify(String ip) {
+        consume("verify-ip:" + ip, () -> Bucket.builder()
+                .addLimit(limit -> limit.capacity(20).refillIntervally(20, Duration.ofMinutes(10)))
+                .build());
+    }
+
+    private void consume(String key, Supplier<Bucket> newBucket) {
+        Bucket bucket = buckets.get(key, k -> newBucket.get());
+        ConsumptionProbe probe = bucket.tryConsumeAndReturnRemaining(1);
+        if (!probe.isConsumed()) {
+            throw new ApiException(HttpStatus.TOO_MANY_REQUESTS, "TOO_MANY_REQUESTS",
+                    "Too many attempts. Try again later.",
+                    Duration.ofNanos(probe.getNanosToWaitForRefill()));
+        }
+    }
+}
+```
+
+The numbers are starting points we chose, not platform rules:
+
+| Key | Limit | Why |
+|---|---|---|
+| IP, send | 10 in 10 minutes | Loose, because offices and mobile networks put many users behind one address |
+| Phone, send | 1 in 30 seconds and 3 in 5 minutes | The resend timer, plus the platform's per-number limit |
+| IP, verify | 20 in 10 minutes | The platform already allows only 3 tries per code |
+
+Both phone limits sit in one bucket, and a send needs a token under each. `refillIntervally` is deliberate: a greedy refill of 3 per 5 minutes hands back one token every 300 / 3 = 100 seconds, which would allow a fourth send inside the platform's 5-minute window. The two clocks can still disagree at the edges; then the platform answers `400 RATE_LIMIT_EXCEEDED`, which step 3 already turns into a 429. Both count by number, so a stranger who keeps asking for a number can keep its owner waiting; if you see that, ask for a CAPTCHA before the send.
+
+## Step 5: Test with the HTTP call mocked, then run it
+
+`MockRestServiceServer` replaces the HTTP layer under `RestClient`, so the test needs no key, spends nothing and sends no SMS, which makes it safe for CI. The two JSON bodies are the samples from the API reference:
+
+```java
+package com.example.otp;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.header;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.jsonPath;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withException;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
+
+import java.net.SocketTimeoutException;
+
+import com.example.otp.StartMessagingClient.OtpSent;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.client.MockRestServiceServer;
+import org.springframework.web.client.RestClient;
+
+class StartMessagingClientTest {
+
+    private static final String BASE_URL = "https://api.startmessaging.com";
+
+    private static final String SEND_RESPONSE = """
+            {
+              "success": true,
+              "statusCode": 201,
+              "requestId": "req_fe3d7ab51f4a40be",
+              "timestamp": "2026-12-22T10:56:59.898Z",
+              "data": {
+                "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+                "expiresAt": "2026-12-22T11:01:59.894Z",
+                "attemptsLeft": 3,
+                "messageId": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+                "status": "sent",
+                "phoneNumber": "+919876543210",
+                "createdAt": "2026-12-22T10:56:59.894Z"
+              }
+            }
+            """;
+
+    private static final String ERROR_RESPONSE = """
+            {
+              "success": false,
+              "statusCode": 400,
+              "requestId": "62d583b1-20dc-4ed7-a313-c618abb4ebea",
+              "timestamp": "2026-12-22T10:56:59.943Z",
+              "error": {
+                "code": "VALIDATION_ERROR",
+                "message": "Phone number must be a valid Indian mobile in +91 format"
+              }
+            }
+            """;
+
+    private MockRestServiceServer server;
+    private StartMessagingClient client;
+
+    @BeforeEach
+    void setUp() {
+        RestClient.Builder builder = RestClient.builder();
+        server = MockRestServiceServer.bindTo(builder).build();
+        client = new StartMessagingClient(builder,
+                new StartMessagingProperties(BASE_URL, "sm_live_test"));
+    }
+
+    @Test
+    void sendPostsOnlyThePhoneNumberAndReturnsTheOtpRequestId() {
+        server.expect(requestTo(BASE_URL + "/otp/send"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(header("X-API-Key", "sm_live_test"))
+                .andExpect(header("X-Idempotency-Key", "key-1"))
+                .andExpect(jsonPath("$.phoneNumber").value("+919876543210"))
+                .andExpect(jsonPath("$.variables").doesNotExist())
+                .andRespond(withStatus(HttpStatus.CREATED)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(SEND_RESPONSE));
+
+        OtpSent sent = client.sendOtp("+919876543210", "key-1");
+
+        // data.requestId, not the top-level requestId of the HTTP call
+        assertThat(sent.requestId()).isEqualTo("98ed10e6-4314-4802-b64a-c63d06db6bef");
+        assertThat(sent.attemptsLeft()).isEqualTo(3);
+        server.verify();
+    }
+
+    @Test
+    void aTimeoutIsRetriedOnceWithTheSameIdempotencyKey() {
+        server.expect(requestTo(BASE_URL + "/otp/send"))
+                .andExpect(header("X-Idempotency-Key", "key-2"))
+                .andRespond(withException(new SocketTimeoutException("Read timed out")));
+        server.expect(requestTo(BASE_URL + "/otp/send"))
+                .andExpect(header("X-Idempotency-Key", "key-2"))
+                .andRespond(withStatus(HttpStatus.CREATED)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(SEND_RESPONSE));
+
+        OtpSent sent = client.sendOtp("+919876543210", "key-2");
+
+        assertThat(sent.status()).isEqualTo("sent");
+        server.verify();
+    }
+
+    @Test
+    void aRetryThatFindsTheFirstCallStillRunningWaitsAndAsksAgain() {
+        // The reference's error envelope with the code swapped.
+        String inProgress = ERROR_RESPONSE.replace("VALIDATION_ERROR", "IDEMPOTENCY_IN_PROGRESS");
+        server.expect(requestTo(BASE_URL + "/otp/send"))
+                .andRespond(withException(new SocketTimeoutException("Read timed out")));
+        server.expect(requestTo(BASE_URL + "/otp/send"))
+                .andExpect(header("X-Idempotency-Key", "key-3"))
+                .andRespond(withStatus(HttpStatus.CONFLICT)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(inProgress));
+        server.expect(requestTo(BASE_URL + "/otp/send"))
+                .andExpect(header("X-Idempotency-Key", "key-3"))
+                .andRespond(withStatus(HttpStatus.CREATED)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(SEND_RESPONSE));
+
+        OtpSent sent = client.sendOtp("+919876543210", "key-3");
+
+        assertThat(sent.requestId()).isEqualTo("98ed10e6-4314-4802-b64a-c63d06db6bef");
+        server.verify();
+    }
+
+    @Test
+    void anErrorResponseBecomesAnExceptionThatCarriesTheCode() {
+        server.expect(requestTo(BASE_URL + "/otp/verify"))
+                .andExpect(jsonPath("$.requestId").value("not-a-uuid"))
+                .andExpect(jsonPath("$.otpCode").value("482913"))
+                .andRespond(withStatus(HttpStatus.BAD_REQUEST)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(ERROR_RESPONSE));
+
+        assertThatThrownBy(() -> client.verifyOtp("not-a-uuid", "482913"))
+                .isInstanceOfSatisfying(StartMessagingException.class, e -> {
+                    assertThat(e.code()).isEqualTo("VALIDATION_ERROR");
+                    assertThat(e.status().value()).isEqualTo(400);
+                });
+        server.verify();
+    }
+}
+```
+
+`bindTo(builder)` has to run before the client builds its `RestClient` from that builder; the `RestTemplate` overload is deprecated since Spring Framework 7.1. The first test proves the request carries the key, the idempotency header and a body with no `variables`, and that the client returns `data.requestId`, not the HTTP call's id. The second proves a timeout is retried with the same key, the third that a call still in progress is waited for, the fourth that an error becomes an exception with its code. The in-progress body is the reference's error sample with the code swapped. Run them:
+
+```bash
+mvn test
+```
+
+The run ends with `Tests run: 4, Failures: 0, Errors: 0, Skipped: 0`.
+
+### Run it and check with curl
+
+Start the app with a real key and send a code, keeping the session cookie in a jar:
+
+```bash
+export STARTMESSAGING_API_KEY=sm_live_your_api_key_here
+mvn spring-boot:run
+
+curl -i -c cookies.txt -X POST http://localhost:8080/auth/otp/send \
+  -H "Content-Type: application/json" \
+  -d '{"phoneNumber":"+919876543210"}'
+```
+
+The send answers `HTTP/1.1 202` with:
+
+```json
+{"expiresAt":"2026-12-25T13:58:30.564Z","attemptsLeft":3}
+```
+
+Verify with the code from the SMS, then ask who is signed in:
+
+```bash
+curl -i -b cookies.txt -c cookies.txt -X POST http://localhost:8080/auth/otp/verify \
+  -H "Content-Type: application/json" \
+  -d '{"code":"482913"}'
+
+curl -b cookies.txt http://localhost:8080/me
+```
+
+Both answer 200 with the verified number; `/me` without the cookie answers 401:
+
+```json
+{"phoneNumber":"+919876543210"}
+```
+
+A wrong code answers 400 and says how many tries remain:
+
+```json
+{"code":"OTP_INVALID","message":"That code is not right.","attemptsLeft":2}
+```
+
+A second send to the same number inside 30 seconds answers 429 with a `Retry-After` header. This output comes from running the app on 25 December 2026 with `STARTMESSAGING_BASE_URL` pointed at a local stand-in for the API, where we also tried a reload during a slow send, a press after every answer was lost and an attempt whose code had expired. With your key a real SMS arrives and the values are your own.
+
+## Problems you will hit, and going to production
+
+The problems are mostly Spring defaults that fail quietly, and the production work is moving state and secrets out of the process. We reproduced the first four rows while writing this; the last two follow from the API reference and Spring Boot's documentation.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| The app starts without a key, every send answers 503 and the log says `401 UNAUTHORIZED` | With no default, Spring Boot keeps the text `${STARTMESSAGING_API_KEY}` as the value and sends it as the key | Write `${STARTMESSAGING_API_KEY:}` and keep `@NotBlank` |
+| A POST answers 403 before the controller runs | Spring Security's CSRF protection | Exempt the path as in step 3, or send the token |
+| A malformed JSON body answers 401, not 400 | Spring Boot renders that error through a dispatch to `/error`, which `anyRequest().authenticated()` blocks | Permit `/error` |
+| A hung call never times out after an upgrade | `spring.http.client.*`, the Boot 3 spelling, is ignored by Boot 4.2 | Rename to `spring.http.clients.*` |
+| The log says `403 FORBIDDEN` | KYC or mobile verification is not finished | Finish both, then retry |
+| Every user hits the per-IP limit together | Behind a proxy, `getRemoteAddr()` is the proxy | Set `server.request.header.forwarded.strategy` |
+
+### Going to production
+
+The code above is correct for one instance. Before real traffic:
+
+1. **Share the state.** Sessions and buckets live in memory. With two or more instances, move sessions to Spring Session and the buckets to one of Bucket4j's Redis or JCache backends, or each instance counts alone.
+2. **Inject the key from a secret manager.** If the key has an IP allow list, add your servers' outbound addresses or the platform answers 401. For Cloud Run, see the [notes on secrets and limits there](/blog/send-otp-any-framework#google-cloud-run).
+3. **Watch the wallet.** `GET /wallet/balance` returns `otpsRemaining`. Alert on it from a scheduled job, because `INSUFFICIENT_BALANCE` means nobody can sign in.
+4. **Check delivery by polling.** The SMS API has no delivery webhooks, so call `GET /messages/:id` with the logged `messageId` when a user reports no SMS. You are charged ₹0.25 when the operator confirms delivery and nothing for a failed message.
+5. **Send the cookie over HTTPS only.** Set `server.servlet.session.cookie.secure=true`, and revisit the CSRF exemption if a browser is your client.
+
+## Frequently Asked Questions
+
+**Q: Do I need a database table to store OTPs in Spring Boot?**
+
+A: No. When you leave `variables` out of `POST /otp/send`, the platform generates the 6-digit code, keeps it for 5 minutes, counts the 3 tries and marks it used. Your application stores one request id per login attempt, here in the HTTP session, and never sees the code.
+
+**Q: Can I issue a JWT instead of a session after OTP verification?**
+
+A: Yes. Everything up to the successful `verifyOtp` call stays the same; replace the `saveContext` block with code that signs a token for `verified.phoneNumber()`. Without a session the request id needs another home: the app itself, which sends it back on verify, or a shared store keyed by the number and a random id the app makes. By the number alone, a stranger could use up the owner's 3 tries.
+
+**Q: Does this code work on Spring Boot 3?**
+
+A: The same Java compiled and its four tests passed for us on Spring Boot 3.5.16 with two build changes: `spring-boot-starter-web` in place of the `webmvc` and `restclient` starters, and the timeout properties spelled `spring.http.client.connect-timeout` and `spring.http.client.read-timeout`. We did not repeat the curl checks on 3.5.
+
+**Q: Do I need DLT registration to send OTP SMS from a Spring Boot app?**
+
+A: Not with this API: you finish a one-time KYC and send. The trade is one fixed message for every OTP, `Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.`, with no app name in it, and you cannot change the text or the sender name. It works for Indian +91 mobile numbers only.
+
+---
+
+Create an account and a key at [app.startmessaging.com/register](https://app.startmessaging.com/register), export it and run the five steps. Then build the same flow where the rest of your stack lives: [Node.js](/blog/send-otp-nodejs), [.NET and C#](/blog/send-otp-dotnet-csharp) or [Go](/blog/send-otp-go-golang).

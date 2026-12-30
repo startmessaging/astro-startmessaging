@@ -1,125 +1,927 @@
 ---
-title: "How to Send OTP in Flutter with Firebase Backend (2026)"
-description: "Flutter OTP tutorial using StartMessaging on a Firebase Functions backend. Riverpod state, http client, secure cookie session via Firebase Auth custom token."
+title: "Flutter Phone OTP Login with a Firebase Cloud Functions Backend"
+description: "Flutter phone OTP login where a Firebase Cloud Function holds the API key, sends and verifies the SMS code and returns a custom token. Full Dart and TypeScript."
 publishedAt: "2026-05-12"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "flutter otp tutorial"
-  - "flutter sms otp"
+  - "flutter phone otp login"
+  - "flutter otp verification without firebase phone auth"
   - "flutter firebase otp"
-  - "flutter india otp"
+  - "flutter otp tutorial"
+  - "flutter sms otp india"
+  - "firebase cloud functions otp"
+  - "signinwithcustomtoken flutter"
+  - "flutter otp autofill android"
 relatedSlugs:
-  - "send-otp-react-native-expo"
   - "send-otp-firebase-functions"
-  - "mobile-app-otp-backend-react-native-flutter"
-  - "otp-autofill-android-ios-sms-retriever"
+  - "send-otp-any-framework"
+  - "send-otp-jetpack-compose"
+  - "send-otp-react-native-expo"
 featured: false
+summary: "Build the login in two halves. Two 2nd gen Cloud Functions keep the StartMessaging key as a secret: one sends a 6-digit SMS code, the other verifies it and mints a Firebase custom token. The Flutter app validates a +91 number, offers autofill where the phone allows, and signs in with signInWithCustomToken. Each delivered OTP costs ₹0.25."
 ---
 
+Flutter phone OTP login for Indian users needs two screens and two Cloud Functions: `sendOtp` calls an OTP API with a key the app never sees, and `verifyOtp` checks the code and returns a Firebase custom token. On Flutter 3.50 with 2nd gen functions it takes about 90 minutes, and each delivered OTP costs ₹0.25.
 
-Flutter apps in India typically front a Firebase backend. This
-        tutorial uses Firebase Functions (with 
-        [our backend guide](/blog/send-otp-firebase-functions))
-        and a Flutter front-end.
+This is for Flutter developers who want to keep Firebase Auth and move only the SMS step to a domestic [OTP API](/otp-api). It covers what the packages and Firebase phone-auth tutorials on page one of the results leave out: a backend-held key, a resend timer the server sets, and what Android autofill can do with a fixed message.
 
+You need:
 
-## Overview
+- Flutter 3.50 and Node.js 22 or newer, with the Firebase CLI and the FlutterFire CLI
+- A Firebase project on the Blaze plan, which Google requires before it deploys a function, with a Firestore database
+- A StartMessaging account with KYC finished, some wallet balance and an API key
+- A phone with an Indian SIM to receive the SMS
 
+## Set up the project and store the API key as a secret
 
-- Backend: Firebase Functions calling StartMessaging.
-- Flutter: `cloud_functions` client to invoke callables.
-- On verify, sign in with Firebase Auth custom token.
-- SMS Retriever auto-fill on Android.
+Setup is one Flutter project, one functions folder, and one command that puts the API key into Google's Secret Manager, where only the two functions can read it. The versions below were read on 24 December 2026 from Flutter's release list, pub.dev, npm and the Firebase docs, and the Node.js runtime from the Firebase CLI's own source on 25 December.
 
+| Part | Version |
+|---|---|
+| Flutter and Dart | 3.50.4 and 3.14.4, stable since 21 December 2026 |
+| `firebase_core`, `firebase_auth`, `cloud_functions` | 5.3.0, 7.2.0, 7.2.0 |
+| `material_ui` | 1.14.0 |
+| `firebase-functions`, `firebase-admin` | 7.4.1 and 13.10.0 (14.7.0 also compiles) |
+| Firebase CLI and TypeScript | 16.0.1 and 6.0.3 |
+| Node.js runtime for the functions | 24, which Firebase CLI 16.0.1 writes as `engines.node` in `functions/package.json`; its runtime list also has 22 as generally available |
 
+Flutter 3.50 deprecates `package:flutter/material.dart`, and `flutter create` now imports `package:material_ui/material_ui.dart`, so the Dart below does too. On a Flutter older than 3.47, change that import back.
 
-## Flutter Setup
-      
+Create the app and connect it to your Firebase project.
+
+```bash
+flutter create otp_login
+cd otp_login
+flutter pub add firebase_core firebase_auth cloud_functions
+dart pub global activate flutterfire_cli
+flutterfire configure
 ```
-flutter create otp_flutter
-cd otp_flutter
-flutter pub add firebase_core firebase_auth cloud_functions flutter_riverpod sms_autofill
+
+`flutterfire configure` writes `lib/firebase_options.dart`. Now add the functions folder, the two local emulators and the secret.
+
+```bash
+firebase init functions      # choose TypeScript, and no to ESLint
+firebase init emulators      # choose Functions, Authentication and Firestore
+firebase functions:secrets:set STARTMESSAGING_API_KEY
+echo "STARTMESSAGING_API_KEY=sm_live_your_api_key_here" > functions/.secret.local
 ```
 
+Say no to ESLint because the template's style rules reject this file's formatting and would block the deploy. The third command stores the key for deployed functions. The fourth gives the emulator a copy, in a file the CLI's own `.gitignore` excludes through its `*.local` rule. The key never goes into a `--dart-define` or any Dart file.
 
-## OtpService Class
-      
+One permission saves an hour later. 2nd gen functions run as the default Compute Engine service account, and Firebase's page on [creating custom tokens](https://firebase.google.com/docs/auth/admin/create-custom-tokens) says it needs the Service Account Token Creator role to sign one. In the Google Cloud console open IAM and Admin, edit that account and add the role.
+
+How this code was checked: the TypeScript in step 1 was compiled with `tsc` in strict mode against the versions above, and both handlers were run locally against in-memory stand-ins for Firestore, Firebase Admin Auth and `fetch`, last on 25 December 2026 after the Firestore session was added. It was not deployed, has not run on the emulators and has not called the live API. On the same day all the Dart on this page, the optional snippets included, passed `flutter analyze` on Flutter 3.50.4 with no issues. The two screens then ran in widget tests that typed and pasted phone numbers and SMS texts, with stand-ins for the two callables: `+91 98765 43210` went out as `+919876543210`, and `+65 8123 4567` was refused with the message. The app has not been run on a phone or an emulator.
+
+## Step 1: Two callable functions send and verify the OTP
+
+The backend is one file with two callables: `sendOtp` asks the API for a platform-generated code and keeps the API's request id in Firestore, and `verifyOtp` checks the code against that record and mints the custom token. Replace `functions/src/index.ts` with this.
+
 ```typescript
-// lib/services/otp_service.dart
-import 'package:cloud_functions/cloud_functions.dart';
-import 'package:firebase_auth/firebase_auth.dart';
+// functions/src/index.ts
+import { randomUUID } from "node:crypto";
+import { initializeApp } from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
+import { getFirestore, Timestamp } from "firebase-admin/firestore";
+import { setGlobalOptions } from "firebase-functions";
+import { HttpsError, onCall } from "firebase-functions/https";
+import type { FunctionsErrorCode } from "firebase-functions/https";
+import * as logger from "firebase-functions/logger";
+import { defineSecret } from "firebase-functions/params";
 
-class OtpService {
-  final _fns = FirebaseFunctions.instance;
+initializeApp();
+const db = getFirestore();
 
-  // The callable generates the code server-side and returns the otpRequestId
-  // (as `requestId`). The API key never ships in the app.
-  Future<String> send(String phone) async {
-    final r = await _fns.httpsCallable('sendOtp').call({'phoneNumber': phone});
-    return r.data['requestId'] as String;
+// Mumbai. maxInstances caps how far a flood of calls can scale.
+setGlobalOptions({ region: "asia-south1", maxInstances: 5 });
+
+const smsApiKey = defineSecret("STARTMESSAGING_API_KEY");
+
+// On everywhere except the local emulator, which sets FUNCTIONS_EMULATOR.
+const enforceAppCheck = process.env.FUNCTIONS_EMULATOR !== "true";
+
+const API_BASE = "https://api.startmessaging.com";
+const RESEND_AFTER_SECONDS = 30;
+
+const INDIAN_MOBILE = /^\+91[6-9]\d{9}$/;
+const ATTEMPT_ID = /^[0-9a-f]{32}$/;
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const OTP_CODE = /^\d{6}$/;
+
+// One document per OTP that was sent. The app is given the document id only.
+interface OtpSession {
+  requestId: string; // data.requestId from /otp/send. It never leaves the server.
+  phoneNumber: string; // the number the code went to
+  uid: string | null; // the signed-in caller, if there was one
+  expireAt: Timestamp; // when the code dies; also the Firestore TTL field
+}
+
+interface ApiReply<T> {
+  data?: T;
+  error?: { code: string; message: string; details?: { attemptsLeft?: number } };
+}
+interface SendData {
+  requestId: string;
+  expiresAt: string;
+  messageId: string;
+}
+interface VerifyData {
+  verified: boolean;
+  phoneNumber: string;
+}
+
+// API error code -> what the app is told. A code that is not listed here is
+// ours to fix (bad key, KYC pending, empty wallet): it is logged, not shown.
+const USER_ERRORS: Record<string, [FunctionsErrorCode, string]> = {
+  RATE_LIMIT_EXCEEDED: ["resource-exhausted", "Too many codes requested. Try again in a few minutes."],
+  TOO_MANY_REQUESTS: ["unavailable", "Busy right now. Try again in a few seconds."],
+  OTP_SEND_FAILED: ["unavailable", "The SMS could not be sent. Try again."],
+  IDEMPOTENCY_IN_PROGRESS: ["unavailable", "Still sending. Try again in a few seconds."],
+  OTP_INVALID: ["invalid-argument", "That code is not right."],
+  OTP_ATTEMPTS_EXCEEDED: ["failed-precondition", "Too many wrong tries. Request a new code."],
+  OTP_EXPIRED: ["failed-precondition", "That code has expired. Request a new one."],
+  OTP_ALREADY_VERIFIED: ["failed-precondition", "That code was already used. Request a new one."],
+  NOT_FOUND: ["failed-precondition", "Request a new code."],
+};
+
+// Every error this file throws carries a reason, so the app can tell our
+// messages (safe to show) from a crash (show a fallback).
+function fail(code: FunctionsErrorCode, message: string, reason: string, extra: object = {}): never {
+  throw new HttpsError(code, message, { reason, ...extra });
+}
+
+async function callApi<T>(path: string, body: object, idempotencyKey?: string): Promise<T> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "X-API-Key": smsApiKey.value(),
+  };
+  if (idempotencyKey) headers["X-Idempotency-Key"] = idempotencyKey;
+
+  // Only a request with an idempotency key is safe to repeat after a timeout.
+  const tries = idempotencyKey ? 2 : 1;
+  let response: Response | undefined;
+  for (let i = 1; i <= tries && !response; i++) {
+    try {
+      response = await fetch(API_BASE + path, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(10_000),
+      });
+    } catch (err) {
+      logger.warn("OTP API did not answer", { path, try: i, err: String(err) });
+    }
   }
+  if (!response) return fail("unavailable", "Could not reach the SMS service. Try again.", "UNREACHABLE");
 
-  Future<void> verifyAndSignIn(String requestId, String code, String phone) async {
-    final r = await _fns.httpsCallable('verifyOtp').call({
-      'requestId': requestId,
-      'otpCode': code,
-      'phoneNumber': phone,
+  const reply = (await response.json().catch(() => ({}))) as ApiReply<T>;
+  if (response.ok && reply.data) return reply.data;
+
+  const attemptsLeft = reply.error?.details?.attemptsLeft ?? null;
+  let apiCode = reply.error?.code ?? "HTTP_" + response.status;
+  // 429 is the request-rate limit; the same code with 400 is the per-number one.
+  if (response.status === 429) apiCode = "TOO_MANY_REQUESTS";
+  // A wrong code with no tries left is as dead as OTP_ATTEMPTS_EXCEEDED.
+  if (apiCode === "OTP_INVALID" && attemptsLeft === 0) apiCode = "OTP_ATTEMPTS_EXCEEDED";
+  const known = USER_ERRORS[apiCode];
+  if (!known || response.status === 429) {
+    logger.error("OTP API refused the request", {
+      path,
+      status: response.status,
+      apiCode,
+      apiMessage: reply.error?.message,
     });
-    final token = r.data['token'] as String;
-    await FirebaseAuth.instance.signInWithCustomToken(token);
+  }
+  if (!known) return fail("internal", "Something went wrong on our side. Try again later.", "INTERNAL");
+  return fail(known[0], known[1], apiCode, { attemptsLeft });
+}
+
+// Reuse the Firebase user that already owns this number, so people who signed
+// in through Firebase phone auth before keep their uid and their data.
+async function uidForPhone(phoneNumber: string): Promise<string> {
+  const auth = getAuth();
+  try {
+    return (await auth.getUserByPhoneNumber(phoneNumber)).uid;
+  } catch (err) {
+    if ((err as { code?: string }).code !== "auth/user-not-found") throw err;
+  }
+  try {
+    return (await auth.createUser({ phoneNumber })).uid;
+  } catch (err) {
+    // Two first logins for one number raced and the other one created the user.
+    if ((err as { code?: string }).code !== "auth/phone-number-already-exists") throw err;
+    return (await auth.getUserByPhoneNumber(phoneNumber)).uid;
+  }
+}
+
+export const sendOtp = onCall({ secrets: [smsApiKey], enforceAppCheck }, async (request) => {
+  const { phoneNumber, attemptId } = (request.data ?? {}) as Record<string, unknown>;
+  if (typeof phoneNumber !== "string" || !INDIAN_MOBILE.test(phoneNumber)) {
+    return fail("invalid-argument", "Enter a valid Indian mobile number.", "VALIDATION_ERROR");
+  }
+  if (typeof attemptId !== "string" || !ATTEMPT_ID.test(attemptId)) {
+    return fail("invalid-argument", "Update the app and try again.", "VALIDATION_ERROR");
+  }
+
+  // No `variables`: the platform generates the 6-digit code and never returns it.
+  const data = await callApi<SendData>("/otp/send", { phoneNumber }, attemptId);
+
+  // Keep the API's request id on the server, against a session id of our own.
+  const sessionId = randomUUID();
+  const session: OtpSession = {
+    requestId: data.requestId,
+    phoneNumber,
+    uid: request.auth?.uid ?? null,
+    expireAt: Timestamp.fromDate(new Date(data.expiresAt)),
+  };
+  await db.collection("otpSessions").doc(sessionId).set(session);
+  logger.info("OTP sent", { messageId: data.messageId });
+
+  return {
+    sessionId,
+    expiresAt: data.expiresAt,
+    resendAfterSeconds: RESEND_AFTER_SECONDS,
+  };
+});
+
+export const verifyOtp = onCall({ secrets: [smsApiKey], enforceAppCheck }, async (request) => {
+  const { sessionId, otpCode } = (request.data ?? {}) as Record<string, unknown>;
+  if (typeof sessionId !== "string" || !UUID.test(sessionId)) {
+    return fail("failed-precondition", "Request a new code.", "NOT_FOUND");
+  }
+  if (typeof otpCode !== "string" || !OTP_CODE.test(otpCode)) {
+    return fail("invalid-argument", "Enter the 6-digit code.", "VALIDATION_ERROR");
+  }
+
+  // The request id and the number come from our own record of the send, never
+  // from the app: a client that could name either here could sign in as anyone.
+  const ref = db.collection("otpSessions").doc(sessionId);
+  const session = (await ref.get()).data() as OtpSession | undefined;
+  if (!session || session.expireAt.toMillis() <= Date.now()) {
+    return fail("failed-precondition", "That code has expired. Request a new one.", "OTP_EXPIRED");
+  }
+  // A code requested by a signed-in user can only be confirmed by that user.
+  if (session.uid !== (request.auth?.uid ?? null)) {
+    return fail("permission-denied", "Request a new code.", "WRONG_CALLER");
+  }
+
+  const data = await callApi<VerifyData>("/otp/verify", { requestId: session.requestId, otpCode });
+  if (!data.verified || data.phoneNumber !== session.phoneNumber) {
+    return fail("invalid-argument", "That code is not right.", "OTP_INVALID");
+  }
+  await ref.delete();
+
+  const uid = await uidForPhone(session.phoneNumber);
+  const token = await getAuth().createCustomToken(uid);
+  return { token };
+});
+```
+
+Four decisions in that file are worth knowing before you change it.
+
+1. **The key is bound, not global.** `secrets: [smsApiKey]` gives only these two functions access, and `.value()` is read inside the handler because a secret has no value at deploy time.
+2. **The app's attempt id becomes the idempotency key.** The [API reference](/docs/sms/send-sms) says the same key within 24 hours returns the first response, with no second SMS and no charge. That makes a retry safe, in `callApi` or from the app after a dropped connection.
+3. **The request id and the number stay on the server.** `sendOtp` writes both to an `otpSessions` document and hands the app only that document's id. `verifyOtp` reads them back, and checks the number in the API's reply against the stored one before it signs anyone in. Taking the number from the app here would let a caller verify their own number and claim someone else's.
+4. **Unknown failures are logged, not shown.** A wrong key, unfinished KYC or an empty wallet reaches the app as one generic message, and the real `error.code` goes to the function log.
+
+This is the `201` reply to `/otp/send`, copied from the API reference. `data.requestId` is the id to verify with; the top-level `requestId` identifies the HTTP call for support.
+
+```json
+{
+  "success": true,
+  "statusCode": 201,
+  "requestId": "req_fe3d7ab51f4a40be",
+  "timestamp": "2026-12-22T10:56:59.898Z",
+  "data": {
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "expiresAt": "2026-12-22T11:01:59.894Z",
+    "attemptsLeft": 3,
+    "messageId": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+    "status": "sent",
+    "phoneNumber": "+919876543210",
+    "createdAt": "2026-12-22T10:56:59.894Z"
   }
 }
 ```
 
+The function keeps `data.requestId` in Firestore and passes on a session id of its own, `expiresAt` and a 30-second resend delay. The backend alone, with per-address and per-number send counters added, is the subject of the [Firebase Functions tutorial](/blog/send-otp-firebase-functions), and the same two calls on a server you run yourself are in the [Node.js guide](/blog/send-otp-nodejs).
 
-## Login UI with Riverpod
-      
-```typescript
-final otpServiceProvider = Provider((ref) => OtpService());
+## Step 2: The phone screen accepts only a valid +91 number
 
-class LoginScreen extends ConsumerStatefulWidget {
-  @override
-  ConsumerState<LoginScreen> createState() => _LoginScreenState();
+The phone screen sends only an Indian mobile number: ten digits starting with 6 to 9, typed with `+91`, `91`, `0` or nothing in front. Anything else gets a message under the field and no SMS. First, a small client for the two callables in `lib/otp_api.dart`.
+
+```dart
+// lib/otp_api.dart
+import 'dart:math';
+
+import 'package:cloud_functions/cloud_functions.dart';
+
+/// Must match the region in functions/src/index.ts.
+const otpRegion = 'asia-south1';
+
+/// What sendOtp returns: the id to verify with, and the two timers.
+class OtpTicket {
+  const OtpTicket({
+    required this.sessionId,
+    required this.expiresAt,
+    required this.resendAfter,
+  });
+
+  final String sessionId;
+  final DateTime expiresAt;
+  final Duration resendAfter;
 }
 
-class _LoginScreenState extends ConsumerState<LoginScreen> {
-  String? requestId;
-  final phoneCtl = TextEditingController();
-  final codeCtl  = TextEditingController();
+class OtpApi {
+  OtpApi._();
+  static final OtpApi instance = OtpApi._();
+
+  // Codes that mean no answer came back, so the SMS may or may not have gone.
+  // Android reports a network error as unavailable, Apple platforms as unknown.
+  static const _noAnswer = {'unavailable', 'deadline-exceeded', 'unknown'};
+
+  final _functions = FirebaseFunctions.instanceFor(region: otpRegion);
+  String? _pendingPhone;
+  String? _pendingAttemptId;
+
+  Future<OtpTicket> send(String phoneNumber) async {
+    // Reuse the id only to repeat the same unanswered send. The function
+    // passes it on as the idempotency key, so the repeat cannot send twice.
+    if (_pendingPhone != phoneNumber) _pendingAttemptId = null;
+    _pendingPhone = phoneNumber;
+    final attemptId = _pendingAttemptId ??= _newAttemptId();
+
+    try {
+      final result = await _functions.httpsCallable('sendOtp').call<dynamic>({
+        'phoneNumber': phoneNumber,
+        'attemptId': attemptId,
+      });
+      _pendingAttemptId = null;
+      final data = Map<String, dynamic>.from(result.data as Map);
+      return OtpTicket(
+        sessionId: data['sessionId'] as String,
+        expiresAt: DateTime.parse(data['expiresAt'] as String),
+        resendAfter: Duration(
+          seconds: (data['resendAfterSeconds'] as num).toInt(),
+        ),
+      );
+    } on FirebaseFunctionsException catch (e) {
+      if (!_noAnswer.contains(e.code)) _pendingAttemptId = null;
+      rethrow;
+    }
+  }
+
+  /// Returns a Firebase custom token when the code is right.
+  Future<String> verify({
+    required String sessionId,
+    required String code,
+  }) async {
+    final result = await _functions.httpsCallable('verifyOtp').call<dynamic>({
+      'sessionId': sessionId,
+      'otpCode': code,
+    });
+    final data = Map<String, dynamic>.from(result.data as Map);
+    return data['token'] as String;
+  }
+
+  static String _newAttemptId() {
+    final random = Random.secure();
+    return List.generate(
+      16,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+  }
+}
+
+/// The reason our functions attach to every error they throw, or null.
+String? otpErrorReason(Object error) {
+  if (error is! FirebaseFunctionsException) return null;
+  final details = error.details;
+  return details is Map ? details['reason'] as String? : null;
+}
+
+/// Our functions write messages meant for the user. Anything else is a crash
+/// or a network error, and gets the fallback.
+String otpErrorMessage(Object error, String fallback) {
+  if (error is FirebaseFunctionsException && otpErrorReason(error) != null) {
+    return error.message ?? fallback;
+  }
+  return fallback;
+}
+```
+
+The screen itself goes in `lib/phone_screen.dart`.
+
+```dart
+// lib/phone_screen.dart
+import 'package:material_ui/material_ui.dart';
+
+import 'code_screen.dart';
+import 'otp_api.dart';
+
+class PhoneScreen extends StatefulWidget {
+  const PhoneScreen({super.key});
+
+  @override
+  State<PhoneScreen> createState() => _PhoneScreenState();
+}
+
+class _PhoneScreenState extends State<PhoneScreen> {
+  // +91, 91, 0 or nothing, then ten digits starting 6 to 9.
+  static final _indianMobile = RegExp(r'^(?:\+91|91|0)?([6-9]\d{9})$');
+
+  final _controller = TextEditingController();
+  bool _sending = false;
+  String? _error;
+
+  /// The number to text, or null if what was typed is not an Indian mobile.
+  /// Only spaces, dashes, dots and brackets are removed. The + stays.
+  String? get _phoneNumber {
+    final typed = _controller.text.replaceAll(RegExp(r'[\s().-]'), '');
+    final match = _indianMobile.firstMatch(typed);
+    return match == null ? null : '+91${match[1]}';
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
 
   Future<void> _send() async {
-    final id = await ref.read(otpServiceProvider).send(phoneCtl.text);
-    setState(() => requestId = id);
-  }
-
-  Future<void> _verify() async {
-    await ref.read(otpServiceProvider).verifyAndSignIn(requestId!, codeCtl.text, phoneCtl.text);
+    final phoneNumber = _phoneNumber;
+    if (phoneNumber == null) {
+      setState(
+        () => _error = 'Enter a 10-digit Indian mobile number starting 6 to 9.',
+      );
+      return;
+    }
+    setState(() {
+      _sending = true;
+      _error = null;
+    });
+    try {
+      final ticket = await OtpApi.instance.send(phoneNumber);
+      if (!mounted) return;
+      setState(() => _sending = false);
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => CodeScreen(phoneNumber: phoneNumber, ticket: ticket),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _sending = false;
+        _error = otpErrorMessage(e, 'Could not send the code. Try again.');
+      });
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    return requestId == null
-      ? Column(children: [TextField(controller: phoneCtl), ElevatedButton(onPressed: _send, child: Text('Send OTP'))])
-      : Column(children: [TextField(controller: codeCtl), ElevatedButton(onPressed: _verify, child: Text('Verify'))]);
+    return Scaffold(
+      appBar: AppBar(title: const Text('Sign in')),
+      body: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            TextField(
+              controller: _controller,
+              autofocus: true,
+              readOnly: _sending,
+              keyboardType: TextInputType.phone,
+              autofillHints: const [AutofillHints.telephoneNumberNational],
+              decoration: InputDecoration(
+                labelText: 'Mobile number',
+                prefixText: '+91 ',
+                errorText: _error,
+                border: const OutlineInputBorder(),
+              ),
+              onChanged: (_) => setState(() => _error = null),
+            ),
+            const SizedBox(height: 16),
+            FilledButton(
+              onPressed: _sending ? null : _send,
+              child: Text(_sending ? 'Sending...' : 'Send code'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
 ```
 
+The `+91` is a fixed prefix because the API takes Indian mobile numbers only. The field keeps a typed or pasted `+`, because a Singapore number without it, `65 8123 4567`, has the shape of an Indian mobile and a stranger would get the SMS. The function checks the pattern again, because a callable can be reached without your app, but it cannot notice a number the app has already changed.
 
-## OTP Auto-Fill
+## Step 3: The code screen autofills, verifies and times the resend
 
-Use the `sms_autofill` package + Android SMS Retriever
-        API. See our 
-        [auto-fill guide](/blog/otp-autofill-android-ios-sms-retriever)
-        .
+The code screen has one six-digit field marked as a one-time code, a Verify button, and a Resend button that stays locked for the number of seconds the function returned. Put it in `lib/code_screen.dart`.
 
+```dart
+// lib/code_screen.dart
+import 'dart:async';
 
-## FAQ
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 
-React Native equivalent in 
-        [our React Native guide](/blog/send-otp-react-native-expo)
-        .
+import 'otp_api.dart';
 
+class CodeScreen extends StatefulWidget {
+  const CodeScreen({
+    super.key,
+    required this.phoneNumber,
+    required this.ticket,
+  });
+
+  final String phoneNumber;
+  final OtpTicket ticket;
+
+  @override
+  State<CodeScreen> createState() => _CodeScreenState();
+}
+
+class _CodeScreenState extends State<CodeScreen> {
+  // After any of these the code is dead, so Resend unlocks at once.
+  static const _deadCode = {
+    'OTP_EXPIRED',
+    'OTP_ATTEMPTS_EXCEEDED',
+    'OTP_ALREADY_VERIFIED',
+    'NOT_FOUND',
+  };
+
+  // Typed digits pass. From a pasted SMS, keep the one six-digit run; a paste
+  // with none or two changes nothing.
+  static final _codeOnly = TextInputFormatter.withFunction((before, after) {
+    if (RegExp(r'^\d{0,6}$').hasMatch(after.text)) return after;
+    final runs = RegExp(r'(?<!\d)\d{6}(?!\d)').allMatches(after.text).toList();
+    if (runs.length != 1) return before;
+    return TextEditingValue(
+      text: runs.single[0]!,
+      selection: const TextSelection.collapsed(offset: 6),
+    );
+  });
+
+  final _controller = TextEditingController();
+  late OtpTicket _ticket = widget.ticket;
+  Timer? _timer;
+  int _secondsLeft = 0;
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _startResendTimer();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _startResendTimer() {
+    _timer?.cancel();
+    _secondsLeft = _ticket.resendAfter.inSeconds;
+    if (_secondsLeft <= 0) return;
+    _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (_secondsLeft <= 1) timer.cancel();
+      setState(() => _secondsLeft -= 1);
+    });
+  }
+
+  Future<void> _verify() async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final token = await OtpApi.instance.verify(
+        sessionId: _ticket.sessionId,
+        code: _controller.text,
+      );
+      // Step 4 explains this line.
+      await FirebaseAuth.instance.signInWithCustomToken(token);
+      if (!mounted) return;
+      // The auth gate under this route now shows the home screen.
+      Navigator.of(context).popUntil((route) => route.isFirst);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _error = otpErrorMessage(e, 'Could not verify the code. Try again.');
+        _controller.clear();
+        if (_deadCode.contains(otpErrorReason(e))) {
+          _timer?.cancel();
+          _secondsLeft = 0;
+        }
+      });
+    }
+  }
+
+  Future<void> _resend() async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final ticket = await OtpApi.instance.send(widget.phoneNumber);
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _ticket = ticket;
+        _controller.clear();
+        _startResendTimer();
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _error = otpErrorMessage(e, 'Could not resend the code. Try again.');
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final validUntil = TimeOfDay.fromDateTime(
+      _ticket.expiresAt.toLocal(),
+    ).format(context);
+    return Scaffold(
+      appBar: AppBar(title: const Text('Enter the code')),
+      body: Padding(
+        padding: const EdgeInsets.all(24),
+        child: AutofillGroup(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'We sent a 6-digit code by SMS to ${widget.phoneNumber}. '
+                'It works until $validUntil.',
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: _controller,
+                autofocus: true,
+                readOnly: _busy,
+                keyboardType: TextInputType.number,
+                textInputAction: TextInputAction.done,
+                // Android: AUTOFILL_HINT_SMS_OTP. iOS: the oneTimeCode type.
+                autofillHints: const [AutofillHints.oneTimeCode],
+                inputFormatters: [_codeOnly],
+                style: const TextStyle(fontSize: 24, letterSpacing: 8),
+                decoration: InputDecoration(
+                  labelText: 'Code',
+                  errorText: _error,
+                  border: const OutlineInputBorder(),
+                ),
+                onChanged: (value) {
+                  setState(() => _error = null);
+                  if (value.length == 6) _verify();
+                },
+              ),
+              const SizedBox(height: 16),
+              FilledButton(
+                onPressed: _controller.text.length == 6 && !_busy
+                    ? _verify
+                    : null,
+                child: Text(_busy ? 'Checking...' : 'Verify'),
+              ),
+              TextButton(
+                onPressed: _secondsLeft > 0 || _busy ? null : _resend,
+                child: Text(
+                  _secondsLeft > 0
+                      ? 'Resend in $_secondsLeft s'
+                      : 'Resend code',
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+```
+
+`_codeOnly` is there for paste. Someone may paste the whole message, and the first six digits of that text could belong to a date or a phone number, which would send a wrong code and spend a try. The formatter takes the one run of exactly six digits and ignores a paste with none or two.
+
+Flutter's API page for [`AutofillHints.oneTimeCode`](https://api.flutter.dev/flutter/services/AutofillHints/oneTimeCode-constant.html) says the hint becomes `AUTOFILL_HINT_SMS_OTP` on Android and the `oneTimeCode` content type on iOS. The hint only declares what the field is for. Whether a suggestion appears above the keyboard is up to the autofill service and keyboard on that phone.
+
+Here is the honest limit. Every OTP from this API is one fixed message: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." You cannot add your app's 11-character hash to it, so the zero-tap SMS Retriever API, which needs that hash, is not available. What does work is Google's SMS User Consent API: one system prompt, one tap, no hash. Google's guide (read on 24 December 2026) asks for a 4 to 10 character code with at least one digit, which a 6-digit OTP meets, and listens for five minutes. The `smart_auth` package wraps it; version 4.0.1 went up on pub.dev on 26 November 2026 and is Android only.
+
+```dart
+// Optional, in _CodeScreenState. Needs: flutter pub add smart_auth
+// plus imports of package:flutter/foundation.dart and
+// package:smart_auth/smart_auth.dart. Call it from initState and after a resend.
+Future<void> _listenForSms() async {
+  if (defaultTargetPlatform != TargetPlatform.android) return;
+  final result = await SmartAuth.instance.getSmsWithUserConsentApi();
+  final code = result.data?.code;
+  if (code == null || !mounted) return;
+  _controller.text = code;
+  await _verify();
+}
+```
+
+Call `SmartAuth.instance.removeUserConsentApiListener()` in `dispose` as well. The [OTP autofill guide](/blog/otp-autofill-android-ios-sms-retriever) compares the Android and iOS mechanisms.
+
+The resend timer is the server's number, so you can change it without an app release. It is a courtesy, not the control: the API stops at 3 OTPs to one number in 5 minutes, and the fourth send comes back as `resource-exhausted` with a message the screen shows.
+
+## Step 4: The custom token becomes a Firebase Auth session
+
+`signInWithCustomToken` exchanges the function's token for a normal Firebase Auth session, and everything keyed on the user's uid works as before. The last file, `lib/main.dart`, starts Firebase and swaps between the login flow and the home screen as that session appears and disappears.
+
+```dart
+// lib/main.dart
+import 'package:cloud_functions/cloud_functions.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'firebase_options.dart';
+import 'otp_api.dart';
+import 'phone_screen.dart';
+
+// flutter run --dart-define=USE_EMULATORS=true
+const useEmulators = bool.fromEnvironment('USE_EMULATORS');
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+
+  if (useEmulators) {
+    // On an Android emulator both plugins map localhost to 10.0.2.2.
+    await FirebaseAuth.instance.useAuthEmulator('localhost', 9099);
+    FirebaseFunctions.instanceFor(
+      region: otpRegion,
+    ).useFunctionsEmulator('localhost', 5001);
+  }
+
+  runApp(const OtpLoginApp());
+}
+
+class OtpLoginApp extends StatelessWidget {
+  const OtpLoginApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'OTP login',
+      theme: ThemeData(colorSchemeSeed: Colors.indigo),
+      home: const AuthGate(),
+    );
+  }
+}
+
+/// Shows the login flow until Firebase Auth has a user, then the home screen.
+class AuthGate extends StatelessWidget {
+  const AuthGate({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<User?>(
+      stream: FirebaseAuth.instance.authStateChanges(),
+      builder: (context, snapshot) {
+        if (snapshot.connectionState == ConnectionState.waiting) {
+          return const Scaffold(
+            body: Center(child: CircularProgressIndicator()),
+          );
+        }
+        final user = snapshot.data;
+        return user == null ? const PhoneScreen() : HomeScreen(user: user);
+      },
+    );
+  }
+}
+
+class HomeScreen extends StatelessWidget {
+  const HomeScreen({super.key, required this.user});
+
+  final User user;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Signed in')),
+      body: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('uid: ${user.uid}'),
+            const SizedBox(height: 16),
+            FilledButton(
+              onPressed: () => FirebaseAuth.instance.signOut(),
+              child: const Text('Sign out'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+```
+
+Three facts from Firebase's documentation, read on 24 December 2026. A custom token expires after one hour, but the session it creates lasts until the user signs out or the session is invalidated, so the app exchanges it at once and never stores it. FlutterFire reports a bad token as `invalid-custom-token` and one from another project as `custom-token-mismatch`. The sign-in provider on the ID token is `custom`, not `phone`: rules that test the provider need a look, rules that test `request.auth.uid` do not.
+
+## Run it on the emulators and check each stage
+
+Run the two functions and Firebase Auth locally first, with the app on an Android emulator and the SMS arriving on your own phone. Build the functions, start the emulators, then start the app in a second terminal.
+
+```bash
+npm --prefix functions run build
+firebase emulators:start --only functions,auth,firestore
+flutter run --dart-define=USE_EMULATORS=true
+```
+
+Firebase's emulator page, read on 25 December 2026, says the Firestore emulator needs Java JDK 25 or higher. The SMS is real even though the function is local, so each delivered test costs ₹0.25 from your wallet. Going by the API reference and the code above, each stage should show this:
+
+1. The emulator start-up lists `sendOtp` and `verifyOtp` with `asia-south1` in their URLs.
+2. Send code with your own number: the functions log prints `OTP sent` with a `messageId`, the SMS arrives, and `otpSessions` in the Emulator UI has one document.
+3. A wrong code: "That code is not right." The third wrong code: "Too many wrong tries", and Resend unlocks.
+4. The right code: the home screen with a uid, and a user with your number under Authentication in the Emulator UI.
+5. A fourth send to one number inside five minutes: "Too many codes requested."
+
+Autofill can only be judged with the app on the phone that receives the SMS, which means a deployed function, so check it after the App Check step below.
+
+### Problems you will hit
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `not-found` on every call | The app is calling `us-central1`, the default region | Use `FirebaseFunctions.instanceFor(region: 'asia-south1')` everywhere, the emulator line included |
+| Right code, then a generic error; the log says `Permission iam.serviceAccounts.signBlob is required` | The function's service account cannot sign tokens | Grant Service Account Token Creator, as in setup. The code is used up, so resend |
+| Send fails; the log shows `UNAUTHORIZED` | The secret is wrong, or the key has an IP allow list that a function's changing outbound IP will not match | Set the secret again and redeploy; leave this key's allow list empty |
+| Send fails; the log shows `FORBIDDEN` or `INSUFFICIENT_BALANCE` | KYC is unfinished, or the wallet is empty | Finish KYC, or top up |
+| `unauthenticated` after deploy, fine on the emulator | App Check is enforced and the app sends no valid token | Add `firebase_app_check` and register the app, next section |
+| `Cleartext HTTP traffic to 10.0.2.2 not permitted` | Android blocks plain HTTP to the local emulators | Set `android:usesCleartextTraffic="true"` on the `application` tag in `android/app/src/debug/AndroidManifest.xml` only |
+
+## Going to production: abuse limits, cost and delivery
+
+Before real users arrive, deploy the functions, turn on App Check, cap how many sends one device can trigger, and know what a month costs. Deploying is one command, run from the project root.
+
+```bash
+firebase deploy --only functions
+```
+
+After it, run the app without the `USE_EMULATORS` flag. A callable function is a public URL, and an open OTP endpoint invites SMS pumping.
+
+The functions already enforce App Check outside the emulator, so the app has to send a token. Run `flutter pub add firebase_app_check` (0.5.3), register the app under App Check in the Firebase console, and add this call to `main.dart` right after `Firebase.initializeApp`, importing `package:flutter/foundation.dart` and `package:firebase_app_check/firebase_app_check.dart`.
+
+```dart
+await FirebaseAppCheck.instance.activate(
+  providerAndroid: kDebugMode
+      ? const AndroidDebugProvider()
+      : const AndroidPlayIntegrityProvider(),
+  providerApple: kDebugMode
+      ? const AppleDebugProvider()
+      : const AppleAppAttestWithDeviceCheckFallbackProvider(),
+);
+```
+
+Version 0.5.0 of the plugin removed the older `androidProvider` and `appleProvider` parameters, which Google's Flutter App Check page still showed on 24 December 2026, so take the names from the package changelog. A debug build prints a debug token to register in the console.
+
+App Check proves the caller is your app. It does not limit how often your app calls, so four limits stack on top of it:
+
+- `maxInstances: 5` caps how far a flood can scale the functions.
+- The API allows 3 OTPs to one number in 5 minutes, which protects one person, not a script walking through numbers.
+- Counters of your own in Firestore, one per caller address and one per phone number. Do not key the first on `request.rawRequest.ip`: that is the first address in `X-Forwarded-For`, which a caller may be able to set. Step 3 of the [Firebase Functions tutorial](/blog/send-otp-firebase-functions) has both counters, reads the last address and says how to confirm it on your own deployment; its per-number counter cuts guessing at one code from 108 tries an hour to 15.
+- The prepaid wallet is a hard ceiling: abuse can spend the balance and no more. Poll `GET /wallet/balance` and alert on `otpsRemaining`, because an empty wallet also stops real logins.
+
+The `otpSessions` collection needs two things in production. Add a Firestore TTL policy on its `expireAt` field so finished sessions delete themselves: `gcloud firestore fields ttls update expireAt --collection-group=otpSessions --enable-ttl`. Firebase's TTL page, read on 24 December 2026, says expired data is typically deleted within 24 hours, which is why `verifyOtp` checks the expiry itself. And keep the collection closed in your security rules: the app never reads it, and Firebase's rules page says the server libraries bypass rules.
+
+On cost, Google's [Identity Platform pricing page](https://cloud.google.com/identity-platform/pricing) listed phone-auth SMS to India at $0.07 each on 24 December 2026, with the first ten SMS a day not billed. At FBIL's reference rate for 24 December 2026, ₹92.8311 to the dollar as shown on rbi.org.in, that is $0.07 x 92.8311 = ₹6.50 per SMS. Say the app sends 10,000 OTPs in a 30-day month.
+
+| | Working | Month |
+|---|---|---|
+| Firebase phone auth | 10,000 less 300 free = 9,700 x $0.07 = $679, x 92.8311 | ₹63,032 |
+| This build | 10,000 x ₹0.25, if every one is delivered | ₹2,500 |
+
+The gap is ₹60,532 a month. The only thing added to our ₹0.25 is Razorpay's gateway fee when you top up: 2% plus GST on that fee, about ₹24 per ₹1,000, so about ₹60 on ₹2,500. Firebase bills each SMS sent; this API bills each SMS delivered. Google's charge for running the functions is extra and not in the table. Other volumes and the feature trade-offs are in the [Firebase phone auth cost comparison](/blog/firebase-phone-auth-cost-india-vs-otp-api).
+
+For delivery, the function logs every `messageId`. The SMS API has no delivery webhooks, so when a user says the code never came, call `GET /messages/:id` and read `delivered` or `failed` with its `failureReason`.
+
+## Frequently Asked Questions
+
+**Q: Can I do Flutter OTP verification without Firebase phone auth?**
+
+A: Yes. Firebase phone auth is one way to send the SMS, not the only one. Here two Cloud Functions call an OTP API and the app signs in with a custom token, so you still get a Firebase Auth user and rules keyed on the uid keep working. Without Firebase at all, any backend that can keep a secret can make the same two calls.
+
+**Q: Is it safe to put the OTP API key in a Flutter app?**
+
+A: No. Anything compiled into an APK or IPA can be pulled out, and a leaked key lets anyone spend your wallet. Keep it in a Functions secret, as here, or on a server you control. The app only ever holds a session id and, after verifying, a custom token.
+
+**Q: Does OTP autofill work on Android with this setup?**
+
+A: Partly. The field declares `AutofillHints.oneTimeCode`, and the SMS User Consent API can offer the code with one tap. Zero-tap reading through the SMS Retriever API is not available, because it needs your app hash in the message and every OTP here is one fixed message.
+
+---
+
+Next, add the consent prompt and App Check, then build the same login natively in [Jetpack Compose](/blog/send-otp-jetpack-compose) or, for a web-technology team, in [Ionic with Capacitor](/blog/send-otp-any-framework#ionic-and-capacitor). To get a key, [create an account](https://app.startmessaging.com/register) and finish the one-time KYC.

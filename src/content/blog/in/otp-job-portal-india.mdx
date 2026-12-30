@@ -1,90 +1,147 @@
 ---
-title: "OTP for Job Portal Apps in India"
-description: "OTP design for Indian job portals: candidate phone verification, recruiter contact unlock, application confirmation SMS, and defences against resume fraud."
+title: "OTP for Job Portals in India: Guarding Candidates' Numbers"
+description: "Job portal OTP in India: what a recruiter's code proves, why a CV leaks the number you hid, a check on bulk downloads, overseas jobs and the monthly cost."
 publishedAt: "2026-05-01"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: use-cases
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "job portal otp"
-  - "naukri otp"
   - "recruiter otp"
-  - "job application sms"
-  - "resume verification otp"
+  - "recruiter verification otp"
   - "recruitment otp india"
+  - "resume verification otp"
+  - "candidate phone verification"
 relatedSlugs:
-  - "otp-matrimony-apps-india"
   - "otp-classifieds-olx-india"
-  - "otp-coworking-membership-india"
+  - "otp-matrimony-apps-india"
+  - "otp-data-privacy-india"
+  - "otp-bot-attacks-traffic-pumping"
 featured: false
+summary: "On a job portal the thing worth protecting is the candidate's phone number. An OTP does not show that a recruiter works for the employer they name, so check that separately. Use codes at sign-up, on a recruiter's new device and before a bulk download, take the number out of the CV, and log every release."
 ---
 
+A job portal OTP is easy on the candidate's side and widely misread on the recruiter's. A code shows that a recruiter holds a phone. It does not show that they work for the company in the advert, and it does nothing about the candidate's number printed inside the CV. Each delivered SMS costs ₹0.25.
 
-Indian job portals are two-sided marketplaces where the OTP layer has
-        to satisfy candidates (low friction sign-up), recruiters (high
-        accountability for contact unlocks), and platform-side fraud teams
-        (defending the reputation of both).
+This page is for teams building job boards, staffing platforms and campus hiring tools. It covers what a recruiter's code can prove, how a candidate's number should be released, bulk downloads, overseas jobs and the cost. The examples use the StartMessaging [OTP API](/otp-api).
 
+## What does a recruiter's OTP prove?
 
-## Why Job Portals Use OTP
+That one person holds one SIM. The fraud candidates fear, a fake recruiter with a real company's name, passes that check on the first try.
 
+| Question | Does a phone code answer it? | What does |
+|---|---|---|
+| Is this a working number? | Yes | The code |
+| Does this person work for the company named? | No | A link sent to an address on the company's own domain |
+| Does the company exist? | No | Its GSTIN or company number, compared with the public register |
+| Is the job real? | No | Review of new employers' first adverts, and candidates' reports |
+| Has this recruiter left the company? | No, and this is the trap | Repeating the work email check |
 
-- Candidate phone verification at sign-up.
-- Recruiter login + sensitive-action step-up.
-- Application-confirmation SMS to candidate.
-- Recruiter contact-unlock for premium tiers.
+**The last row is easy to miss.** The phone belongs to the person and not to the employer. Someone who leaves a company in March still receives codes in April, so a login that rests on the phone alone keeps working for as long as they keep the SIM. Give each recruiter a seat of their own under the employer's account, let the employer remove a seat, and send a fresh link to the work email every month or so.
 
+Do not print "verified recruiter" because a phone was checked. Say what you checked: "Work email at the company's domain confirmed in December 2026".
 
+## Why does hiding the phone number not work?
 
-## OTP Flows on Both Sides
+Because it is also in the CV. A portal can hide the number on the profile, charge recruiters to open it, and still show a PDF with the mobile number and email in the first line.
 
-Candidate side:
+1. **Take the contact lines out of what you show.** Display your own parsed version of the CV, without the phone, email, address and profile links. Keep the original file private.
+2. **Let the candidate decide.** If they applied, the employer may see the number, because that is why they applied. If a recruiter found them by search, send the interest first and release the number when the candidate accepts.
+3. **Read what you release from your own record.** The recruiter's request carries a candidate id and an advert id. Your server checks that this recruiter may see this candidate, then looks up the number.
+4. **Write down each release:** candidate, employer, recruiter, time and reason.
 
+**The log will be asked for.** From 13 May 2027, section 11(1)(b) of the [DPDP Act, 2023](https://www.meity.gov.in/static/uploads/2024/06/2bf1f0e9f04e6fb4f8fef35e82c42aa5.pdf), read on 25 December 2026, lets a person obtain "the identities of all other Data Fiduciaries and Data Processors with whom the personal data has been shared", with a description of the data. On a job portal that list may hold 60 employers. Show it to the candidate as a page, "Who has my number", and you have answered most such requests before they are sent. This is informational content, not legal advice. The [OTP data privacy guide](/blog/otp-data-privacy-india) covers notices and how long to keep logs.
 
+## Should a recruiter enter a code for each candidate?
 
-- Sign-up OTP.
-- Application-submit confirmation SMS.
-- Interview-reminder SMS.
-- Account-recovery OTP.
+No. Ask once before a bulk download, and limit the rest with a daily cap. A code for each contact sounds safe, but it fails on the first busy morning: a fourth OTP to the same number inside 5 minutes is refused with `400 RATE_LIMIT_EXCEEDED`, and a recruiter may open 40 profiles in an hour. People asked that often also stop reading what they approve.
 
+A download is different, because one stolen session can take thousands of numbers at once.
 
+1. The recruiter picks candidates and taps "Download". Your server saves the exact list and its size, and shows both.
+2. It reads the recruiter's number **from the seat record** and calls `POST /otp/send`. A number in the request is ignored, or a thief with an open session would send the code to their own phone. Save the `requestId` on that list, so a code sent for 10 names cannot release 5,000.
+3. The recruiter types the code. It lasts 5 minutes, allows 3 tries and works once.
+4. Your server takes the count from the daily cap, builds the file from the saved list, and logs every name in it.
 
-Recruiter side:
+Take from the cap in one statement, before the file is built. Reading the total, comparing and then adding lets parallel requests through together.
 
+Create the day's row just before the update, because a recruiter can stay signed in past midnight. Take `:count` from the length of the saved list, never from the request. One row changed means go ahead. No row changed means the cap is reached.
 
+```sql
+-- The table needs PRIMARY KEY (recruiter_id, day).
+INSERT INTO recruiter_days (recruiter_id, day, opened, cap)
+VALUES (:recruiter, :today, 0, :cap)
+ON CONFLICT (recruiter_id, day) DO NOTHING;
 
-- Sign-up OTP.
-- Contact-unlock OTP per candidate.
-- Bulk-action step-up OTP.
+UPDATE recruiter_days
+   SET opened = opened + :count
+ WHERE recruiter_id = :recruiter AND day = :today
+   AND opened + :count <= cap;
+```
 
+We ran both statements on 25 December 2026 in SQLite and PostgreSQL 17, with a cap of 100, no row for the day yet, and 50 parallel requests for 10 contacts each. Ten were allowed, the total stopped at 100, and a request dated the next day went through. The same pair can guard single profile views. We did not run the SMS steps against the live API.
 
+Every code is one fixed SMS: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." It does not say "download of 500 profiles", so the screen must.
 
-## Recruiter Contact-Unlock
+## What does a candidate's code do?
 
-Pattern: when a recruiter requests a candidate's contact, system
-        emits OTP to recruiter's phone. Recruiter enters; system
-        delivers contact and logs the transaction. This both audit-trails the
-        unlock and defeats casual session-hijacking.
+It makes sure the interview call reaches them. A CV can sit in a database for two years while the number on it stops working or moves to someone else.
 
+- **At sign-up,** before the profile can be found in search. It also slows down scripts that create bulk profiles.
+- **On return after a long gap,** say 90 days, before the next application goes out. Show the number first and ask "Is this still yours?"
+- **When the number changes.** Send a code to the new number, and confirm the change through the verified email, because the old SIM may be gone.
 
-## Resume / Recruitment Fraud Defences
+It does not check the CV itself. Degrees and past jobs need documents or a reference, so do not call a profile "verified" on the strength of a phone.
 
+Application receipts, interview times and job alerts are not OTPs, and the self-serve OTP API cannot send them. Use email or app notifications, or a utility template from your own WhatsApp Business Account through the [WhatsApp API](/whatsapp).
 
-- Phone-verified resumes win trust signals on listings.
-- Disposable-number sign-ups flagged via virtual-number lists.
-- Recruiter accounts with abnormal unlock-rate auto-paused.
+## What about overseas jobs?
 
+Ask for a licence or permit number, and check it before the advert goes live. A [Government release of 11 December 2023](https://www.pib.gov.in/PressReleasePage.aspx?PRID=1985025), read on 25 December 2026, says a licence from the Ministry of External Affairs "is mandatory for any recruitment for work abroad". It says registered recruiting agents show the number "in their advertisements, including newspapers and social media", and points to the "List of active RA" on `emigrate.gov.in`.
 
+The release warns of agents who communicate only through WhatsApp and give few details of where they are. Such an agent has a working phone and will pass your OTP. So ask every overseas advertiser for one of two numbers, and print it on the advert: a recruiting agent's licence number, which you compare with the list, or the permit number of a foreign employer or project exporter. The Ministry's [FAQ](https://www.mea.gov.in/oe-faq), read on 25 December 2026, says foreign employers with a permit may recruit directly, and that their adverts and project exporters' should show the permit number. The release cites the Emigration Act, 1983. The Ministry has published a draft Bill to replace it, and we found no report by 25 December 2026 that it had become law, so check again before you build.
 
-## FAQ
+## What does it cost for a month?
 
-[StartMessaging](/dlt-free-otp) handles candidate
-        and recruiter OTP traffic on a single API key — bulk-unlock workflows
-        get the same idempotency guarantees as one-at-a-time.
+₹29,500 with codes where they help, against ₹1,53,250 with one for every contact opened. The volumes are assumptions for a portal with 1,00,000 new candidates a month.
 
-## Related reading
+| Code | One per contact opened | Where it helps |
+|---|---|---|
+| Candidate sign-up | 1,00,000 | 1,00,000 |
+| Candidate back after a long gap | 10,000 | 10,000 |
+| Recruiter on a new device | 3,000 | 3,000 |
+| Contact opened | 5,00,000 | 0, daily cap |
+| Bulk download | 0 | 5,000 |
+| **Codes a month** | **6,13,000** | **1,18,000** |
+| **Cost at ₹0.25** | **₹1,53,250** | **₹29,500** |
 
-- [OTP for Matrimony Apps in India](/blog/otp-matrimony-apps-india)
-- [OTP for Classifieds Apps in India (OLX-Style Marketplaces)](/blog/otp-classifieds-olx-india)
-- [OTP for Coworking and Membership Apps in India](/blog/otp-coworking-membership-india)
+Codes are charged only when the operator confirms delivery, and verifying is free. Razorpay's fee, 2% plus GST on that fee or about ₹24 on ₹1,000, is added when you top up the prepaid wallet; nothing else is added at checkout. The [pricing page](/pricing) has the current figures. Our SMS goes to Indian `+91` numbers only, so recruiters and candidates abroad need a code by email.
+
+## In what order should you build it?
+
+1. Finish KYC and mobile verification on the StartMessaging account. Approval usually takes 1 to 2 business days, and the API answers `403` until then.
+2. Take contact details out of the CV view, and start the release log. Neither needs an SMS.
+3. Add recruiter seats, the work email check and the daily cap.
+4. Add the code before bulk downloads and on new devices.
+5. Add the candidate sign-up code with [limits per device and IP](/blog/otp-rate-limiting-guide), then the 90-day check.
+
+Then track contacts released per recruiter per day, candidates who report a fake offer, interview calls that reach the wrong person, and downloads refused at the cap. The same split between "holds a phone" and "is who they say" appears in [OTP for matrimony apps](/blog/otp-matrimony-apps-india), where a relative often runs the profile.
+
+## Frequently Asked Questions
+
+**Q: Should I give an OTP to a recruiter who asks for it?**
+
+A: No. A recruiter never needs a code that arrived on your phone. It may be the login code for your job portal account, email or bank. Stop the call and report the recruiter in the portal's app.
+
+**Q: Does a recruiter's OTP stop fake job offers?**
+
+A: No. A fraudster has a working phone too. Check the work email against the company's domain, review a new employer's first adverts, and ask for a recruiting agent's licence number or an employer's permit number on overseas jobs.
+
+**Q: Can interview reminders go through the OTP API?**
+
+A: No. It sends one fixed OTP message with no names or times in it. Use email, app notifications or WhatsApp templates. Our terms list other SMS types, on your own DLT header and templates, as available on request.
+
+---
+
+Take the phone number out of the CV view first, because every other control here depends on it. For the codes, [create a StartMessaging account](https://app.startmessaging.com/register) and start the KYC.

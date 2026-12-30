@@ -1,8 +1,8 @@
 ---
 title: "TRAI Message Scrubbing in India: PE, Header, Template Failures"
-description: "How TRAI message scrubbing works in India: the PE, header, and template checks every SMS goes through, common failure codes, and how to debug delivery loss."
+description: "TRAI message scrubbing runbook for 2027: what DLT scrubbing checks on each SMS, the error code each stage produces, how to confirm the failed check, the fix."
 publishedAt: "2026-05-06"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: compliance
 country: "in"
 author: "StartMessaging Team"
@@ -16,119 +16,186 @@ keywords:
   - "template scrubbed sms"
   - "sms delivery failed dlt"
   - "why sms not delivered india"
-  - "trai sms compliance"
+  - "dlt error codes"
 relatedSlugs:
   - "what-is-dlt-registration-india"
   - "dlt-template-variables-rules-india"
+  - "dnd-ncpr-scrubbing-transactional-sms-india"
   - "otp-delivery-rates-india"
 featured: false
+summary: "TRAI message scrubbing is the pre-delivery check on India's DLT platform: header, registered template, tagged variables, consent and preference. A scrubbed SMS shows as sent by your API and never arrives. Read the DLT error code in the delivery report, such as 633 TEMPLATE_NOT_MATCHED or 650 PREFERENCE_NOT_MATCHED, fix that one check and resend."
 ---
 
+If your API says "sent" but the delivery report carries a DLT error, TRAI message scrubbing stopped the SMS: the operators' DLT platform checks the header, template, variables, consent and preference before delivery. Read the code to find the failed check, and start with the template: send the registered text exactly, under the right template ID.
 
-Scrubbing is the silent reason your "sent" SMS never
-        reaches the user. Every SMS to an Indian mobile number passes
-        through TRAI's scrubbing engine, which validates three things
-        before letting the message reach the carrier. If any check fails,
-        the carrier marks it "scrubbed" and the user never sees
-        it — but your provider's logs may say
-        "sent."
+This runbook is for teams that send on their own DLT header. It maps each check to the error code the DLT platform gives it, copied from an operator's published sheet and from vendors' own documentation read on 24 December 2026, with a way to confirm and a fix for each. If you send OTPs through a provider's registered header, such as our [DLT-free OTP API](/dlt-free-otp), the header, the template and the scrubbing are the provider's to manage.
 
+> This is informational content, not legal advice.
 
-## What is Scrubbing
+## Which check failed? Read the error code first
 
-Scrubbing is the runtime enforcement layer of the DLT framework.
-        Where 
-        [DLT registration](/blog/what-is-dlt-registration-india) 
-        is one-time paperwork, scrubbing happens on every single message and
-        decides whether it actually goes out.
+The failure reason in your provider's delivery report names the check that stopped the message, so read it before you change anything. An API response only says the provider accepted your request. Scrubbing happens afterwards on the operator's side, and its result arrives in the delivery report or the message status endpoint.
 
+| What the delivery report shows | Check that failed | Where to look |
+|---|---|---|
+| `ENTITY_NOT_FOUND` (600), `INVALID_ENTITY_ID` (604), `PEID_NOT_MATCHED_WITH_HEADER` (623) | Entity: the Principal Entity ID sent with the message is missing, malformed or not the owner of the header | The entity ID in your request and the header list on your DLT portal |
+| `HEADER_NOT_FOUND` (620), `HEADER_INACTIVE` (621), `HEADER_BLACKLISTED` (622) | Header | The header's spelling, case and status on the portal |
+| `TEMPLATE_NOT_FOUND` (630), `TEMPLATE_INACTIVE` (631), `HEADER_NOT_REGISTERED_FOR_TEMPLATE` (634), `INVALID_TEMPLATE_ID` (637) | Template ID | The template ID in your request, its status, and the header it is linked to |
+| `TEMPLATE_NOT_MATCHED` (633), `ERROR_IDENTIFYING_TEMPLATE` (636) | Template text | The rendered message against the registered template, character by character |
+| `TEMPLATE_VARIABLE_EXCEEDED_MAX_LENGTH` (635), or a link or number reported as not whitelisted | Variables | Each value against its tag, its length and your whitelisted links |
+| `CONSENT_FAILED` (660) | Consent | The consent record for that number against your header |
+| `PREFERENCE_NOT_MATCHED` (650) | Preference, the DND check | The template's category and the time of sending |
+| `SCRUBBING_FAILED` (670), or a scrubbing timeout | An exception on the platform | Your provider |
+| "Sent" or "submitted" and no reason | Not known yet | Pull the delivery report or call the status endpoint |
 
-## The Three Scrubbing Checks
+The codes, names and descriptions are from BSNL's [DLT Platform Error codes](https://web.archive.org/web/20241224165348/https://www.bsnl.co.in/opencms/export/finresult/error_code_dlt.pdf) sheet, a one-page PDF created on 17 November 2020. We read the Internet Archive's copy of 24 December 2024, because the file returned a 404 at BSNL's own address on 24 December 2026. A sheet from 2020 may be out of date: codes may have been added or changed since, and it has none for variable tags, which arrived in 2025.
 
+A cloud telephony vendor's support page reproduces the same thirty rows (`support.exotel.com/support/solutions/articles/3000120944-dlt-platform-error-codes-in-india`, modified on 21 May 2023, read on 24 December 2026). It adds five grouped rows of other numeric codes, among them `BLOCKED_BY_DLT` ("Message blocked by DLT Scrubbing"), `DLT_SCRUBBING_TIMEOUT` ("Timeout while performing DLT Scrubbing") and `TEMPLATE_ERROR`. We did not find an equivalent public list from Jio, Airtel or Vi, and your provider may translate the codes into its own wording, so match on the meaning.
 
-- **Principal Entity (PE) check.** Is the sender PE registered and active on this operator? Is the entity ID present in the request?
-- **Header (sender ID) check.** Is the alphanumeric header registered to this PE? Is it a valid category for this message (transactional vs promotional)?
-- **Template check.** Does the message body match an approved template byte-for-byte (after variable substitution)? Are the variables within their declared length limits?
+## What does DLT scrubbing check, and how do you fix each failure?
 
+DLT scrubbing checks five things: the header and the entity behind it, the template, the tagged variables, consent, and preference. Regulation 2(be) of [TRAI's consolidated TCCCPR text](https://www.trai.gov.in/sites/default/files/2026-11/CR_10112026.pdf) defines scrubbing as comparing the target numbers with the preference and consent registers, and Schedule I adds the header and template work. Vi's DLT FAQ (`vilpower.in/faq`, read on 24 December 2026) puts it in one line: "Scrubbing is performed against various parameters like Consents, preferences, Header and Template."
 
+We have no published figures on which failure is most frequent, so the causes below run in the order of the platform's code table: header, template, variables, then the two registers. For a sender whose registration is complete, start at cause 2: the template checks are the ones that can break with any release of your code, and AWS, [Infobip](/blog/infobip-vs-startmessaging) and Twilio each give the template failure a documentation page of its own.
 
-## Common Failure Codes
-      <div>
-        <table>
-          <thead>
-            <tr>
-              <th>Code (varies by operator)</th>
-              <th>Meaning</th>
-              <th>Fix</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>PE_MISMATCH</td>
-              <td>PE not registered for this header</td>
-              <td>Re-link the header to the PE in the operator portal</td>
-            </tr>
-            <tr>
-              <td>HEADER_INACTIVE</td>
-              <td>Header expired or suspended</td>
-              <td>Re-activate or re-register the header</td>
-            </tr>
-            <tr>
-              <td>TEMPLATE_MISMATCH</td>
-              <td>Body doesn't match approved template</td>
-              <td>Submit a new template with the exact wording</td>
-            </tr>
-            <tr>
-              <td>VAR_LENGTH</td>
-              <td>One variable exceeded its declared max length</td>
-              <td>Truncate at the application layer or update the template</td>
-            </tr>
-            <tr>
-              <td>CATEGORY_MISMATCH</td>
-              <td>Promo content sent on transactional header</td>
-              <td>Move to a promotional header or rewrite the content</td>
-            </tr>
-            <tr>
-              <td>NDNC_BLOCKED</td>
-              <td>Recipient is on the do-not-disturb registry</td>
-              <td>Honor the NDNC list; don't resend</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+### 1. The header or the entity ID is wrong, inactive or suspended
 
-## Debugging Lost Messages
+Regulation 10 lets no commercial communication through "except by using header(s) assigned to the registered Sender(s)", so the platform looks up the header and the Principal Entity ID sent with the message. The failure wording is `HEADER_NOT_FOUND` (620), described as "No record found with header (case sensitive) as primary key"; `HEADER_INACTIVE` (621); `HEADER_BLACKLISTED` (622); and `PEID_NOT_MATCHED_WITH_HEADER` (623), "Principle Entity Id is not matched with Header Id" in the sheet's spelling. The entity has its own range, 600 to 604, and the telemarketer 610 to 612.
 
-If your delivery rate suddenly drops, walk through this checklist:
+One vendor's list (`msg91.com/help/delivery-report/dlt-related-failure-reasons`, read on 24 December 2026) words these as "Header (Sender ID) not found on DLT" and "DLT Entity ID not matched with Header (Sender Id) on DLT". It also has reasons for the PE-TM chain, the registered link between you and the telemarketers that carry your traffic, such as "PE-TM Chain not Registered on DLT".
 
+**Confirm.** Compare the header in your request with the portal, letter for letter and case for case, and check that the entity ID is the one the header is registered to. Then read the header's status. Three rules make a working header stop: operators "temporarily deactivate unused Headers" after ninety days without a message (Schedule I, item 4(1)); a sender that does not self-certify its headers and templates every year is suspended automatically (regulation 22(1)(c)); and a misused header is suspended within six hours (regulation 22(1)(a)).
 
+**Fix.** Correct the IDs in your request, ask the operator to reactivate a dormant header, or complete the self-certification. A blacklisted header needs the operator. The [sender ID guide](/blog/sms-sender-id-india-otp-guide) covers how headers are approved, deactivated and suspended.
 
-- Pull the operator-specific delivery report from your provider (DLR webhook payload).
-- Look for a non-200 carrier error or a scrub code.
-- Compare the delivered SMS body against the approved template.
-- Check whether your template was edited or expired in the operator portal recently.
-- Test with a number on a different operator to isolate the issue.
+### 2. The message does not match the registered template
 
+Schedule I, item 6(1)(a) allows commercial communication "only using registered content template(s)", and item 4(3)(e) has the registrar generate a "one-way hash for fixed portion of content of template" so that the fixed and variable parts of an actual message can be checked. The fixed part therefore has to arrive exactly as registered.
 
+The failure wording is `TEMPLATE_NOT_MATCHED` (633), "Template not matched for given Template ID". Around it sit `TEMPLATE_NOT_FOUND` (630), `TEMPLATE_INACTIVE` (631), `HEADER_NOT_REGISTERED_FOR_TEMPLATE` (634) and `INVALID_TEMPLATE_ID` (637), "Received wrong Template id format or no Template id tag." Vendors rename it: `4129 EC_TEMPLATE_NOT_MATCHED` at Infobip (`support.infobip.com/why-am-i-getting-error-code-4129-ec-template-not-matched`), "Template not matched on DLT" at MSG91, and `21901: DltTemplateId is invalid` at Twilio for a bad template ID in the request (`twilio.com/docs/api/errors/21901`). All were read on 24 December 2026.
 
-See our 
-        [OTP delivery rates article](/blog/otp-delivery-rates-india) 
-        for the broader troubleshooting flow.
+**Confirm.** Run the rendered message against the registered template before you blame the operator. The script below is a pre-check of ours, not the operators' algorithm: it treats the fixed text as exact and case-sensitive and allows up to thirty characters per variable. The template in it is made-up sample text.
 
+```javascript
+// Usage: node check-template.mjs
+const registered = "Your OTP is {#var#}. Do not share this code with anyone.";
+const rendered = [
+  "Your OTP is 482913. Do not share this code with anyone.",
+  "Your OTP is 482913. Do not share this code with anyone",
+  "Your otp is 482913. Do not share this code with anyone.",
+];
 
-## How a DLT-Free Route Avoids This
+const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const fixedParts = registered.split(/\{#\w+#\}/).map(escapeRegex);
+const pattern = new RegExp("^" + fixedParts.join("(.{1,30})") + "$", "s");
 
-StartMessaging's standard route runs through pre-approved
-        templates and headers we maintain on every operator. You don't
-        get scrubbed because there's nothing in your message body that
-        differs from the registered template. See 
-        [DLT-free OTP](/dlt-free-otp) for the architectural
-        details.
+for (const message of rendered) {
+  const match = message.match(pattern);
+  console.log(match ? `MATCH  variables=${JSON.stringify(match.slice(1))}` : `NO MATCH  ${JSON.stringify(message)}`);
+}
+```
 
+Run on Node 26, it prints one line per message: the second is missing its final full stop and the third has a lower-case "otp".
 
-## FAQ
+```
+MATCH  variables=["482913"]
+NO MATCH  "Your OTP is 482913. Do not share this code with anyone"
+NO MATCH  "Your otp is 482913. Do not share this code with anyone."
+```
 
-Read our 
-        [DLT template variable rules](/blog/dlt-template-variables-rules-india) 
-        to keep your templates scrub-clean.
+Those are the differences AWS lists for Indian routes (`docs.aws.amazon.com/sms-voice/latest/userguide/registrations-sms-senderid-india-template-issues.html`, read on 24 December 2026): content that does not match exactly, a variable value over 30 characters, case, and look-alike characters such as curly quotes pasted from a word processor.
 
+**Fix.** Change your code to render the registered text, or register the wording you need as a new template. Vi's FAQ says "Once the template is registered, only the variable part of template can be changed", so new wording means a new template and a new ID. For code 634, send the template with the header it was registered under: Schedule I, item 4(3)(l) has operators ensure that one content template is not linked with more than one header. Rejections at registration are a different problem, covered in [DLT template rejected](/blog/dlt-template-rejected-fix).
+
+### 3. A variable breaks its tag, its length or the whitelist
+
+Variables are checked as well as the fixed text. Schedule I works to a limit of thirty characters for a variable (item 4(3)(k)), and [TRAI's Direction of 18 November 2025](https://www.trai.gov.in/sites/default/files/2025-11/Directions_18112025_0.PDF) orders that each variable field "be pre-tagged with descriptive labels specifying the content type, purpose, and validation criteria". Its Annexure-I lists six tags.
+
+| Tag | Holds | Validation rule in Annexure-I |
+|---|---|---|
+| `#number#` or `#numeric#` | Numeric values | "Must be digits only", with no alphabets or special characters |
+| `#url#` | A web link | Validated against a registered CTA: static, dynamic or short URL |
+| `#urlott#` | An app or OTT link | Validated against a registered CTA under OTT or APK |
+| `#cbn#` | A call-back number | Validated against CTAs registered as a mobile, landline or toll-free number |
+| `#email#` | An email address | "Must be valid email regex" |
+| `#alphanumeric#` | Mixed values such as ticket or booking IDs | Letters and numbers allowed; a bare "Special chars" line that does not say allowed or barred; "Not more than 40 Characters will be allowed in scrubbing" |
+
+The Direction gives intervals, not calendar dates. Tagged fields are validated against whitelisted links and numbers within thirty days of issue, new templates are registered only with tags from ten days after issue, and existing templates are retagged within sixty days of the start of tag scrubbing. For those sixty days messages "may be processed in a logger mode", in which they "shall continue to be delivered after generating the relevant fault messages"; after that, a message failing tag validation "shall be rejected outright and not delivered". We found no operator notice giving the date rejection began.
+
+The failure wording is thinner here. BSNL's 2020 sheet predates tagging and has one variable code, `TEMPLATE_VARIABLE_EXCEEDED_MAX_LENGTH` (635), "Variable length exceeded the max configured length". No operator document we found publishes a code for a tag failure. MSG91's list has names for the link checks: "CTA not Whitelisted on DLT", "URL not found on DLT under CTA", "Callback Number not Whitelisted on DLT under CTA" and "Email not Whitelisted on DLT under CTA". Vi's FAQ states the rule for links: "Any SMS containing non whitelisted URLs, APKs, or OTT links will be blocked by telecom operators starting October 1, 2024."
+
+**Confirm.** Open the template on the portal and note each variable's tag. Test the value you sent against the tag's rule: digits only in a numeric field, at most 40 characters in an alphanumeric one, and a link whose domain you have whitelisted as a CTA. A numeric OTP fits the numeric tag when the value is digits alone, with no spaces or hyphens.
+
+**Fix.** Retag the template or register a new one, whitelist the link or number, or shorten the value in your code. Clause 8(f) of the Direction has operators tell senders about fault messages and the corrective action needed, so read the registered contact mailbox. The [template variable rules](/blog/dlt-template-variables-rules-india) post has examples.
+
+### 4. Consent is missing, lapsed or revoked
+
+Consent is checked for the messages that depend on it. Schedule I, item 6(2)(b) verifies the target number against the consent the recipient gave this sender on the consent register. Two kinds of message need that record: a promotional message to someone who has blocked the category, and the service message of regulation 2(bh)(ii), whose explicit consent is valid for seven days. The platform's wording is `CONSENT_FAILED` (660), "General error code for Consent"; MSG91 shows "DLT Consent Error".
+
+**Confirm.** Look up the consent record for that number against your header: Schedule II, item 8 has the ledger hold the header, the day and time, the validity period and the purpose. Check whether it has lapsed, or whether the customer revoked it, which the operator must act on within one business day.
+
+**Fix.** Record consent through the operator's consent process before you send, and do not resend to the failed number until the record exists. A plain order or account update is a service message that does "not require Explicit Consent" under 2(bh)(i); registered that way, it does not depend on a consent record. [DLT consent registration](/blog/dlt-consent-registration-india-sms) covers the process.
+
+### 5. The recipient's preference blocks the message
+
+Preference is the DND check, and in the regulation's text it can stop only promotional communication. Schedule I, items 6(2)(a), (c) and (d) compare the number with the recipient's category, time band and day preferences, and the notes in Schedule II keep transactional and service messages outside all three. The platform's wording is `PREFERENCE_NOT_MATCHED` (650), "Blocked in preferences with MSISDN as PK." MSG91 splits it into reasons such as "DND: Preference not Matched on DLT", "DND: Failed as Preferred Time is Blocked" and "DND: Failed as Preferred Day is Blocked".
+
+**Confirm.** Check the category the template is registered under. For a promotional template this code is the system working: the recipient blocked the sector, or the message went out in a band the recipient has not opened, and the default open bands run from 10:00 to 21:00. For an OTP or an order update the same code points at the category: the template is registered as promotional, or under a portal label that gets preference treatment: Vi's FAQ lists service messages sent on explicit consent as subject to preference.
+
+**Fix.** Do not retry a promotional message to that number. Send inside the window, or record explicit consent, which overrides the category preference. For a template in the wrong category, register a service or transactional one with no offer text in it. [How DND scrubbing works](/blog/dnd-ncpr-scrubbing-transactional-sms-india) has every preference code and the clause behind it.
+
+## How do you tell it is fixed?
+
+It is fixed when a fresh message reaches a handset on each operator and its delivery report carries no DLT reason. Check in this order.
+
+1. Send one message to a number you hold on each of Jio, Airtel, Vi and BSNL. The sheet's descriptions carry an example, `{VI:I}`, that reads as a status held per operator, so one clean delivery may not clear the others.
+2. Read the delivery report for each message. The status should be delivered; an accepted request is not evidence.
+3. Read the SMS on the handset: the text should equal the registered template and the sender line should show your header.
+4. Watch the failure reasons by code through a day of normal traffic. The code you fixed should be gone, and a fix can expose the next check: a message that stopped at the header may never have been compared with its template.
+
+## How do you stop it recurring?
+
+Keep the registration and the code that renders it in one place and test them together, so a change to either shows up before a message is sent.
+
+1. Store every registered template with its ID, header and category in the repository, beside the code that renders it, and run the match check in CI.
+2. Keep the entity, header and template IDs in configuration, so a re-registration needs no release.
+3. Tag every variable when you register a template, and whitelist links and call-back numbers before a release uses them.
+4. Put the upkeep on a calendar: self-certification every year, and at least one message on each header and template inside ninety days, since Schedule I has operators deactivate unused ones (items 4(1) and 4(3)(i)).
+5. Alert on DLT failure reasons by code and by operator, not only on an overall delivery figure.
+6. Keep offers out of service and transactional templates. Under a Third Amendment proviso that starts ninety days after Gazette publication (about 17 December 2026 counted from the notification date, possibly later), regulation 25(4)(d)(ii) has a template blacklisted when a complaint arose from "registration of content template in wrong category", and five in ninety days suspend the sender's services.
+
+If you are still registering, [what DLT registration is](/blog/what-is-dlt-registration-india) explains the entity, header and template steps these checks rely on.
+
+## What changes on a provider's registered header?
+
+On a provider's registered header, the header, the template, the tags and the scrubbing results belong to the provider, because the provider is the registered sender. Through the StartMessaging OTP API an OTP goes out as one approved message on our registered header: `Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.` You send a phone number and, if you want, your own 4 to 6 digit code. You cannot change the text or the sender name, so you have no template to keep in step with your code, no portal to maintain and no scrubbing reports to read.
+
+What you still check is delivery. `GET /messages/:id` reports the message's status, ending in `delivered` or `failed` with a `failureReason`; the SMS API has no delivery webhooks, so poll it. An OTP costs ₹0.25, charged when the operator confirms delivery, and a failed message is not charged. A one-time KYC is needed before live sending.
+
+The API sends OTPs only. Our terms of use say other SMS types, and sending on your own DLT header and templates, are available on request, and on that route this runbook applies to you in full. When the delivery report shows no DLT reason at all, [OTP not received](/blog/otp-not-received-india) covers the handset and network causes.
+
+## Frequently Asked Questions
+
+**Q: What is TRAI message scrubbing?**
+
+A: It is the pre-delivery check that operators run on the DLT platform under TRAI's TCCCPR regulations. Each commercial SMS is checked for a registered header, a matching content template and valid variables, and the target number is compared with the consent and preference registers. A message that fails is not delivered.
+
+**Q: Why does my SMS show sent but not delivered in India?**
+
+A: "Sent" means your provider accepted the request or handed it on; the DLT check happens after that. If the delivery report shows a code such as `TEMPLATE_NOT_MATCHED` or `HEADER_INACTIVE`, the message was scrubbed. If it shows no DLT reason, look at handset and network causes instead.
+
+**Q: What does DLT error code 633 TEMPLATE_NOT_MATCHED mean?**
+
+A: BSNL's DLT error sheet describes it as "Template not matched for given Template ID": the text you sent differs from the template registered under the ID in your request. Compare the rendered message with the registered template character by character, including case, punctuation and quote marks, then resend.
+
+**Q: Are variable tags mandatory in DLT templates?**
+
+A: Yes, under TRAI's Direction of 18 November 2025. Each variable is tagged as numeric, alphanumeric, URL, app link, call-back number or email, and new templates are registered only with tags. After a sixty-day logging period from the start of tag scrubbing, a message that fails tag validation is "rejected outright and not delivered".
+
+**Q: Can DLT scrubbing block an OTP?**
+
+A: Yes, on the header, template and variable checks, which apply to every category. The preference check should not: a DND preference stops promotional communication only. If an OTP comes back with a preference code, check the category its template is registered under.
+
+---
+
+Stop debugging and write to your provider when the code is `SCRUBBING_FAILED` or a timeout, or when a header or template code persists although the portal shows both active and your text passes the match check: send the message ID, the template ID, the time and the code. If login codes are all you send, the shorter path is a header that is already registered: [create an account](https://app.startmessaging.com/register) and finish the one-time KYC.

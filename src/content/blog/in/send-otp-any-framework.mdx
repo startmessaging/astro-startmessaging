@@ -1,0 +1,1381 @@
+---
+title: "Send OTP on Cloudflare Workers, Lambda, Swift and WordPress"
+description: "One OTP login handler for Cloudflare Workers, Bun, Deno, Hono, Vercel, AWS Lambda and Cloud Run, plus tested Swift, Electron, WordPress and Rust samples."
+publishedAt: "2026-12-25"
+updatedAt: "2026-12-25"
+category: tutorials
+country: "in"
+author: "StartMessaging Team"
+keywords:
+  - "serverless otp login"
+  - "send otp cloudflare workers"
+  - "send otp aws lambda"
+  - "bun deno hono otp"
+  - "swift otp login"
+  - "wordpress otp login"
+  - "shopify otp verification"
+  - "codeigniter 4 otp"
+  - "rust axum otp"
+relatedSlugs:
+  - "send-otp-nodejs"
+  - "send-otp-react-native-expo"
+  - "send-otp-php-laravel"
+  - "otp-rate-limiting-guide"
+featured: false
+summary: "The same two routes, start and verify, can serve an OTP login on every JavaScript platform, because a short-lived signed ticket replaces the database row. You get that file, a small entry for each platform, clients for apps that must not hold the API key, and separate samples for WordPress, Shopify, CodeIgniter and Rust."
+---
+
+A serverless OTP login needs no database for the waiting step. One route sends the code and gives the browser a signed ticket that lives as long as the code does. A second route takes the ticket and the typed code, asks the API, and signs in the number that the API returns.
+
+This page writes that once, using only web standards, and runs it on Cloudflare Workers, Bun, Deno, Hono, Vercel, AWS Lambda and Google Cloud Run. Then come apps that cannot hold a key (Swift, Ionic, Electron), and WordPress, Shopify, CodeIgniter 4 and Rust, which have their own way in. They all use the [StartMessaging OTP API](/otp-api). For a plain Node.js server, the [Node.js tutorial](/blog/send-otp-nodejs) is the better start.
+
+## One OTP handler for every JavaScript runtime
+
+You need two secrets on the server: an API key from a [StartMessaging account](https://app.startmessaging.com/register) with KYC finished, and `OTP_SECRET`, the output of `openssl rand -hex 32`. The price is ₹0.25 per delivered OTP. The only thing added is Razorpay's gateway fee when you top up: 2% plus GST on that fee.
+
+Save this as `otp.js`. It imports nothing, so it does not care where it runs:
+
+```javascript
+// otp.js: OTP login on Request, Response, fetch and Web Crypto. No imports.
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const WEEK = 7 * 86_400;
+const USER_CAN_FIX = {
+  OTP_INVALID: 400,
+  OTP_ATTEMPTS_EXCEEDED: 400,
+  OTP_EXPIRED: 410,
+  OTP_ALREADY_VERIFIED: 409,
+};
+
+const bytes = (text) => new TextEncoder().encode(text);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const json = (status, body, headers) =>
+  Response.json(body, { status, headers: { 'Cache-Control': 'no-store', ...headers } });
+
+class OtpError extends Error {
+  constructor(code, status, attemptsLeft) {
+    super(`${code} (HTTP ${status ?? 'none'})`);
+    Object.assign(this, { code, status, attemptsLeft });
+  }
+}
+
+/**
+ * apiKey: your StartMessaging key. secret: 32 or more random characters, for signing.
+ * allow(kind, key): your counter. Resolves to false when `key` was used too often.
+ */
+export function createOtp({ apiKey, secret, allow, baseUrl = 'https://api.startmessaging.com' }) {
+  if (!apiKey || !(secret?.length >= 32) || !allow) {
+    throw new Error('createOtp needs apiKey, allow, and a secret of 32 characters or more');
+  }
+
+  // Signed tokens. `kind` is signed too, so a ticket can never pass as a session.
+  const hmacKey = () =>
+    crypto.subtle.importKey('raw', bytes(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+
+  async function seal(kind, data) {
+    const payload = btoa(JSON.stringify(data));
+    const mac = await crypto.subtle.sign('HMAC', await hmacKey(), bytes(`${kind}.${payload}`));
+    return `${payload}.${btoa(String.fromCharCode(...new Uint8Array(mac)))}`;
+  }
+
+  async function open(kind, token) {
+    try {
+      const [payload, mac] = String(token).split('.');
+      const given = Uint8Array.from(atob(mac), (char) => char.charCodeAt(0));
+      // verify() compares in constant time. Never compare signatures with ===.
+      const ok = await crypto.subtle.verify('HMAC', await hmacKey(), given, bytes(`${kind}.${payload}`));
+      const data = ok && JSON.parse(atob(payload));
+      return data && data.exp > Date.now() ? data : null;
+    } catch {
+      return null; // not one of our tokens
+    }
+  }
+
+  async function call(path, body, headers) {
+    let res, reply;
+    try {
+      res = await fetch(baseUrl + path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Key': apiKey, ...headers },
+        body: JSON.stringify(body),
+        redirect: 'manual', // never carry the key to another host
+        signal: AbortSignal.timeout(10_000),
+      });
+      reply = await res.json();
+    } catch {
+      throw new OtpError('NO_ANSWER', res?.status);
+    }
+    if (res.ok && reply.data) return { ...reply.data, replayed: res.headers.has('Idempotent-Replayed') };
+    throw new OtpError(reply.error?.code ?? 'NO_ANSWER', res.status, reply.error?.details?.attemptsLeft);
+  }
+
+  // One key per login attempt, so a repeat returns the first answer instead of a second SMS.
+  async function send(phoneNumber, attempt) {
+    let key = `${attempt}:${phoneNumber}`;
+    for (let tries = 1; ; tries++) {
+      try {
+        const sent = await call('/otp/send', { phoneNumber }, { 'X-Idempotency-Key': key });
+        if (!sent.replayed || Date.parse(sent.expiresAt) > Date.now()) return sent;
+        key = `${attempt}:${phoneNumber}:${sent.requestId}`; // a replay whose code has expired: ask for a new OTP
+      } catch (err) {
+        const again = err.status >= 500 || ['NO_ANSWER', 'IDEMPOTENCY_IN_PROGRESS'].includes(err.code);
+        if (!again || tries >= 3) throw err;
+        await sleep(tries * 1000);
+      }
+    }
+  }
+
+  async function start({ phone, attempt }, ip) {
+    // The + stays: without it, +65 8123 4567 would pass as an Indian number.
+    const typed = String(phone ?? '').replace(/[\s().-]/g, '');
+    const match = /^(?:\+91|91|0)?([6-9]\d{9})$/.exec(typed);
+    if (!match) return json(400, { error: 'INVALID_PHONE' });
+    if (!UUID.test(attempt)) return json(400, { error: 'INVALID_ATTEMPT' });
+    const number = `+91${match[1]}`;
+    // Number and address together. By number alone, a stranger could lock its owner out.
+    if (!(await allow('NUMBER', `${number} ${ip}`))) return json(429, { error: 'TOO_MANY_REQUESTS' });
+
+    const { requestId, expiresAt } = await send(number, attempt);
+    return json(200, { ticket: await seal('ticket', { requestId, exp: Date.parse(expiresAt) }), expiresAt });
+  }
+
+  async function verify({ ticket, code, app }) {
+    const otpCode = String(code ?? '').trim();
+    if (!/^\d{6}$/.test(otpCode)) return json(400, { error: 'INVALID_CODE_FORMAT' }); // costs no try
+    const pending = await open('ticket', ticket);
+    if (!pending) return json(410, { error: 'OTP_EXPIRED' });
+
+    // The API counts the tries. The number comes from its answer, never from this request.
+    const { phoneNumber } = await call('/otp/verify', { requestId: pending.requestId, otpCode });
+    const session = await seal('session', {
+      id: crypto.randomUUID(),
+      phone: phoneNumber,
+      exp: Date.now() + WEEK * 1000,
+    });
+    if (app === true) return json(200, { phone: phoneNumber, session }); // an app keeps it itself
+    const cookie = `__Host-session=${session}; Path=/; Max-Age=${WEEK}; HttpOnly; Secure; SameSite=Lax`;
+    return json(200, { phone: phoneNumber }, { 'Set-Cookie': cookie });
+  }
+
+  return {
+    /** Answers POST …/otp/start and POST …/otp/verify. `ip` comes from the platform. */
+    async handle(request, ip) {
+      const { pathname } = new URL(request.url);
+      const route = pathname.endsWith('/otp/start') ? start : pathname.endsWith('/otp/verify') ? verify : null;
+      if (!route) return json(404, { error: 'NOT_FOUND' });
+      if (request.method !== 'POST') return json(405, { error: 'USE_POST' });
+      // A form on another site cannot send this type, so it cannot text or sign in your visitor.
+      const type = request.headers.get('Content-Type') ?? '';
+      if (!/^application\/json\s*(;|$)/i.test(type)) return json(415, { error: 'USE_JSON' });
+      try {
+        if (!ip) throw new OtpError('NO_CLIENT_ADDRESS'); // or all visitors would share one counter
+        if (!(await allow('ADDRESS', ip))) return json(429, { error: 'TOO_MANY_REQUESTS' });
+        return await route((await request.json().catch(() => null)) ?? {}, ip);
+      } catch (err) {
+        if (Object.hasOwn(USER_CAN_FIX, err.code)) {
+          return json(USER_CAN_FIX[err.code], { error: err.code, attemptsLeft: err.attemptsLeft });
+        }
+        if (err.code === 'RATE_LIMIT_EXCEEDED' && err.status === 400) {
+          return json(429, { error: 'TOO_MANY_CODES' }); // 3 to this number in 5 minutes
+        }
+        console.error('OTP request failed:', err.message); // key, KYC, balance, network
+        return json(503, { error: 'TRY_AGAIN_LATER' });
+      }
+    },
+
+    /** For your other routes: { id, phone, exp }, or null. Also look `id` up in your logged-out list. */
+    readSession(request) {
+      const cookie = /(?:^|; )__Host-session=([^;]+)/.exec(request.headers.get('Cookie') ?? '')?.[1];
+      const bearer = /^Bearer (.+)$/.exec(request.headers.get('Authorization') ?? '')?.[1];
+      return open('session', cookie ?? bearer);
+    },
+  };
+}
+```
+
+Five decisions to know before you change anything:
+
+- **The ticket replaces a database row.** It holds the request id and an expiry time, signed with HMAC-SHA-256. The user can read it but not change it, and Web Crypto's `verify` compares signatures in constant time.
+- **One login attempt is one SMS.** The page makes an `attempt` id, and it becomes the [idempotency key](/docs/sms/send-sms). A double tap, a reload or a lost answer repeats the same key, so the API returns the first result.
+- **The number comes from the API.** A phone number in the verify request is ignored.
+- **Only JSON is accepted.** A page on another site can send that type only if your handler agrees when the browser asks, and it never does. So it cannot send texts through your visitors or sign them in to someone else's account.
+- **A send can take 33 seconds** in the worst case: three tries of 10 seconds and two pauses. Your platform's time limit must be longer.
+
+One gap stays. If the code was right but the answer got lost, the second try gets `OTP_ALREADY_VERIFIED`, and the user has to ask for a new code.
+
+### The page that calls it
+
+This file ignores a second tap while a call is running, and it keeps the attempt id until a send has worked:
+
+```javascript
+// login.js: for a web page and for an Ionic app. It holds no key.
+export function createLogin({ baseUrl = '', app = false } = {}) {
+  let busy = false;
+
+  // One call at a time, so a second tap does nothing and returns null.
+  async function post(path, body) {
+    if (busy) return null;
+    busy = true;
+    try {
+      const response = await fetch(baseUrl + path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const reply = await response.json();
+      return response.ok || reply.error ? reply : { error: 'NO_ANSWER' };
+    } catch {
+      return { error: 'NO_ANSWER' };
+    } finally {
+      busy = false;
+    }
+  }
+
+  return {
+    async sendCode(phone) {
+      // sessionStorage survives a reload, so a send that was cut off is repeated under its own id.
+      const attempt = sessionStorage.getItem('otp-attempt') ?? crypto.randomUUID();
+      sessionStorage.setItem('otp-attempt', attempt);
+      const reply = await post('/otp/start', { phone, attempt });
+      if (reply?.expiresAt) {
+        sessionStorage.setItem('otp-ticket', reply.ticket ?? ''); // CodeIgniter keeps its own
+        sessionStorage.setItem('otp-until', reply.expiresAt);
+        sessionStorage.removeItem('otp-attempt'); // the next code is a new OTP
+      }
+      return reply;
+    },
+    async checkCode(code) {
+      const reply = await post('/otp/verify', { ticket: sessionStorage.getItem('otp-ticket'), code, app });
+      if (reply && !reply.error) sessionStorage.removeItem('otp-until');
+      return reply;
+    },
+    /** Is a code on its way? Then a page that was reloaded can go straight to the code field. */
+    waiting: () => Date.parse(sessionStorage.getItem('otp-until')) > Date.now(),
+  };
+}
+```
+
+Every platform below can use this one form:
+
+```html
+<form id="otp-login" data-base="">
+  <input name="phone" type="tel" autocomplete="tel" placeholder="Mobile number">
+  <input name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code" hidden>
+  <button>Continue</button>
+  <button name="again" type="button" hidden>Send again</button>
+  <p role="status"></p>
+</form>
+<script type="module" src="/form.js"></script>
+```
+
+Its script takes a pasted SMS as well as a typed code, and it survives a reload:
+
+```javascript
+// form.js: works with the form above on every platform
+import { createLogin } from './login.js';
+
+const form = document.getElementById('otp-login');
+const { phone, code, again } = form.elements;
+const status = form.querySelector('[role=status]');
+const login = createLogin({ baseUrl: form.dataset.base });
+let timer;
+
+async function step(call, done) {
+  phone.readOnly = true; // the number must not change under a call
+  const reply = await call;
+  if (!reply) return; // a second tap: the first one is still running
+  phone.readOnly = false;
+  status.textContent = reply.error ?? ''; // turn each code into a sentence for your users
+  if (!reply.error) done(reply);
+}
+
+function showCode(show) {
+  code.hidden = !show;
+  code.value = '';
+  again.hidden = true;
+  clearTimeout(timer);
+  if (!show) return;
+  code.focus();
+  timer = setTimeout(() => (again.hidden = false), 30_000);
+}
+
+const send = () => step(login.sendCode(phone.value), () => showCode(true));
+
+form.addEventListener('submit', (event) => {
+  event.preventDefault();
+  if (code.hidden) return send();
+  // People paste the whole SMS. Take its one run of exactly 6 digits.
+  const runs = code.value.match(/(?<!\d)\d{6}(?!\d)/g);
+  if (runs?.length !== 1) return (status.textContent = 'Type the 6 digits from the SMS.');
+  step(login.checkCode(runs[0]), () => location.reload()); // signed in
+});
+again.addEventListener('click', send);
+phone.addEventListener('input', () => showCode(false)); // another number needs its own code
+if (login.waiting()) showCode(true); // the page was reloaded while a code was out
+```
+
+`data-base` is whatever comes before `/otp` in the handler's address, and each section below gives its value. Serve the page from the same host as the handler, because a browser refuses these calls from another one. It needs `https://` or localhost, for `crypto.randomUUID`.
+
+### What has to live outside the function
+
+Two things need shared memory: the counters behind `allow` and a list of logged-out sessions. Copies of your function come and go, so a `Map` inside one forgets both. This file keeps them in Redis, for all but Workers:
+
+```javascript
+// setup.js: the handler and its memory in Redis. For every platform here except Workers.
+import { createClient } from 'redis';
+import { createOtp } from './otp.js';
+
+const { env } = process;
+const redis = await createClient({ url: env.REDIS_URL }).on('error', console.error).connect();
+const PER_HOUR = { ADDRESS: 100, NUMBER: 5 };
+
+async function allow(kind, key) {
+  const name = `otp:${kind}:${key}`;
+  const used = await redis.incr(name); // count first, then compare
+  await redis.expire(name, 3600, 'NX'); // every time, so a crash cannot leave a counter that never ends
+  return used <= PER_HOUR[kind];
+}
+
+export const otp = createOtp({
+  apiKey: env.STARTMESSAGING_API_KEY,
+  secret: env.OTP_SECRET,
+  baseUrl: env.STARTMESSAGING_BASE_URL, // unset in production; a local stub in tests
+  allow,
+});
+
+/** For your other routes: who is signed in, or null. */
+export async function currentUser(request) {
+  const session = await otp.readSession(request);
+  return session && !(await redis.exists(`out:${session.id}`)) ? session : null;
+}
+
+/** A signed session cannot be called back, so its id goes on a list until it would have expired. */
+export async function signOut(request) {
+  const session = await otp.readSession(request);
+  if (session) await redis.set(`out:${session.id}`, '1', { expiration: { type: 'PXAT', value: session.exp } });
+}
+```
+
+Both limits use the caller's address. A limit on the number alone would let a stranger use it up and lock the owner out. Indian mobile networks put many phones behind one address, so keep `ADDRESS` generous. A caller on IPv6 usually has a whole /64 block, so count only the first four groups there.
+
+The API adds its own limit of 3 OTPs to one number in 5 minutes, whoever asks. A stranger can therefore keep an owner waiting, up to 5 minutes at a time and more than once, but cannot use up the tries of a code the owner has already received. A bot check before `start` makes that harder: see the [rate limiting guide](/blog/otp-rate-limiting-guide).
+
+| Platform | Caller's address | Counters and logged-out list | Where the key goes |
+|---|---|---|---|
+| Cloudflare Workers | `CF-Connecting-IP` | Rate limiting binding for the counters; KV or a Durable Object for the list | `wrangler secret put` |
+| Bun, Deno | The server's own connection info | Redis | Environment |
+| Hono | `getConnInfo` for the runtime under it | Whatever that runtime offers | The same |
+| Vercel Functions | `X-Forwarded-For`, set by Vercel | Redis from the Marketplace | Project environment variables |
+| AWS Lambda | `requestContext.http.sourceIp` | ElastiCache, or DynamoDB with atomic adds | Secrets Manager or an environment variable |
+| Google Cloud Run | `X-Forwarded-For`, counted from the end | Memorystore | Secret Manager |
+
+## Run it on your platform
+
+Each section has the entry file and what goes wrong there. All except Workers use `setup.js` and need `npm install redis`, with `"type": "module"` in `package.json`.
+
+### Cloudflare Workers
+
+Workers get their settings per request, so the handler is made inside `fetch`. `/me` says who is signed in, and a `POST` to `/sign-out` ends the session:
+
+```javascript
+// worker.js
+import { createOtp } from './otp.js';
+
+export default {
+  async fetch(request, env) {
+    const otp = createOtp({
+      apiKey: env.STARTMESSAGING_API_KEY,
+      secret: env.OTP_SECRET,
+      baseUrl: env.STARTMESSAGING_BASE_URL,
+      allow: async (kind, key) => (await env[kind].limit({ key })).success,
+    });
+    const { pathname } = new URL(request.url);
+    if (pathname !== '/me' && pathname !== '/sign-out') {
+      return otp.handle(request, request.headers.get('CF-Connecting-IP'));
+    }
+
+    const session = await otp.readSession(request);
+    const user = session && !(await env.SIGNED_OUT.get(session.id)) ? session : null;
+    if (pathname === '/me') return Response.json({ phone: user?.phone ?? null });
+    if (request.method === 'POST' && user) {
+      await env.SIGNED_OUT.put(user.id, '1', { expiration: Math.ceil(user.exp / 1000) + 60 });
+    }
+    return new Response(null, { status: 204 });
+  },
+};
+```
+
+The limits, the logged-out list and the page are bindings in `wrangler.jsonc`:
+
+```json
+{
+  "name": "otp",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "./public" },
+  "kv_namespaces": [{ "binding": "SIGNED_OUT", "id": "<the id that wrangler prints>" }],
+  "secrets": { "required": ["STARTMESSAGING_API_KEY", "OTP_SECRET"] },
+  "vars": { "STARTMESSAGING_BASE_URL": "https://api.startmessaging.com" },
+  "ratelimits": [
+    { "name": "ADDRESS", "namespace_id": "1001", "simple": { "limit": 30, "period": 60 } },
+    { "name": "NUMBER", "namespace_id": "1002", "simple": { "limit": 3, "period": 60 } }
+  ]
+}
+```
+
+Set both secrets with `npx wrangler secret put`, and create the list with `npx wrangler kv namespace create SIGNED_OUT`. The form goes in `public/index.html`, next to both scripts, with `data-base` empty. Two things to know:
+
+- The binding [counts per Cloudflare location](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) and only over 10 or 60 seconds, and Cloudflare calls the limit approximate. For an exact limit, use a Durable Object. KV has no atomic add, so it cannot count. It does suit the logged-out list, although a sign-out can take a minute or more to reach other locations.
+- With `secrets.required` set, `wrangler dev` ignores any name in `.dev.vars` that the config does not mention. That sent two of our test calls, with a made-up key, to the live API, which answered `401`. So `STARTMESSAGING_BASE_URL` is listed under `vars`.
+
+### Bun
+
+Bun passes the server as the second argument, and it knows the caller's address:
+
+```javascript
+// bun.js, run with: bun bun.js
+import { otp } from './setup.js';
+
+Bun.serve({
+  port: process.env.PORT ?? 3000,
+  idleTimeout: 45, // seconds. The default, 10, is less than a repeated send can take
+  fetch: (request, server) => otp.handle(request, server.requestIP(request)?.address),
+});
+```
+
+Bun reads `.env` by itself. Its documentation gives connections 10 idle seconds by default, less than a repeated send can take, so the sample raises that. Behind a proxy, `requestIP` returns the proxy's address, so read the proxy's header instead. `data-base` stays empty.
+
+### Deno
+
+Deno's entry is two lines:
+
+```javascript
+// deno.js
+import { otp } from './setup.js';
+
+Deno.serve({ port: 8000 }, (request, info) => otp.handle(request, info.remoteAddr.hostname));
+```
+
+Run it with `deno run --allow-net --allow-env deno.js`, and leave `data-base` empty. Two notes:
+
+- Deno 2.9's `fetch` repeated a POST by itself when a reused connection dropped. The idempotency key keeps a send safe. A right code can come back as `OTP_ALREADY_VERIFIED`.
+- Deno announced on 9 October 2026 that it is [joining Cloudflare](https://deno.com/blog/cloudflare). The runtime gets one more year of fixes, and its documentation says Deno Deploy ends in April 2027. For a new project, take Workers.
+
+### Hono
+
+Hono hands the original request over as `c.req.raw`. This version runs on Bun, with `hono` and `@hono/bun` installed, and adds the two routes most apps need next:
+
+```javascript
+// hono.js, here on Bun
+import { Hono } from 'hono';
+import { getConnInfo } from '@hono/bun';
+import { currentUser, otp, signOut } from './setup.js';
+
+const app = new Hono();
+app.post('/auth/otp/*', (c) => otp.handle(c.req.raw, getConnInfo(c).remote.address));
+
+app.get('/me', async (c) => {
+  const user = await currentUser(c.req.raw);
+  return user ? c.json({ phone: user.phone }) : c.json({ error: 'SIGN_IN_FIRST' }, 401);
+});
+app.post('/auth/sign-out', async (c) => {
+  await signOut(c.req.raw);
+  return c.body(null, 204);
+});
+
+export default { port: process.env.PORT ?? 3000, idleTimeout: 45, fetch: app.fetch };
+```
+
+- The routes start with `/auth`, so the form needs `data-base="/auth"`.
+- `getConnInfo` comes from a package per runtime: `@hono/bun`, `@hono/cloudflare-workers`, `@hono/node-server/conninfo` and so on. On Workers, build the handler from `c.env`, as `worker.js` does.
+- Put no validator in front of these routes. Once a middleware has read the body, `c.req.raw` is empty, and every number comes back as `INVALID_PHONE`.
+
+### Vercel Functions
+
+One file serves both routes, because the last part of the address is a parameter:
+
+```javascript
+// api/otp/[step].js
+import { otp } from '../../setup.js';
+
+export default {
+  fetch: (request) => otp.handle(request, request.headers.get('X-Forwarded-For')),
+};
+```
+
+The form goes in `public/index.html` with `data-base="/api"`. Vercel overwrites `X-Forwarded-For`, so a caller cannot fake it. With another proxy in front of Vercel, the header holds that proxy's address and everyone shares one counter. Stay on the Node.js runtime: Vercel recommends it over Edge, and the `redis` package needs its sockets.
+
+### AWS Lambda
+
+A function URL sends an event, not a `Request`, so this adapter translates both ways:
+
+```javascript
+// lambda.mjs, with the handler set to lambda.handler
+import { otp } from './setup.js';
+
+export async function handler(event) {
+  const { domainName, http } = event.requestContext;
+  const request = new Request(`https://${domainName}${event.rawPath}`, {
+    method: http.method,
+    headers: { ...event.headers, Cookie: event.cookies?.join('; ') ?? '' }, // cookies arrive apart
+    body: event.body ? Buffer.from(event.body, event.isBase64Encoded ? 'base64' : 'utf8') : undefined,
+  });
+
+  const response = await otp.handle(request, http.sourceIp);
+  const { 'set-cookie': _, ...headers } = Object.fromEntries(response.headers);
+  return {
+    statusCode: response.status,
+    headers,
+    cookies: response.headers.getSetCookie(), // and have to leave apart
+    body: await response.text(),
+  };
+}
+```
+
+- Raise the timeout to 40 seconds. The default of 3 cuts off a slow send.
+- Cookies travel in their own `cookies` lists in both directions. With a `set-cookie` header instead, the login "works" but does not stick.
+- A public URL that answers `403` often lacks a permission: since October 2025 a [new function URL needs both](https://docs.aws.amazon.com/lambda/latest/dg/urls-auth.html) `lambda:InvokeFunctionUrl` and `lambda:InvokeFunction`.
+- For the form, put your page and the function URL behind one CloudFront domain, with `data-base` empty. `sourceIp` is then CloudFront's, so read the viewer's address from a header that CloudFront sets, and let nobody else call the function URL, or they can fake it.
+- ElastiCache puts the function in [your own VPC](https://docs.aws.amazon.com/lambda/latest/dg/configuration-vpc-internet.html), and from there it reaches our API only if that VPC has a way out, usually a NAT gateway.
+
+### Google Cloud Run
+
+Cloud Run wants a server on `$PORT`. `@hono/node-server`, installed next to `hono`, turns Node's requests into web ones:
+
+```javascript
+// server.js
+import { serve } from '@hono/node-server';
+import { otp } from './setup.js';
+
+// Count from the end: a caller can type the entries in front.
+const FROM_END = 1; // 2 behind an external Application Load Balancer
+const clientIp = (request) => request.headers.get('X-Forwarded-For')?.split(',').at(-FROM_END)?.trim();
+
+serve({
+  port: Number(process.env.PORT ?? 8080),
+  fetch: (request) => otp.handle(request, clientIp(request)),
+});
+```
+
+Set `"start": "node server.js"` in `package.json`, and attach the secrets with `--set-secrets`, pinned to a version number and not `latest`. `data-base` stays empty. Behind Google's external Application Load Balancer, the caller is second from the end of `X-Forwarded-For`. For the plain `run.app` address Google's pages did not tell us, so send a request with a made-up header, log what arrives, and set `FROM_END` to match.
+
+## Apps that cannot hold the key
+
+Anything inside an app can be read out of it, so a key in the app is a key for everyone. The app calls your handler with `app: true`, gets the session as JSON instead of a cookie, and sends it as `Authorization: Bearer`, which `readSession` accepts too. Give each client below the address up to `/otp`, such as `https://login.example.com/api` for the Vercel version.
+
+### React Native and Flutter
+
+Both need a server too, because only a server can count sends and decide who is signed in. The screens, storage and autofill are in the full tutorials: [React Native with Expo](/blog/send-otp-react-native-expo), [Flutter with Firebase](/blog/send-otp-flutter-firebase), and for native Android [Kotlin](/blog/send-otp-kotlin-android) or [Jetpack Compose](/blog/send-otp-jetpack-compose).
+
+### Swift on iOS
+
+One actor does the network work for both UI kits:
+
+```swift
+// OtpClient.swift: used by both SwiftUI and UIKit
+import Foundation
+
+struct Session: Decodable, Sendable {
+    let phone: String
+    let session: String // keep it in the Keychain, and send it as "Authorization: Bearer ..."
+}
+
+struct OtpError: Error, Decodable, Sendable {
+    let error: String
+    var attemptsLeft: Int?
+}
+
+actor OtpClient {
+    private struct Ticket: Decodable { let ticket: String }
+
+    private let server: URL
+    private var ticket = ""
+
+    init(server: URL) {
+        self.server = server
+    }
+
+    func sendCode(to phone: String) async throws {
+        // On disk, so a send that was cut off is repeated under its own id, even after a restart.
+        let store = UserDefaults.standard
+        let attempt = store.string(forKey: "otp-attempt") ?? UUID().uuidString
+        store.set(attempt, forKey: "otp-attempt")
+        let reply: Ticket = try await post("otp/start", ["phone": phone, "attempt": attempt])
+        ticket = reply.ticket
+        store.removeObject(forKey: "otp-attempt") // the next code is a new OTP
+    }
+
+    func check(_ code: String) async throws -> Session {
+        try await post("otp/verify", ["ticket": ticket, "code": code, "app": true])
+    }
+
+    private func post<Reply: Decodable>(_ path: String, _ body: [String: any Sendable]) async throws -> Reply {
+        var request = URLRequest(url: server.appending(path: path))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 40 // the server may need 33 seconds for its three tries
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw (try? JSONDecoder().decode(OtpError.self, from: data)) ?? OtpError(error: "NO_ANSWER")
+        }
+        return try JSONDecoder().decode(Reply.self, from: data)
+    }
+}
+```
+
+The attempt id is on disk, so closing the app during a send does not cost a second SMS. Save the `session` in the Keychain, not in `UserDefaults`.
+
+In UIKit, the content type is what makes iOS offer the code above the keyboard:
+
+```swift
+field.textContentType = .oneTimeCode
+field.keyboardType = .numberPad
+field.addAction(UIAction { [weak self] _ in self?.codeChanged() }, for: .editingChanged)
+```
+
+These lines go in `viewDidLoad`. In `codeChanged`, call `client.check(code)` once the field has 6 digits, behind a `busy` flag, or a second call can spend the code before the first has answered.
+
+### SwiftUI
+
+The same client, with a view in place of the controller:
+
+```swift
+// LoginView.swift
+import SwiftUI
+
+struct LoginView: View {
+    let client: OtpClient
+    let onSignedIn: (Session) -> Void
+
+    @State private var phone = ""
+    @State private var code = ""
+    @State private var codeSent = false
+    @State private var busy = false
+    @State private var message = ""
+
+    var body: some View {
+        Form {
+            if codeSent {
+                TextField("6-digit code", text: $code)
+                    .textContentType(.oneTimeCode) // iOS offers the code above the keyboard
+                    .keyboardType(.numberPad)
+                Button("Sign in") {
+                    run { onSignedIn(try await client.check(code)) }
+                }
+                Button("Change number or send again") {
+                    codeSent = false
+                    code = ""
+                }
+            } else {
+                TextField("Mobile number", text: $phone)
+                    .textContentType(.telephoneNumber)
+                    .keyboardType(.phonePad)
+                Button("Send code") {
+                    run {
+                        try await client.sendCode(to: phone)
+                        codeSent = true
+                    }
+                }
+            }
+            Text(message)
+        }
+        .disabled(busy)
+    }
+
+    private func run(_ work: @escaping () async throws -> Void) {
+        guard !busy else { return } // .disabled only takes effect at the next redraw
+        busy = true
+        message = ""
+        Task {
+            defer { busy = false }
+            do {
+                try await work()
+            } catch let problem as OtpError {
+                message = problem.error // turn each code into a sentence for your users
+            } catch {
+                message = "No connection. Try again."
+            }
+        }
+    }
+}
+```
+
+`.oneTimeCode` needs no entitlement and no change to the SMS. See [OTP autofill on Android and iOS](/blog/otp-autofill-android-ios-sms-retriever) for what each system can fill in.
+
+### Ionic and Capacitor
+
+Use `login.js` from above: `createLogin({ baseUrl: 'https://login.example.com', app: true })`. An Ionic app has its own origin, such as `capacitor://localhost`, so CORS stops a normal `fetch` to your server. Set `CapacitorHttp: { enabled: true }` under `plugins` in the Capacitor config to send it through native code. Keep the session in a plugin backed by the iOS Keychain and the Android Keystore; the system may clear `localStorage`.
+
+### Electron
+
+The window is a web page, so keep the session out of it. The main process makes the calls:
+
+```javascript
+// main.js: the main process talks to your server, the window never does
+const { randomUUID } = require('node:crypto');
+const { writeFile } = require('node:fs/promises');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { app, BrowserWindow, ipcMain, net, safeStorage } = require('electron');
+
+const SERVER = 'https://login.example.com'; // your server, which holds the API key
+const PAGE = path.join(__dirname, 'index.html');
+let attempt = null; // both live here, so reloading the window loses neither
+let ticket = null;
+let sent = null;
+let busy = false;
+
+async function post(step, body) {
+  const response = await net.fetch(SERVER + step, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  return response.json();
+}
+
+const steps = {
+  async start(phone) {
+    const number = String(phone).replace(/[\s().-]/g, '').replace(/^(\+91|91|0)(?=\d{10}$)/, '');
+    // The window was reloaded during a send and asks again: that code is already on its way.
+    if (sent?.number === number && Date.now() - sent.at < 30_000) return { expiresAt: sent.expiresAt };
+    attempt ??= randomUUID();
+    const reply = await post('/otp/start', { phone, attempt });
+    if (!reply.ticket) return reply;
+    ({ ticket } = reply);
+    attempt = null; // the next code is a new OTP
+    sent = { number, at: Date.now(), expiresAt: reply.expiresAt };
+    return { expiresAt: reply.expiresAt };
+  },
+  async verify(code) {
+    const reply = await post('/otp/verify', { ticket, code, app: true });
+    if (!reply.session) return reply;
+    sent = null;
+    const secret = await safeStorage.encryptStringAsync(reply.session);
+    await writeFile(path.join(app.getPath('userData'), 'session'), secret);
+    return { phone: reply.phone }; // the window never sees the session
+  },
+};
+
+for (const [step, run] of Object.entries(steps)) {
+  ipcMain.handle(`otp:${step}`, async (event, value) => {
+    if (event.senderFrame?.url !== pathToFileURL(PAGE).href) return { error: 'WRONG_PAGE' };
+    if (busy) return { error: 'BUSY' };
+    busy = true;
+    try {
+      return await run(value);
+    } catch {
+      return { error: 'NO_ANSWER' };
+    } finally {
+      busy = false;
+    }
+  });
+}
+
+app.whenReady().then(() => {
+  const window = new BrowserWindow({ webPreferences: { preload: path.join(__dirname, 'preload.js') } });
+  window.loadFile(PAGE);
+});
+```
+
+The preload script passes on two functions:
+
+```javascript
+// preload.js: the window gets two functions and nothing else
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('otp', {
+  start: (phone) => ipcRenderer.invoke('otp:start', phone),
+  verify: (code) => ipcRenderer.invoke('otp:verify', code),
+});
+```
+
+Use the async `safeStorage` calls: the sync ones go away in Electron 46. On Linux without a secret store, stored items are unprotected, so do not save the session there.
+
+## Platforms with their own way in
+
+WordPress, CodeIgniter and Rust get their own version of the two routes. One difference: after a lost answer and a wait of over 5 minutes, the first new press can bring back the expired code. "Send again" then works. Shopify can use the shared file, behind its own signature check.
+
+### WordPress
+
+WordPress has its own router and users, so this is a plugin. Put `define('STARTMESSAGING_API_KEY', 'sm_live_...');` in `wp-config.php`, save the file and activate it:
+
+```php
+<?php
+/**
+ * Plugin Name: OTP login
+ * Description: Sign in with a code sent by SMS. Save as wp-content/plugins/otp-login/otp-login.php
+ */
+
+defined('ABSPATH') || exit;
+
+add_action('rest_api_init', function () {
+    foreach (['start' => 'otp_login_start', 'verify' => 'otp_login_verify'] as $step => $callback) {
+        register_rest_route('login/v1', "/otp/$step", [
+            'methods' => 'POST',
+            'callback' => $callback,
+            'permission_callback' => 'otp_login_same_site', // nobody is signed in yet
+        ]);
+    }
+});
+
+/** WordPress lets every website call its REST API. A browser names the calling site in Origin. */
+function otp_login_same_site() {
+    $origin = get_http_origin(); // empty when the caller is not a browser
+    $home = preg_replace('#^(https?://[^/]+).*#', '$1', home_url());
+    return !$origin || $origin === $home || preg_replace('#^https?://#', '', $origin) === $_SERVER['HTTP_HOST'];
+}
+
+function otp_login_refuse($status, $code, $attempts_left = null) {
+    return new WP_REST_Response(['error' => $code, 'attemptsLeft' => $attempts_left], $status);
+}
+
+/** Returns the API's data, or a WP_REST_Response to send back. */
+function otp_login_call($path, $body, $tries = 1) {
+    $base = defined('STARTMESSAGING_BASE_URL') ? STARTMESSAGING_BASE_URL : 'https://api.startmessaging.com';
+    for ($try = 1; ; $try++) {
+        $response = wp_remote_post($base . $path, [
+            'headers' => ['Content-Type' => 'application/json', 'X-API-Key' => STARTMESSAGING_API_KEY],
+            'body' => wp_json_encode($body),
+            'timeout' => 10, // WordPress gives up after 5 seconds by default
+            'redirection' => 0,
+        ]);
+        $status = (int) wp_remote_retrieve_response_code($response); // 0 when no answer arrived
+        $reply = json_decode(wp_remote_retrieve_body($response), true);
+        if (isset($reply['data'])) return $reply['data'];
+
+        $code = $reply['error']['code'] ?? 'NO_ANSWER';
+        $again = $status >= 500 || in_array($code, ['NO_ANSWER', 'IDEMPOTENCY_IN_PROGRESS'], true);
+        if (!$again || $try >= $tries) break;
+        sleep($try);
+    }
+
+    $user_can_fix = ['OTP_INVALID' => 400, 'OTP_ATTEMPTS_EXCEEDED' => 400, 'OTP_EXPIRED' => 410, 'OTP_ALREADY_VERIFIED' => 409];
+    if (isset($user_can_fix[$code])) {
+        return otp_login_refuse($user_can_fix[$code], $code, $reply['error']['details']['attemptsLeft'] ?? null);
+    }
+    if ($code === 'RATE_LIMIT_EXCEEDED' && $status === 400) return otp_login_refuse(429, 'TOO_MANY_CODES');
+    error_log("OTP request failed: $code (HTTP $status)"); // key, KYC, balance, network
+    return otp_login_refuse(503, 'TRY_AGAIN_LATER');
+}
+
+function otp_login_sign($payload) {
+    return hash_hmac('sha256', "otp-ticket.$payload", wp_salt('auth'));
+}
+
+function otp_login_start(WP_REST_Request $request) {
+    $body = (array) $request->get_json_params();
+    $typed = is_scalar($body['phone'] ?? null) ? preg_replace('/[\s().-]/', '', (string) $body['phone']) : '';
+    $attempt = is_string($body['attempt'] ?? null) ? strtolower($body['attempt']) : '';
+    // The + stays: without it, +65 8123 4567 would pass as an Indian number.
+    if (!preg_match('/^(?:\+91|91|0)?([6-9]\d{9})$/D', $typed, $match) || !wp_is_uuid($attempt)) {
+        return otp_login_refuse(400, 'INVALID_PHONE');
+    }
+
+    // The same key on every try, so a lost answer cannot become a second SMS.
+    $phone = "+91$match[1]";
+    $sent = otp_login_call('/otp/send', ['phoneNumber' => $phone, 'idempotencyKey' => "$attempt:$phone"], 3);
+    if ($sent instanceof WP_REST_Response) return $sent;
+
+    $payload = base64_encode(wp_json_encode(['id' => $sent['requestId'], 'exp' => strtotime($sent['expiresAt'])]));
+    return ['ticket' => "$payload." . otp_login_sign($payload), 'expiresAt' => $sent['expiresAt']];
+}
+
+function otp_login_verify(WP_REST_Request $request) {
+    $body = (array) $request->get_json_params();
+    $code = is_string($body['code'] ?? null) ? $body['code'] : '';
+    if (!preg_match('/^\d{6}$/D', $code)) return otp_login_refuse(400, 'INVALID_CODE_FORMAT'); // costs no try
+
+    [$payload, $signature] = array_pad(explode('.', is_string($body['ticket'] ?? null) ? $body['ticket'] : ''), 2, '');
+    $signed = hash_equals(otp_login_sign($payload), $signature); // constant time
+    $ticket = $signed ? json_decode(base64_decode($payload), true) : null;
+    if (!$ticket || $ticket['exp'] < time()) return otp_login_refuse(410, 'OTP_EXPIRED');
+
+    $proven = otp_login_call('/otp/verify', ['requestId' => $ticket['id'], 'otpCode' => $code]);
+    if ($proven instanceof WP_REST_Response) return $proven;
+    $phone = $proven['phoneNumber']; // the number the API proved, never one from the request
+
+    $user = get_users(['meta_key' => 'otp_login_phone', 'meta_value' => $phone, 'number' => 1])[0] ?? null;
+    if (!$user && get_option('users_can_register')) {
+        $id = wp_insert_user([
+            'user_login' => 'm' . wp_generate_password(16, false),
+            'user_pass' => wp_generate_password(32),
+            'role' => 'subscriber',
+        ]);
+        if (!is_wp_error($id)) {
+            update_user_meta($id, 'otp_login_phone', $phone);
+            $user = get_userdata($id);
+        }
+    }
+    if (!$user) return otp_login_refuse(403, 'NO_ACCOUNT');
+    // wp_set_auth_cookie() walks past two-factor plugins, so everybody else keeps the password login.
+    $held = array_keys(array_filter($user->caps)); // roles, and rights given to this user alone
+    if (!$held || array_diff($held, ['subscriber', 'customer']) || is_super_admin($user->ID)) {
+        return otp_login_refuse(403, 'USE_PASSWORD');
+    }
+
+    wp_set_auth_cookie($user->ID, true);
+    do_action('wp_login', $user->user_login, $user);
+    return ['phone' => $phone];
+}
+
+// [otp_login] on a page. login.js and form.js lie next to this file.
+add_shortcode('otp_login', function () {
+    if (is_user_logged_in()) return '';
+    wp_enqueue_script_module('otp-login', plugins_url('form.js', __FILE__));
+    $base = esc_attr(wp_make_link_relative(rest_url('login/v1')));
+    return '<form id="otp-login" data-base="' . $base . '">
+        <input name="phone" type="tel" autocomplete="tel" placeholder="Mobile number">
+        <input name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code" hidden>
+        <button>Continue</button>
+        <button name="again" type="button" hidden>Send again</button>
+        <p role="status"></p>
+    </form>';
+});
+```
+
+Save `login.js` and `form.js` next to the plugin file and put `[otp_login]` on a page. The shortcode fills in `data-base`. What it decides for you:
+
+- **Other websites are refused.** WordPress lets any site call its REST API, so the plugin compares the browser's `Origin` with your own address. A program outside a browser can send any `Origin`; only a limit stops that.
+- **Only subscribers and WooCommerce customers can sign in this way.** `wp_set_auth_cookie` skips two-factor plugins, so everybody else, even a user with no role, keeps the password login.
+- **New accounts** are made only if "Anyone can register" is on, always as subscribers.
+- **Existing customers** are found by the `otp_login_phone` user field. You fill it: add a step where a signed-in customer proves a number. Never match on WooCommerce's `billing_phone`, because anyone can type your number there.
+- **There is no limit per address.** Without an object cache, WordPress has no counter that is safe under parallel requests, so limit `/wp-json/login/` at your CDN or web server.
+
+### Shopify
+
+An SMS code cannot sign a shopper in to Shopify's own customer accounts unless you run your own identity provider, and that is for Shopify Plus only. So is a custom step inside checkout. Any store can check a mobile number on the storefront, through an app proxy:
+
+```javascript
+// app/routes/proxy.otp.$step.jsx
+import { authenticate } from '../shopify.server';
+import { otp } from '../otp/setup.js';
+
+export async function action({ request }) {
+  await authenticate.public.appProxy(request); // answers 400 unless Shopify signed the address
+  return otp.handle(request, request.headers.get('X-Forwarded-For'));
+}
+```
+
+The settings below come from [Shopify's documentation](https://shopify.dev/docs/apps/build/online-store/app-proxies). We ran the route, but not on a store:
+
+```toml
+# shopify.app.toml: /apps/phone/otp/start on the store reaches /proxy/otp/start in your app
+[access_scopes]
+scopes = "write_app_proxy" # next to the scopes you already have
+
+[app_proxy]
+url = "/proxy"
+prefix = "apps"
+subpath = "phone" # not admin, services, password or login: Shopify keeps those
+
+[network_access]
+allowed_sources = [] # required since 8 December 2026; list a server here if your scripts call one
+```
+
+- **Cookies do not work.** The proxy strips `Cookie` and `Set-Cookie`; the signed ticket gets through. Set `data-base="/apps/phone"`, pass `app: true` to `createLogin` in `form.js`, and use `reply.session` there instead of reloading.
+- **Never trust a phone number that the page sends later.** Send the `session` in the request body, put it in a new `Request` as `Authorization: Bearer`, and mark the order or customer only if `currentUser` from `setup.js` accepts it.
+- **Check what your host does to `X-Forwarded-For`.** Vercel, for one, overwrites Shopify's value, and then all shoppers share one counter.
+
+For cash on delivery, see [COD OTP verification](/blog/cash-on-delivery-otp-verification-india-ecommerce-cod-fraud).
+
+### CodeIgniter 4
+
+The request id stays in the server's session, so no ticket is needed:
+
+```php
+<?php
+
+// app/Controllers/Otp.php
+
+namespace App\Controllers;
+
+use CodeIgniter\HTTP\Exceptions\HTTPException;
+use CodeIgniter\HTTP\ResponseInterface;
+
+class Otp extends BaseController
+{
+    private const UUID = '/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/Di';
+
+    public function start(): ResponseInterface
+    {
+        // The + stays: without it, +65 8123 4567 would pass as an Indian number.
+        $typed = preg_replace('/[\s().-]/', '', $this->field('phone'));
+        $attempt = $this->field('attempt');
+        if (! preg_match('/^(?:\+91|91|0)?([6-9]\d{9})$/D', $typed, $match) || ! preg_match(self::UUID, $attempt)) {
+            return $this->refuse(400, 'INVALID_PHONE');
+        }
+        $phone = '+91' . $match[1];
+
+        try {
+            if (! $this->allowed($phone)) {
+                return $this->refuse(429, 'TOO_MANY_REQUESTS');
+            }
+        } catch (\Throwable $e) {
+            log_message('error', "OTP limit failed: {$e->getMessage()}"); // cannot count, so do not send
+
+            return $this->refuse(503, 'TRY_AGAIN_LATER');
+        }
+
+        // The same key on every try, so a lost answer cannot become a second SMS.
+        $body = ['phoneNumber' => $phone, 'idempotencyKey' => "{$attempt}:{$phone}"];
+        [$status, $reply] = $this->call('/otp/send', $body);
+        for ($try = 1; $try < 3 && $this->worthRepeating($status, $reply); $try++) {
+            sleep($try);
+            [$status, $reply] = $this->call('/otp/send', $body);
+        }
+        if (! isset($reply['data'])) {
+            return $this->explain($status, $reply);
+        }
+
+        session()->set('otp', $reply['data']['requestId']);
+
+        return $this->response->setJSON(['expiresAt' => $reply['data']['expiresAt']]);
+    }
+
+    public function verify(): ResponseInterface
+    {
+        $code = $this->field('code');
+        if (! preg_match('/^\d{6}$/D', $code)) {
+            return $this->refuse(400, 'INVALID_CODE_FORMAT'); // costs no try
+        }
+        if (! session('otp')) {
+            return $this->refuse(410, 'OTP_EXPIRED');
+        }
+
+        [$status, $reply] = $this->call('/otp/verify', ['requestId' => session('otp'), 'otpCode' => $code]);
+        if (! isset($reply['data'])) {
+            return $this->explain($status, $reply);
+        }
+
+        session()->regenerate(true); // a new session id for the signed-in visitor
+        session()->remove('otp');
+        session()->set('phone', $reply['data']['phoneNumber']); // the number the API proved
+
+        return $this->response->setJSON(['phone' => session('phone')]);
+    }
+
+    /** check() reads, then saves. Without the lock, requests at the same moment refill the count. */
+    private function allowed(string $phone): bool
+    {
+        $lock = @fopen(WRITEPATH . 'otp-limit.lock', 'c');
+        if (! $lock || ! flock($lock, LOCK_EX)) {
+            throw new \RuntimeException('cannot lock ' . WRITEPATH . 'otp-limit.lock');
+        }
+        try {
+            // Number and address together. By number alone, a stranger could lock its owner out.
+            $ip = $this->request->getIPAddress();
+            $throttler = service('throttler');
+
+            return $throttler->check(md5($ip), 60, HOUR) && $throttler->check(md5("{$phone} {$ip}"), 5, HOUR);
+        } finally {
+            flock($lock, LOCK_UN);
+        }
+    }
+
+    /** One field of a JSON body. A page on another site cannot send exactly this type. */
+    private function field(string $name): string
+    {
+        // Not is('json'): it also accepts "text/plain; application/json", which any site may send.
+        $isJson = preg_match('#^application/json\s*(;|$)#i', $this->request->getHeaderLine('Content-Type'));
+        try {
+            $value = $isJson ? $this->request->getJsonVar($name) : null;
+        } catch (HTTPException) {
+            $value = null; // broken JSON
+        }
+
+        return is_scalar($value) ? (string) $value : '';
+    }
+
+    /** Returns [HTTP status, decoded body]. The status is 0 when no answer arrived. */
+    private function call(string $path, array $body): array
+    {
+        $url = env('STARTMESSAGING_BASE_URL', 'https://api.startmessaging.com') . $path;
+        try {
+            $response = service('curlrequest')->post($url, [
+                'headers'         => ['X-API-Key' => env('STARTMESSAGING_API_KEY')],
+                'json'            => $body,
+                'connect_timeout' => 5,
+                'timeout'         => 10,
+                'http_errors'     => false, // or a wrong code throws
+            ]);
+        } catch (HTTPException) {
+            return [0, null];
+        }
+
+        return [$response->getStatusCode(), json_decode((string) $response->getBody(), true)];
+    }
+
+    private function worthRepeating(int $status, ?array $reply): bool
+    {
+        $code = $reply['error']['code'] ?? 'NO_ANSWER';
+
+        return ! isset($reply['data']) && ($status >= 500 || in_array($code, ['NO_ANSWER', 'IDEMPOTENCY_IN_PROGRESS'], true));
+    }
+
+    private function explain(int $status, ?array $reply): ResponseInterface
+    {
+        $code = $reply['error']['code'] ?? 'NO_ANSWER';
+        $userCanFix = ['OTP_INVALID' => 400, 'OTP_ATTEMPTS_EXCEEDED' => 400, 'OTP_EXPIRED' => 410, 'OTP_ALREADY_VERIFIED' => 409];
+        if (isset($userCanFix[$code])) {
+            return $this->refuse($userCanFix[$code], $code, $reply['error']['details']['attemptsLeft'] ?? null);
+        }
+        if ($code === 'RATE_LIMIT_EXCEEDED' && $status === 400) {
+            return $this->refuse(429, 'TOO_MANY_CODES');
+        }
+        log_message('error', "OTP request failed: {$code} (HTTP {$status})"); // key, KYC, balance, network
+
+        return $this->refuse(503, 'TRY_AGAIN_LATER');
+    }
+
+    private function refuse(int $status, string $code, ?int $attemptsLeft = null): ResponseInterface
+    {
+        return $this->response->setStatusCode($status)->setJSON(['error' => $code, 'attemptsLeft' => $attemptsLeft]);
+    }
+}
+```
+
+Add `$routes->post('otp/start', 'Otp::start');` and the same line for `verify` to `app/Config/Routes.php`, and put the key in `.env`. The page and both scripts go in `public`, with `data-base` empty. Four things matter:
+
+- The throttler reads a count and saves it in two steps, so the sample puts a file lock around it. That works on one server. With several, count in Redis, as `setup.js` does.
+- `http_errors` must be `false`, or `CURLRequest` throws on a wrong code and you lose the reason.
+- `cookie.secure = true` in `.env`, because CodeIgniter's default is `false`.
+- `$proxyIPs` in `app/Config/App.php` if a proxy sits in front, or all visitors share one limit.
+
+For the two calls without a framework, see the [PHP and Laravel tutorial](/blog/send-otp-php-laravel).
+
+### Rust with Axum
+
+The same two routes, typed. The dependencies:
+
+```toml
+[dependencies]
+axum = "0.8"
+jsonwebtoken = { version = "10", features = ["rust_crypto"] }
+reqwest = { version = "0.13", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+```
+
+And the whole server:
+
+```rust
+// src/main.rs
+use std::{env, sync::Arc, time::Duration};
+
+use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode, get_current_timestamp};
+use reqwest::redirect::Policy;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+type Reply = (StatusCode, Json<Value>);
+const AGAIN: [&str; 2] = ["NO_ANSWER", "IDEMPOTENCY_IN_PROGRESS"];
+
+struct App {
+    http: reqwest::Client,
+    api_key: String,
+    base_url: String,
+    secret: Vec<u8>,
+}
+
+/// `aud` is "ticket" or "session", so one can never pass as the other.
+#[derive(Serialize, Deserialize)]
+struct Claims {
+    aud: String,
+    sub: String,
+    jti: Uuid,
+    exp: u64,
+}
+
+struct OtpError {
+    code: String,
+    status: u16, // 0 when no answer arrived
+    attempts_left: Value,
+}
+
+impl App {
+    fn seal(&self, aud: &str, sub: &str, seconds: u64) -> String {
+        let exp = get_current_timestamp() + seconds;
+        let claims = Claims { aud: aud.into(), sub: sub.into(), jti: Uuid::new_v4(), exp };
+        encode(&Header::default(), &claims, &EncodingKey::from_secret(&self.secret)).expect("claims encode")
+    }
+
+    /// Checks the signature in constant time, then `exp` and `aud`.
+    fn open(&self, aud: &str, token: &str) -> Option<Claims> {
+        let mut rules = Validation::default();
+        rules.set_audience(&[aud]);
+        decode(token, &DecodingKey::from_secret(&self.secret), &rules).ok().map(|token| token.claims)
+    }
+
+    async fn call(&self, path: &str, body: &Value) -> Result<Value, OtpError> {
+        let no_answer = |status| OtpError { code: "NO_ANSWER".into(), status, attempts_left: Value::Null };
+        let url = format!("{}{path}", self.base_url);
+        let request = self.http.post(url).header("X-API-Key", &self.api_key).json(body);
+        let response = request.send().await.map_err(|_| no_answer(0))?;
+        let status = response.status().as_u16();
+        let reply: Value = response.json().await.map_err(|_| no_answer(status))?;
+        if status < 300 {
+            return Ok(reply["data"].clone());
+        }
+        let error = &reply["error"];
+        let code = error["code"].as_str().unwrap_or("NO_ANSWER").into();
+        Err(OtpError { code, status, attempts_left: error["details"]["attemptsLeft"].clone() })
+    }
+
+    /// The same key every time, so a lost answer cannot become a second SMS.
+    async fn send(&self, phone: &str, attempt: Uuid) -> Result<Value, OtpError> {
+        let body = json!({ "phoneNumber": phone, "idempotencyKey": format!("{attempt}:{phone}") });
+        let mut wait = 1;
+        loop {
+            match self.call("/otp/send", &body).await {
+                Err(e) if wait < 3 && (e.status >= 500 || AGAIN.contains(&e.code.as_str())) => {
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    wait += 1;
+                }
+                done => return done,
+            }
+        }
+    }
+}
+
+fn refuse(status: StatusCode, code: &str) -> Reply {
+    (status, Json(json!({ "error": code })))
+}
+
+fn explain(e: OtpError) -> Reply {
+    let status = match (e.code.as_str(), e.status) {
+        ("OTP_INVALID" | "OTP_ATTEMPTS_EXCEEDED", _) => StatusCode::BAD_REQUEST,
+        ("OTP_EXPIRED", _) => StatusCode::GONE,
+        ("OTP_ALREADY_VERIFIED", _) => StatusCode::CONFLICT,
+        ("RATE_LIMIT_EXCEEDED", 400) => return refuse(StatusCode::TOO_MANY_REQUESTS, "TOO_MANY_CODES"),
+        _ => {
+            eprintln!("OTP request failed: {} (HTTP {})", e.code, e.status); // key, KYC, balance, network
+            return refuse(StatusCode::SERVICE_UNAVAILABLE, "TRY_AGAIN_LATER");
+        }
+    };
+    (status, Json(json!({ "error": e.code, "attemptsLeft": e.attempts_left })))
+}
+
+/// Keeps the `+`: without it, +65 8123 4567 would pass as an Indian number.
+fn indian_mobile(typed: &str) -> Option<String> {
+    let bare: String = typed.chars().filter(|c| !c.is_whitespace() && !"-.()".contains(*c)).collect();
+    let ten = match bare.len() {
+        13 => bare.strip_prefix("+91")?,
+        12 => bare.strip_prefix("91")?,
+        11 => bare.strip_prefix('0')?,
+        _ => &bare,
+    };
+    let good = ten.len() == 10 && ten.bytes().all(|b| b.is_ascii_digit()) && ten.as_bytes()[0] >= b'6';
+    good.then(|| format!("+91{ten}"))
+}
+
+#[derive(Deserialize)]
+struct Start {
+    phone: String,
+    attempt: Uuid,
+}
+
+async fn start(State(app): State<Arc<App>>, Json(body): Json<Start>) -> Reply {
+    let Some(phone) = indian_mobile(&body.phone) else {
+        return refuse(StatusCode::BAD_REQUEST, "INVALID_PHONE");
+    };
+    match app.send(&phone, body.attempt).await {
+        Ok(sent) => {
+            let ticket = app.seal("ticket", sent["requestId"].as_str().unwrap_or_default(), 300);
+            (StatusCode::OK, Json(json!({ "ticket": ticket, "expiresAt": sent["expiresAt"] })))
+        }
+        Err(e) => explain(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct Verify {
+    ticket: String,
+    code: String,
+}
+
+async fn verify(State(app): State<Arc<App>>, Json(body): Json<Verify>) -> Reply {
+    if body.code.len() != 6 || !body.code.bytes().all(|b| b.is_ascii_digit()) {
+        return refuse(StatusCode::BAD_REQUEST, "INVALID_CODE_FORMAT"); // costs no try
+    }
+    let Some(ticket) = app.open("ticket", &body.ticket) else {
+        return refuse(StatusCode::GONE, "OTP_EXPIRED");
+    };
+    let check = json!({ "requestId": ticket.sub, "otpCode": body.code });
+    match app.call("/otp/verify", &check).await {
+        // The number the API proved, never one from the request.
+        Ok(proven) => {
+            let phone = proven["phoneNumber"].as_str().unwrap_or_default();
+            let session = app.seal("session", phone, 7 * 86_400);
+            (StatusCode::OK, Json(json!({ "phone": phone, "session": session })))
+        }
+        Err(e) => explain(e),
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let secret = env::var("OTP_SECRET").unwrap_or_default();
+    assert!(secret.len() >= 32, "OTP_SECRET needs 32 characters or more"); // an empty one lets anyone sign
+
+    // reqwest has no time limit of its own, and it would carry X-API-Key along on a redirect.
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).redirect(Policy::none());
+    let app = Arc::new(App {
+        http: http.build().expect("HTTP client"),
+        api_key: env::var("STARTMESSAGING_API_KEY").expect("STARTMESSAGING_API_KEY"),
+        base_url: env::var("STARTMESSAGING_BASE_URL").unwrap_or("https://api.startmessaging.com".into()),
+        secret: secret.into_bytes(),
+    });
+    let routes = Router::new().route("/otp/start", post(start)).route("/otp/verify", post(verify)).with_state(app);
+    let port = env::var("PORT").unwrap_or("3000".into());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await.expect("free port");
+    axum::serve(listener, routes).await.expect("server");
+}
+```
+
+`data-base` stays empty. The session comes back as JSON; for a web page, put it in an `HttpOnly` cookie. This sample has **no limiter**: before launch, add the two from `setup.js`, in Redis or with `tower_governor`.
+
+## What we ran, and what we did not
+
+All of this ran on one Mac on 25 December 2026, against a local stand-in for the API. Except for the two rejected calls described under Workers, nothing went to the live API, and no SMS was sent.
+
+| What | How it ran | Result |
+|---|---|---|
+| `otp.js` on Bun 1.5.0, Node.js 26, Hono 5 and workerd (`wrangler dev`) | 100 checks, such as double taps, lost answers, forged tickets, 20 guesses at once and foreign numbers | All passed |
+| `otp.js` on Deno 2.9.8 | The same | 99 passed; the other is the repeated POST described above |
+| Lambda, Vercel and Cloud Run entries | The same, called locally on Node.js 22 or 26 | All passed |
+| The form on Workers, WordPress and CodeIgniter | Headless Chrome: double taps, reloads, a pasted SMS, "send again", then calls from another site | One SMS per attempt, and the other site sent none |
+| Swift files | Compiled for iOS in Swift 6 mode; the client also ran on macOS | Passed |
+| Electron 45 | A hidden window and a mock keychain, with a reload during a send | Passed |
+| WordPress 7.2 on SQLite | 46 checks, 10 kinds of `Origin` and 10 kinds of account | All passed |
+| CodeIgniter 4.7.7 on PHP 8.5 | 41 checks, then 200 numbers from one address, 1, 2, 12 and 24 at a time | All passed; exactly 60 sent each time |
+| Rust with axum 0.8 | 95 checks | 94 passed; a phone sent as a JSON number gets `422` |
+| Shopify route | Signed, unsigned and altered requests on Shopify's own package | Passed |
+
+**Not run:** any deployment, any cloud account, any phone, the iOS autofill bar, an Ionic build, a real Shopify store, WordPress on MySQL, as a multisite or with WooCommerce, and the DynamoDB and Durable Object alternatives, which we name but have not written.
+
+## Frequently Asked Questions
+
+**Q: Is it safe to give the ticket to the browser?**
+
+A: Yes. It is signed, so a changed ticket is refused, and it expires with the code. It holds only a request id, which is useless without the SMS, and the API allows 3 tries per code.
+
+**Q: Do I need Redis for an OTP login?**
+
+A: Only for the limits and for a real sign-out, and on Workers two bindings do that job. The login itself needs no storage. Without the logged-out list, a copied session works until its 7 days are over: see [OTP session management](/blog/otp-session-management-best-practices).
+
+**Q: What happens if I change OTP_SECRET?**
+
+A: Every ticket and session signed with the old value stops working, so everyone signs in again. Do exactly that if the secret leaks.
+
+**Q: Do I need DLT registration to send these OTPs?**
+
+A: No. They go out as one fixed message under StartMessaging's own registration. You do need the one-time KYC on your account. See [OTP without DLT](/dlt-free-otp).
+
+---
+
+Start with `otp.js`, one entry file and your own number. Before launch, check three things on the real platform: the caller's address your function sees, the time limit, and that a fourth quick request gets a `429`.

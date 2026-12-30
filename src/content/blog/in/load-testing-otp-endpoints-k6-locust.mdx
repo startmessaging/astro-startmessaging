@@ -1,8 +1,8 @@
 ---
-title: "Load Testing OTP Endpoints with k6 / Locust"
-description: "How to load-test OTP endpoints without burning SMS credits: provider sandbox mode, k6 and Locust scripts, traffic shapes, and the latency metrics that matter."
+title: "Load Testing OTP Endpoints with k6 and Locust, Without SMS"
+description: "Load test OTP endpoints with k6 or Locust against a stub, never the live API: tested scripts, real limits, and why 10 logins a second is the first ceiling."
 publishedAt: "2026-05-20"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
@@ -11,85 +11,348 @@ keywords:
   - "k6 otp api"
   - "locust sms otp"
   - "otp performance testing"
-  - "sms api benchmark"
+  - "load test sms api"
+  - "k6 login load test"
+  - "otp rate limit testing"
 relatedSlugs:
   - "test-otp-locally-without-sms-cost"
-  - "testing-otp-flows-staging-sandboxes"
+  - "queue-based-otp-delivery-bullmq-redis-india"
   - "otp-rate-limiting-guide"
+  - "otp-ecommerce-india"
 featured: false
+summary: "Point k6 or Locust at your own login routes, with a stub in place of the SMS API. Give the stub a realistic delay and the API's real request limits. In our run a server that answered in 0.3 seconds still lost 27% of logins at 15 a second, because one login is two API requests and the limit is 1,200 a minute."
 ---
 
+To load test OTP endpoints, point k6 or Locust at your own login routes and put a stub where the SMS API would be. Never aim the test at a live OTP API: every accepted send texts a real phone. Give the stub the API's real limits, because on StartMessaging you meet those before your server gets slow. One login is two requests, so 1,200 requests a minute is 10 logins a second.
 
-Load-testing the OTP path matters for sale-day events, IPL
-        ticketing apps, and [fintech](/blog/otp-fintech-india) bursts. The trick is to drive realistic
-        load without paying for real SMS.
+This tutorial is for a backend team on an [OTP API](/otp-api) with a sale, a launch or a results day ahead. You will run one load test in either tool, read the result, and check that your limits hold when twenty requests arrive together. It takes about an hour. You need Node.js 18 or newer, k6 or Locust, and a test copy of your login service.
 
+## Why must the live API stay out of the test?
 
-## Why Load Test OTP
+Because the test would hurt strangers and measure the wrong thing.
 
+- **It texts real people.** Load scripts use a new number for each login. Any `+91` number you make up may belong to somebody.
+- **It costs money.** Our 90-second run below made about 1,200 sends: 1,200 × ₹0.25 = ₹300 if each one were delivered.
+- **It measures our limit, not your server.** The API answers `429` after 200 sends in 10 seconds, and after 1,200 requests a minute from one IP address across all endpoints.
+- **It can lock out your own users.** That second limit counts your address. If your live service shares it with the test, real logins get the `429` too.
 
-- Sale-day spikes can be 50× normal.
-- Validate per-phone rate limit.
-- Validate fail-over behaviour.
-- Confirm DB indexes hold.
+A stub avoids all four. After the load test, send one real OTP to your own phone to check the key and the delivery. That is a separate job, covered in our guide to [testing OTP in staging](/blog/testing-otp-flows-staging-sandboxes).
 
+## How many logins a second should you test?
 
+Work it out from your busiest five minutes, not from a daily total. Say 20,000 people log in when a sale opens, and half of them come in the first five minutes. That is 10,000 ÷ 300 seconds = 33 logins a second.
 
-## Use Sandbox Mode
+Now compare it with the API's limits:
 
-Provider sandbox modes accept arbitrary requests and return success
-        without SMS dispatch. See your provider's sandbox docs.
+| Limit | In logins a second |
+|---|---|
+| 200 sends in 10 seconds | 20 |
+| 1,200 requests a minute per IP, at 2 requests a login | 10 |
+| The same, if you also look up each message's delivery twice | 5 |
 
+So 33 a second needs a plan before it needs a faster server. Either put sends in a [queue](/blog/queue-based-otp-delivery-bullmq-redis-india), or ask us for a higher limit, which our [limits page](/limits) lists as available on request. The test shows what your users see if you do neither.
 
-## k6 Script
-      
-```typescript
-// k6.js
+Make the traffic look real in three ways. Use a new phone number for each login, or your own resend timer refuses the second one. Leave a few seconds between the send and the verify, because people have to read and type. And start logins at a fixed rate, whether or not earlier ones have finished. The k6 documentation calls that an open model, where new users "arrive independently of iteration completion" (read on 25 December 2026). Real users do not wait for your server to recover before they turn up.
+
+## Step 1: run a stub with a delay and the real limits
+
+This stub answers `/otp/send` and `/otp/verify` after a delay you choose, and refuses requests over the documented limits. The code for a number is always its last six digits, so the load script knows it.
+
+```javascript
+// load-stub.mjs: plays the OTP API during a load test. It sends nothing. Node.js 18 or newer, no packages.
+// The code for a number is always its last six digits, so the load script knows it without asking.
+import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
+
+const LATENCY_MS = Number(process.env.LATENCY_MS ?? 300); // measure your own send call and put it here
+const LIMITS = process.env.LIMITS !== 'off'; // the documented request limits, on unless switched off
+const MINUTE = 60_000;
+
+const otps = new Map(); // requestId -> { phone, triesLeft, used }
+const seen = new Map(); // limit name -> times of the requests it let through
+const count = { send: 0, verify: 0, throttled: 0, inFlight: 0, mostInFlight: 0 };
+
+function hasRoom(name, max, windowMs) {
+  const times = seen.get(name) ?? [];
+  const cutoff = Date.now() - windowMs;
+  while (times.length && times[0] <= cutoff) times.shift();
+  seen.set(name, times);
+  return times.length < max;
+}
+
+function overLimit(path) {
+  if (!LIMITS) return false;
+  // 200 in 10 seconds on send and on verify, and 1,200 a minute per IP over everything.
+  if (!hasRoom(path, 200, 10_000) || !hasRoom('all', 1200, MINUTE)) return true;
+  seen.get(path).push(Date.now());
+  seen.get('all').push(Date.now());
+  return false;
+}
+
+function answer(path, body) {
+  if (path === '/otp/send') {
+    count.send += 1;
+    const requestId = randomUUID();
+    otps.set(requestId, { phone: body.phoneNumber, triesLeft: 3, used: false });
+    const expiresAt = new Date(Date.now() + 5 * MINUTE).toISOString();
+    return [201, { requestId, messageId: randomUUID(), expiresAt, attemptsLeft: 3, status: 'sent', phoneNumber: body.phoneNumber }];
+  }
+  if (path !== '/otp/verify') return [404, 'NOT_FOUND'];
+  count.verify += 1;
+  const otp = otps.get(body.requestId);
+  if (!otp) return [404, 'NOT_FOUND'];
+  if (otp.used) return [409, 'OTP_ALREADY_VERIFIED'];
+  if (otp.triesLeft === 0) return [400, 'OTP_ATTEMPTS_EXCEEDED'];
+  otp.triesLeft -= 1; // the try is spent before the compare
+  if (body.otpCode !== otp.phone.slice(-6)) return [400, 'OTP_INVALID', { attemptsLeft: otp.triesLeft }];
+  otp.used = true;
+  return [200, { verified: true, requestId: body.requestId, phoneNumber: otp.phone }];
+}
+
+const server = createServer(async (req, res) => {
+  count.inFlight += 1;
+  count.mostInFlight = Math.max(count.mostInFlight, count.inFlight);
+  let text = '';
+  for await (const chunk of req) text += chunk;
+  const throttled = overLimit(req.url);
+  if (throttled) count.throttled += 1;
+  // A refusal comes back at once. Everything else takes the time you set.
+  if (!throttled) await new Promise((resolve) => setTimeout(resolve, LATENCY_MS));
+  const [status, result, details] = throttled ? [429, 'RATE_LIMIT_EXCEEDED'] : answer(req.url, JSON.parse(text));
+  const ok = status < 400;
+  const headers = { 'Content-Type': 'application/json' };
+  if (throttled && req.url === '/otp/send') headers['Retry-After'] = '10';
+  res.writeHead(status, headers);
+  res.end(JSON.stringify({ success: ok, statusCode: status, ...(ok ? { data: result } : { error: { code: result, details } }) }));
+  count.inFlight -= 1;
+});
+
+setInterval(() => console.log(new Date().toISOString().slice(11, 19), JSON.stringify(count)), 5_000).unref();
+server.listen(Number(process.env.STUB_PORT ?? 4010), '127.0.0.1', () => console.log('[load stub] ready', { LATENCY_MS, LIMITS }));
+```
+
+`LATENCY_MS` is the one number to measure. We do not publish a figure for our API's response time, so time the send call in your own logs and put that in. The 300 ms default is only a starting point.
+
+Start it, and start a test copy of your service that uses it:
+
+```bash
+LATENCY_MS=300 node load-stub.mjs
+
+# in a second terminal: your service, with its OTP API address changed
+STARTMESSAGING_BASE_URL=http://127.0.0.1:4010 STARTMESSAGING_API_KEY=sm_live_stub npm start
+```
+
+Use whatever setting your service reads the address from. Check it twice, because the load script cannot see which API your server calls. The stub prints its counters every 5 seconds; if they stay at zero, your service is talking to something else.
+
+If your own routes limit sends per IP address, raise that limit in the test copy. All the load comes from one machine, so otherwise you only test your limiter.
+
+## Step 2: load the login with k6
+
+The script starts a fixed number of logins a second, waits 3 seconds as a user would, and submits the code. The routes are `/auth/otp/send` and `/auth/otp/verify`; change them to yours.
+
+```javascript
+// login-load.js: k6 run -e BASE_URL=http://127.0.0.1:3001 -e RATE=8 login-load.js
 import http from 'k6/http';
-import { check } from 'k6';
-export const options = { vus: 200, duration: '5m' };
-const phones = open('./phones.csv').split('\\n');
+import exec from 'k6/execution';
+import { check, sleep } from 'k6';
 
-export default function () {
-  const phone = phones[Math.floor(Math.random() * phones.length)];
-  const r = http.post('https://stg.your-app.com/auth/send-otp',
-    JSON.stringify({ phoneNumber: phone }),
-    { headers: { 'Content-Type': 'application/json' }});
-  check(r, { 'status 200': (r) => r.status === 200 });
+const BASE = __ENV.BASE_URL || '';
+const RATE = Number(__ENV.RATE || 8); // logins started per second
+
+// Refuse anything that is not a local or staging address.
+if (!/^https?:\/\/(127\.0\.0\.1|localhost|[\w.-]*staging[\w.-]*)(:\d+)?$/.test(BASE)) {
+  throw new Error(`BASE_URL is not a test address: "${BASE}"`);
+}
+
+export const options = {
+  scenarios: {
+    logins: {
+      executor: 'ramping-arrival-rate',
+      startRate: 1,
+      timeUnit: '1s',
+      preAllocatedVUs: RATE * 10,
+      maxVUs: RATE * 40,
+      stages: [
+        { target: RATE, duration: '20s' }, // climb
+        { target: RATE, duration: '70s' }, // hold for longer than the one-minute limit
+      ],
+    },
+  },
+  thresholds: {
+    checks: ['rate>0.99'],
+    dropped_iterations: ['count==0'],
+    'http_req_duration{name:send}': ['p(95)<1000'],
+    'http_req_duration{name:verify}': ['p(95)<1000'],
+  },
+};
+
+const post = (path, body, name) =>
+  http.post(`${BASE}${path}`, JSON.stringify(body), {
+    headers: { 'Content-Type': 'application/json' },
+    tags: { name },
+  });
+
+// A different block of numbers for each run, so the last run's resend timers do not get in the way.
+export function setup() {
+  return { block: Math.floor(Date.now() / 1000) % 900 };
+}
+
+export default function (data) {
+  const n = data.block * 1_000_000 + exec.scenario.iterationInTest; // up to 9 digits
+  const phone = `+919${String(n).padStart(9, '0')}`; // a new number for every login
+
+  const sent = post('/auth/otp/send', { phone }, 'send');
+  if (!check(sent, { 'send answers 201': (r) => r.status === 201 })) return;
+
+  sleep(3); // the user reads the SMS and types
+  const verified = post('/auth/otp/verify', { code: phone.slice(-6) }, 'verify'); // k6 sends the cookie back
+  check(verified, { 'verify answers 200': (r) => r.status === 200 });
 }
 ```
 
+Run it with your expected peak as the rate:
 
-## Locust Script
-      
-```python
-# locust.py
-from locust import HttpUser, task, between
-class OtpUser(HttpUser):
-    wait_time = between(1, 3)
-    @task
-    def send_otp(self):
-        self.client.post("/auth/send-otp", json={"phoneNumber": "+919876543210"})
+```bash
+k6 run -e BASE_URL=http://127.0.0.1:3001 -e RATE=8 login-load.js
 ```
 
+The hold lasts 70 seconds on purpose. One of the limits is counted over a minute, so a 30-second test passes and tells you nothing.
 
-## Metrics That Matter
+The thresholds decide pass or fail. `checks` is the share of steps that got the right answer. `dropped_iterations` must be zero, because each one is a login that k6 could not start, which means that you did not test the rate you asked for.
+
+### The same test in Locust
+
+If your team works in Python, this does the same job:
+
+```python
+# locustfile.py: BASE_URL=http://127.0.0.1:3001 locust --headless -u 80 -r 8 -t 90s
+import itertools
+import os
+import re
+import time
+
+from locust import HttpUser, constant_throughput, task
+
+BASE_URL = os.environ.get("BASE_URL", "")
+if not re.fullmatch(r"https?://(127\.0\.0\.1|localhost|[\w.-]*staging[\w.-]*)(:\d+)?", BASE_URL):
+    raise SystemExit(f"BASE_URL is not a test address: {BASE_URL!r}")
+
+block = int(time.time()) % 900  # a different block of numbers for each run
+numbers = itertools.count(block * 1_000_000)
 
 
-- P95 send latency under load.
-- Error rate at peak.
-- Per-phone rate-limit hit rate.
-- Database CPU and connection pool saturation.
+class LoginUser(HttpUser):
+    host = BASE_URL  # Locust needs one. The requests below use the full address, so --host cannot redirect them
+    # One login in 10 seconds per user, so 80 users are at most 8 logins a second.
+    wait_time = constant_throughput(0.1)
 
+    @task
+    def login(self):
+        self.client.cookies.clear()  # every login is a new visitor
+        phone = f"+919{next(numbers):09d}"  # a new number for every login
+        with self.client.post(f"{BASE_URL}/auth/otp/send", name="send", json={"phone": phone}, catch_response=True) as sent:
+            if sent.status_code != 201:
+                sent.failure(f"{sent.status_code} {sent.json().get('code')}")
+                return
+        time.sleep(3)  # the user reads the SMS and types; Locust turns this into a non-blocking wait
+        self.client.post(f"{BASE_URL}/auth/otp/verify", name="verify", json={"code": phone[-6:]})
+```
 
+```bash
+BASE_URL=http://127.0.0.1:3001 locust --headless -u 80 -r 8 -t 90s
+```
 
-## FAQ
+Both requests use the full `BASE_URL`, because `locust --host` replaces the host after the script has checked it. When we ran this file with `--host` set to another server, that server got no requests.
 
-For test patterns more broadly see 
-        [our staging guide](/blog/testing-otp-flows-staging-sandboxes)
-        .
+Locust thinks in users, not in logins a second. Each user here logs in at most once in 10 seconds, so 80 users make 8 logins a second. There is one catch. The Locust documentation says this wait time "can only constrain the throughput, not launch new Users to reach the target" (read on 25 December 2026). If your server slows down until a login takes more than 10 seconds, the load drops by itself and hides the problem. Look at the requests a second in the report, and add users if it is low.
 
-## Related reading
+## What did our own run show?
 
-- [How to Test OTP Locally Without SMS Costs](/blog/test-otp-locally-without-sms-cost)
-- [How to Rate Limit OTP Requests Properly](/blog/otp-rate-limiting-guide)
+It showed that response time can look perfect while more than a quarter of logins fail. We tested the server from our [resend timer tutorial](/blog/otp-resend-cooldown-implementation) on 25 December 2026, with Node.js 26.4.0, Valkey 9.1, k6 2.4.0 and Locust 2.48.0. Everything ran on one laptop, and nothing went to the live API.
+
+| Run | Logins started | Logins failed | Send time, 95th percentile |
+|---|---|---|---|
+| k6, 8 a second, limits on | 650 | 0 | 310 ms |
+| Locust, 8 a second, limits on | 720 | 0 | 320 ms |
+| k6, 15 a second, limits on | 1,209 | 331 (27%) | 306 ms |
+| k6, 100 a second, limits off | 8,008 | 0 | 310 ms |
+
+Three lessons come out of that table.
+
+1. **At 15 a second, every speed threshold passed.** A refusal comes back in a few milliseconds, so it makes the average look better. Of the 331 failures, 271 were at the send. The other 60 were worse: the user had received a code, typed it correctly and was refused at the verify. Always put the failure count beside the time.
+2. **The server was not the limit.** With the limits switched off, the same laptop handled 100 logins a second. Making that server faster would not have saved one login.
+3. **Most of the time is the wait for the API.** The stub takes 300 ms, so the server itself added about 10 ms. If your own figure is much higher, look at your database and your connection pool.
+
+These numbers say how to read a result. They do not predict yours, because a laptop with a stub is not your production.
+
+Next, decide what the user should see when the limit is reached. Our test server answered `502` with "please try again", which sends people straight back to the button. A queue, or a message with a real waiting time, is kinder. Verify calls need room too, so hold sends below 10 a second and leave the rest for the people who already have a code.
+
+## Step 3: check that the limits cannot be raced
+
+Speed is half of the job. The other half is that a limit still holds when requests arrive at the same moment, which a normal load test never tries, because each user has a different number.
+
+```javascript
+// race.js: k6 run -e BASE_URL=http://127.0.0.1:3001 race.js
+// Not about speed. Twenty requests at the same moment must not get round a limit.
+import http from 'k6/http';
+import { check } from 'k6';
+
+const BASE = __ENV.BASE_URL || '';
+if (!/^https?:\/\/(127\.0\.0\.1|localhost|[\w.-]*staging[\w.-]*)(:\d+)?$/.test(BASE)) {
+  throw new Error(`BASE_URL is not a test address: "${BASE}"`);
+}
+
+const params = { headers: { 'Content-Type': 'application/json' } };
+const atOnce = (path, body) =>
+  http.batch(Array.from({ length: 20 }, () => ['POST', `${BASE}${path}`, JSON.stringify(body), params]));
+const having = (responses, text) => responses.filter((r) => r.body.includes(text)).length;
+
+// Ten rounds, because one round can miss a broken server.
+export const options = { vus: 1, iterations: 10, batch: 20, batchPerHost: 20, thresholds: { checks: ['rate==1'] } };
+
+export default function () {
+  const phone = `+9198${String(Date.now() % 100_000_000).padStart(8, '0')}`;
+
+  const sends = atOnce('/auth/otp/send', { phone });
+  console.log(`20 sends at once: ${having(sends, 'OTP_SENT')} accepted`);
+  check(sends, { 'one send accepted': (all) => having(all, 'OTP_SENT') === 1 });
+
+  const wrong = phone.slice(-6) === '000000' ? '111111' : '000000';
+  const guesses = atOnce('/auth/otp/verify', { code: wrong });
+  console.log(`20 wrong codes at once: ${having(guesses, 'OTP_INVALID')} compared, ${having(guesses, 'OTP_ATTEMPTS_EXCEEDED')} refused`);
+  check(guesses, { 'three guesses compared': (all) => having(all, 'OTP_INVALID') === 3 });
+}
+```
+
+Against the same server, each of the ten rounds printed:
+
+```text
+20 sends at once: 1 accepted
+20 wrong codes at once: 3 compared, 17 refused
+```
+
+Then we broke the server on purpose. In place of one Redis command that checks and sets the timer together, we used two: look first, write after. The script failed in all three runs, and most rounds reported `20 sends at once: 20 accepted`: twenty SMS to one person and twenty charges. In one of those runs the first round accepted only one send, like a correct server, which is why the script goes round ten times.
+
+If you check codes yourself and do not leave it to `POST /otp/verify`, the second line is the one to watch. Code that reads the count of tries, compares, and then adds one lets far more than three guesses through. Count the try first, in one atomic step, and then compare. The [OTP database schema](/blog/otp-database-schema-best-practices) guide has the SQL for it.
+
+## Frequently Asked Questions
+
+**Q: Can I load test the StartMessaging API directly?**
+
+A: Please do not. Our docs describe no test mode, so each accepted send goes to a real phone and costs ₹0.25 when delivered, and the API answers `429` after 200 sends in 10 seconds. Test your own service against a stub.
+
+**Q: How many OTP logins a second can the API take?**
+
+A: The published limits work out to about 10 a second from one IP address: 1,200 requests a minute, with one send and one verify for each login. Sends alone are limited to 200 in 10 seconds. If your verified use case needs more, ask for a higher limit before the event.
+
+**Q: Should I use k6 or Locust for OTP load testing?**
+
+A: Use the one your team can read. k6 can start logins at a fixed rate, which is closer to a sale opening. Locust is easier if your test data and helpers are in Python, but watch the achieved rate, because it falls when your server slows down.
+
+**Q: Why do my load test logins fail with 429 when my server is fine?**
+
+A: Either your own limiter or the API's limit refused them. All the test traffic comes from one IP address, so a per-IP limit fills first. Raise it in the test copy, and look at the stub's `throttled` counter for the API's side.
+
+---
+
+Run the race check first, since it takes a few seconds, and then the load test at twice your expected peak. When the numbers hold, [create a StartMessaging account](https://app.startmessaging.com/register) and send the one real OTP that a stub cannot test.

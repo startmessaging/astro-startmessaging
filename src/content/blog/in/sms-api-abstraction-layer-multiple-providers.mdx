@@ -1,362 +1,355 @@
 ---
-title: "SMS API Abstraction Layer: How to Support Multiple SMS Providers With One Interface"
-description: "Learn to build a robust sms api abstraction layer india in TypeScript/Node.js. Implement the adapter pattern to switch SMS gateways and prevent downtime."
+title: "SMS API Abstraction Layer for Multiple Providers in Node.js"
+description: "Build an SMS API abstraction layer in TypeScript for OTPs: one interface, two provider adapters, shared error reasons and a switch that never sends twice."
 publishedAt: "2026-06-16"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: "tutorials"
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "sms api abstraction layer india"
+  - "sms api abstraction layer"
   - "sms provider interface pattern"
   - "switch sms provider without code change"
   - "multi provider sms india"
   - "sms gateway abstraction"
+  - "otp provider failover"
+  - "sms adapter pattern typescript"
 relatedSlugs:
-  - "how-to-send-transactional-sms-india"
-  - "best-bulk-sms-api-india-2026"
-  - "dlt-template-variables-rules-india"
-  - "otp-delivery-rates-india"
+  - "circuit-breaker-pattern-otp-services"
+  - "migrate-sms-provider-checklist"
+  - "idempotency-keys-otp"
+  - "multi-region-failover-otp-api"
 featured: false
+summary: "Give every SMS provider the same send function and make it return one of three outcomes: sent, not sent, or unknown. Try the next provider only after not sent. Generate and check the OTP yourself so that any provider can carry it, and keep the provider order in an environment variable."
 ---
 
-Hardcoding a single API provider directly into your core application is a technical risk. If that provider experiences an outage, changes their authentication headers, or increases their message delivery fees, your engineering team must scramble to update and redeploy production code.
+An SMS API abstraction layer is one interface that your application calls, with a small adapter behind it for each provider. For OTPs the interface needs three outcomes, not two: sent, not sent, and unknown. Only "not sent" may go to the next provider. After a timeout the first SMS may still arrive, and a second provider would send another.
 
-For Indian applications where deliverability directly impacts user retention, building an sms api abstraction layer india is a best practice. By decoupling your notification engine from specific gateway vendors, you can switch providers instantly, run parallel routes, and build carrier-level failover systems. This tutorial shows you how to design and implement a provider-agnostic SMS interface in TypeScript/[Node.js](/blog/send-otp-nodejs) using the Adapter Pattern.
+This tutorial builds that layer in TypeScript with two adapters, one for the StartMessaging [OTP API](/otp-api) and one for MSG91, and a provider order you change without touching code. Every case in it was run against local stand-ins for both. Allow about an hour. You need Node.js 22.18 or newer, which runs `.ts` files directly, Redis, and an account with each provider you add.
 
-## Why Hardcoding a Single Provider is a Production Risk
+## Do you need more than one SMS provider?
 
-Many startup backends start with a single file that calls a specific provider's API directly. For example, a signup route might import a helper function that makes a POST request to [Twilio](/blog/twilio-vs-startmessaging) or MSG91. This tight coupling introduces immediate reliability issues.
+The interface is worth having with a single provider. The second provider is worth it only if an outage of the first costs you more than the upkeep of the other.
 
-If a telecom route becomes congested, your code cannot react dynamically. You cannot route OTPs through StartMessaging while sending marketing updates through a cheaper carrier. If you decide to migrate to a new provider to take advantage of flat rates like ₹0.25/OTP, your developers must search the codebase for every API reference, update the variable payloads, and verify each endpoint.
+| Situation | What to build |
+|---|---|
+| One provider, logins can wait a few minutes | The interface with one adapter |
+| You expect to change provider | The interface now; our [migration checklist](/blog/migrate-sms-provider-checklist) covers the switch itself |
+| You have users outside India | Two adapters, chosen by country code, since our SMS API takes `+91` mobiles only |
+| Login must work through a provider outage | Two adapters and the router below, plus [email as a fallback](/blog/sms-otp-email-fallback-architecture) |
 
-An abstraction layer addresses this coupling. It defines a uniform contract that your business logic interacts with. The actual communication with the [SMS gateway](/blog/what-is-sms-gateway) is isolated inside provider-specific adapter classes.
+In India a standby provider is not only an API key. On a route that uses your own sender name, your DLT entity, header and template must be approved before the first SMS, so a second provider that you have never registered with cannot help on the day. A route that needs [no DLT registration](/dlt-free-otp) on your side still asks for account KYC first. Set both up in advance and send a real OTP through each every week.
 
-## Designing the SMS Adapter Interface
+## Step 1: define an interface with three outcomes
 
-We will start by defining the type definitions and interfaces for our abstraction layer. We need a unified input payload and a uniform response schema, regardless of which gateway executes the request.
-
-Create a file named `sms-provider.interface.ts` in your services folder.
+The interface has to say more than success or failure, because the router's decision depends on whether an SMS may already be on its way.
 
 ```typescript
-// sms-provider.interface.ts
+// otp-provider.ts: the only shape your application knows
+export type SendInput = {
+  phoneNumber: string; // +91 format
+  code: string; // yours, so it is checked the same way whoever sends it
+  key: string; // one per OTP: the same on a retry, new on a Resend
+};
 
-export interface SmsPayload {
-  phoneNumber: string;
-  variables: {
-    otp: string;
-    appName?: string;
-    [key: string]: any;
+export type Reason =
+  | 'BAD_NUMBER' // the user has to fix it
+  | 'NUMBER_LIMIT' // too many codes to this number
+  | 'BUSY' // the provider is refusing traffic
+  | 'UNREACHABLE' // no connection was made, so nothing was sent
+  | 'ACCOUNT' // balance, key, KYC or template
+  | 'FAILED'; // the provider tried and could not send
+
+export type SendResult =
+  | { outcome: 'sent'; provider: string; messageId: string }
+  | { outcome: 'not_sent'; provider: string; reason: Reason; detail: string }
+  | { outcome: 'unknown'; provider: string; detail: string }; // an SMS may be on its way
+
+export interface OtpProvider {
+  readonly name: string;
+  readonly replaySafe: boolean; // true when a repeat with the same key cannot send twice
+  send(input: SendInput): Promise<SendResult>;
+}
+
+/** For the catch block of every adapter: fetch threw, so there is no answer to read. */
+export function noAnswer(provider: string, error: unknown): SendResult {
+  const code: string = (error as any).cause?.code ?? (error as Error).name;
+  const neverConnected = ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN'].includes(code);
+  if (neverConnected) return { outcome: 'not_sent', provider, reason: 'UNREACHABLE', detail: code };
+  return { outcome: 'unknown', provider, detail: code }; // a timeout or a dropped connection
+}
+```
+
+Two fields carry the design:
+
+- **`code` is yours.** If a provider generates the code, only that provider can check it, and you are tied to whoever sent it. Generate the code yourself and any provider can carry it.
+- **`replaySafe` is a property of the provider.** It says whether a repeat of the same request can send a second SMS. That decides if a retry after a timeout is allowed.
+
+## Step 2: write one adapter for each provider
+
+An adapter turns the shared input into that provider's request, and that provider's errors into the shared reasons. Nothing outside the file knows its URLs or codes.
+
+```typescript
+// startmessaging.ts
+import { type OtpProvider, type Reason, type SendInput, type SendResult, noAnswer } from './otp-provider.ts';
+
+const REASONS: Record<string, Reason> = {
+  VALIDATION_ERROR: 'BAD_NUMBER',
+  RATE_LIMIT_EXCEEDED: 'NUMBER_LIMIT', // as a 400; the 429 is handled below
+  INSUFFICIENT_BALANCE: 'ACCOUNT',
+  UNAUTHORIZED: 'ACCOUNT',
+  FORBIDDEN: 'ACCOUNT',
+  OTP_SEND_FAILED: 'FAILED',
+};
+
+export function startMessaging(apiKey: string, base = 'https://api.startmessaging.com'): OtpProvider {
+  const name = 'startmessaging';
+  return {
+    name,
+    replaySafe: true, // X-Idempotency-Key
+    async send({ phoneNumber, code, key }: SendInput): Promise<SendResult> {
+      try {
+        const response = await fetch(`${base}/otp/send`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-API-Key': apiKey, 'X-Idempotency-Key': key },
+          body: JSON.stringify({ phoneNumber, variables: { otp: code } }),
+          signal: AbortSignal.timeout(10_000),
+        });
+        const body: any = await response.json();
+        if (response.ok) return { outcome: 'sent', provider: name, messageId: body.data.messageId };
+
+        const detail: string = body.error?.code ?? `HTTP_${response.status}`;
+        if (response.status === 429) return { outcome: 'not_sent', provider: name, reason: 'BUSY', detail };
+        const reason = REASONS[detail];
+        if (reason) return { outcome: 'not_sent', provider: name, reason, detail };
+        return { outcome: 'unknown', provider: name, detail }; // 5xx, IDEMPOTENCY_IN_PROGRESS
+      } catch (error) {
+        return noAnswer(name, error);
+      }
+    },
   };
-  templateId?: string;
-}
-
-export interface SmsResponse {
-  success: boolean;
-  messageId: string;
-  providerName: string;
-  error?: string;
-}
-
-export interface SmsProvider {
-  sendSms(payload: SmsPayload): Promise<SmsResponse>;
 }
 ```
 
-The `SmsProvider` interface forces every adapter class to implement the `sendSms` method. This method accepts our uniform `SmsPayload` and returns a standardized `SmsResponse`.
+The error codes come from the [SMS OTP API reference](/docs/sms/send-sms). `RATE_LIMIT_EXCEEDED` appears with two statuses: a `400` means this number has had 3 OTPs in 5 minutes, and a `429` means your servers passed 200 requests in 10 seconds.
 
-## Implementing Concrete Provider Adapters
+The second adapter shows why the layer earns its place. MSG91's SendOTP reference (`docs.msg91.com/otp/sendotp`, read on 25 December 2026) differs in four ways.
 
-Now, we will implement concrete adapters for StartMessaging, [MSG91](/blog/msg91-vs-startmessaging), and Twilio. Each class will translate our unified payload into the payload format expected by that specific provider's API.
-
-### 1. The StartMessaging Adapter
+| | StartMessaging | MSG91 SendOTP |
+|---|---|---|
+| Key header | `X-API-Key` | `authkey` |
+| Phone number | `+919876543210` | `919876543210` |
+| Repeating a request | `X-Idempotency-Key` returns the first response | No idempotency key listed |
+| Some errors | `4xx` with `error.code` | HTTP 200 with `type: error` and a message |
 
 ```typescript
-// startmessaging.adapter.ts
-import { SmsProvider, SmsPayload, SmsResponse } from './sms-provider.interface';
+// msg91.ts: written from MSG91's SendOTP reference
+import { type OtpProvider, type SendInput, type SendResult, noAnswer } from './otp-provider.ts';
 
-export class StartMessagingAdapter implements SmsProvider {
-  private apiKey: string;
-  private baseUrl = 'https://api.startmessaging.com/otp/send';
-
-  constructor(apiKey: string) {
-    this.apiKey = apiKey;
-  }
-
-  async sendSms(payload: SmsPayload): Promise<SmsResponse> {
-    try {
-      const response = await fetch(this.baseUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-API-Key': this.apiKey
-        },
-        body: JSON.stringify({
-          phoneNumber: payload.phoneNumber,
-          templateId: payload.templateId,
-          variables: payload.variables
-        })
+export function msg91(authkey: string, templateId: string, base = 'https://control.msg91.com'): OtpProvider {
+  const name = 'msg91';
+  return {
+    name,
+    replaySafe: false, // the reference lists no idempotency key
+    async send({ phoneNumber, code }: SendInput): Promise<SendResult> {
+      const query = new URLSearchParams({
+        template_id: templateId,
+        mobile: phoneNumber.replace('+', ''), // country code, no plus sign
+        otp: code,
+        otp_expiry: '5',
       });
-
-      const result = await response.json();
-
-      if (!response.ok) {
-        return {
-          success: false,
-          messageId: '',
-          providerName: 'StartMessaging',
-          error: result.message || 'API request failed'
-        };
+      try {
+        const response = await fetch(`${base}/api/v5/otp?${query}`, {
+          method: 'POST',
+          headers: { authkey, 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (response.status >= 500) return { outcome: 'unknown', provider: name, detail: `HTTP_${response.status}` };
+        const body: any = await response.json();
+        // Errors can arrive as HTTP 200, so read `type`, never the status alone.
+        if (body.type === 'success') return { outcome: 'sent', provider: name, messageId: body.request_id };
+        const reason = response.status === 429 ? 'BUSY' : 'ACCOUNT'; // key or template
+        return { outcome: 'not_sent', provider: name, reason, detail: String(body.message) };
+      } catch (error) {
+        return noAnswer(name, error);
       }
-
-      return {
-        success: true,
-        messageId: result.data.messageId,
-        providerName: 'StartMessaging'
-      };
-    } catch (err: any) {
-      return {
-        success: false,
-        messageId: '',
-        providerName: 'StartMessaging',
-        error: err.message
-      };
-    }
-  }
+    },
+  };
 }
 ```
 
-### 2. The MSG91 Adapter
+The last row of that table is a trap. Code that checks only `response.ok` records an invalid template as a delivered OTP. We wrote this adapter from the reference and ran it against a stub, not against a live MSG91 account, so test it with your own key.
+
+## Step 3: route between providers without sending twice
+
+The router tries providers in order and stops at the first `sent` or `unknown`. The order comes from an environment variable, so a switch is a configuration change and a restart.
 
 ```typescript
-// msg91.adapter.ts
-import { SmsProvider, SmsPayload, SmsResponse } from './sms-provider.interface';
+// otp-router.ts
+import { setTimeout as sleep } from 'node:timers/promises';
+import { msg91 } from './msg91.ts';
+import type { OtpProvider, SendInput, SendResult } from './otp-provider.ts';
+import { startMessaging } from './startmessaging.ts';
 
-export class Msg91Adapter implements SmsProvider {
-  private authKey: string;
-  private templateId: string;
-  private baseUrl = 'https://control.msg91.com/api/v5/otp';
+const env = (name: string) => process.env[name] ?? '';
 
-  constructor(authKey: string, defaultTemplateId: string) {
-    this.authKey = authKey;
-    this.templateId = defaultTemplateId;
-  }
+// The order is configuration: OTP_PROVIDERS=startmessaging,msg91
+const available: Record<string, () => OtpProvider> = {
+  startmessaging: () => startMessaging(env('STARTMESSAGING_API_KEY'), process.env.STARTMESSAGING_API_URL),
+  msg91: () => msg91(env('MSG91_AUTHKEY'), env('MSG91_TEMPLATE_ID'), process.env.MSG91_API_URL),
+};
 
-  async sendSms(payload: SmsPayload): Promise<SmsResponse> {
-    const url = `${this.baseUrl}?template_id=${payload.templateId || this.templateId}&mobile=${payload.phoneNumber}&otp=${payload.variables.otp}`;
-    
-    try {
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'authkey': this.authKey,
-          'accept': 'application/json'
-        }
-      });
-
-      const result = await response.json();
-
-      if (result.type !== 'success') {
-        return {
-          success: false,
-          messageId: '',
-          providerName: 'MSG91',
-          error: result.message || 'Failed to dispatch'
-        };
-      }
-
-      return {
-        success: true,
-        messageId: result.request_id || 'msg91_sent',
-        providerName: 'MSG91'
-      };
-    } catch (err: any) {
-      return {
-        success: false,
-        messageId: '',
-        providerName: 'MSG91',
-        error: err.message
-      };
-    }
-  }
-}
-```
-
-### 3. The Twilio Adapter
-
-```typescript
-// twilio.adapter.ts
-import { SmsProvider, SmsPayload, SmsResponse } from './sms-provider.interface';
-
-export class TwilioAdapter implements SmsProvider {
-  private accountSid: string;
-  private authToken: string;
-  private fromNumber: string;
-
-  constructor(accountSid: string, authToken: string, fromNumber: string) {
-    this.accountSid = accountSid;
-    this.authToken = authToken;
-    this.fromNumber = fromNumber;
-  }
-
-  async sendSms(payload: SmsPayload): Promise<SmsResponse> {
-    const url = `https://api.twilio.com/2010-04-01/Accounts/${this.accountSid}/Messages.json`;
-    const authHeader = 'Basic ' + Buffer.from(`${this.accountSid}:${this.authToken}`).toString('base64');
-    
-    // Twilio expects urlencoded body structures
-    const bodyParams = new URLSearchParams();
-    bodyParams.append('To', payload.phoneNumber);
-    bodyParams.append('From', this.fromNumber);
-    bodyParams.append('Body', `Your verification code is ${payload.variables.otp}`);
-
-    try {
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Authorization': authHeader,
-          'Content-Type': 'application/x-www-form-urlencoded'
-        },
-        body: bodyParams
-      });
-
-      const result = await response.json();
-
-      if (!response.ok) {
-        return {
-          success: false,
-          messageId: '',
-          providerName: 'Twilio',
-          error: result.message || 'Twilio send failure'
-        };
-      }
-
-      return {
-        success: true,
-        messageId: result.sid,
-        providerName: 'Twilio'
-      };
-    } catch (err: any) {
-      return {
-        success: false,
-        messageId: '',
-        providerName: 'Twilio',
-        error: err.message
-      };
-    }
-  }
-}
-```
-
-## Implementing the Multi-Provider Coordinator
-
-Now that we have adapters, we can build a coordinator class. This class acts as the main gateway interface for your application. It manages provider initialization, handles active-passive failover logic, and logs sending status.
-
-```typescript
-// sms-coordinator.service.ts
-import { SmsProvider, SmsPayload, SmsResponse } from './sms-provider.interface';
-
-export class SmsCoordinatorService {
-  private providers: SmsProvider[] = [];
-
-  constructor(providers: SmsProvider[]) {
-    if (providers.length === 0) {
-      throw new Error('SmsCoordinator requires at least one registered provider.');
-    }
-    this.providers = providers;
-  }
-
-  async dispatch(payload: SmsPayload): Promise<SmsResponse> {
-    let lastError = '';
-
-    // Loop through registered providers sequentially in case of failures
-    for (const provider of this.providers) {
-      const result = await provider.sendSms(payload);
-      
-      if (result.success) {
-        console.log(`SMS delivered using provider: ${result.providerName}`);
-        return result;
-      }
-
-      console.warn(`Provider ${result.providerName} failed to deliver. Error: ${result.error}`);
-      lastError = result.error || 'Unknown error';
-    }
-
-    return {
-      success: false,
-      messageId: '',
-      providerName: 'Coordinator',
-      error: `All SMS providers failed. Last error: ${lastError}`
-    };
-  }
-}
-```
-
-With this coordination service, if your primary provider (e.g., StartMessaging) returns a failure status due to an authentication error or wallet depletion, the coordinator shifts execution to the secondary provider (e.g., MSG91 or Twilio) automatically.
-
-## Mocking and Testing the Abstraction Layer
-
-Writing unit tests for authentication or onboarding flows should not trigger real SMS deliveries. Because our coordinator runs on an interface dependency, we can inject a mock adapter class in our test environment.
-
-Here is an example of testing a registration workflow using Jest:
-
-```typescript
-// registration.service.test.ts
-import { SmsProvider, SmsPayload, SmsResponse } from './sms-provider.interface';
-import { SmsCoordinatorService } from './sms-coordinator.service';
-
-// Implement a mock provider for local testing
-class MockSmsProvider implements SmsProvider {
-  public sentMessages: SmsPayload[] = [];
-
-  async sendSms(payload: SmsPayload): Promise<SmsResponse> {
-    this.sentMessages.push(payload);
-    return {
-      success: true,
-      messageId: 'mock_message_123',
-      providerName: 'MockProvider'
-    };
-  }
-}
-
-describe('Registration Service Tests', () => {
-  it('should trigger verification code send during signup', async () => {
-    const mockProvider = new MockSmsProvider();
-    const smsCoordinator = new SmsCoordinatorService([mockProvider]);
-
-    const userPhone = '+919876543210';
-    const samplePayload: SmsPayload = {
-      phoneNumber: userPhone,
-      variables: { otp: '883011' }
-    };
-
-    const result = await smsCoordinator.dispatch(samplePayload);
-
-    expect(result.success).toBe(true);
-    expect(mockProvider.sentMessages.length).toBe(1);
-    expect(mockProvider.sentMessages[0].phoneNumber).toBe(userPhone);
-    expect(mockProvider.sentMessages[0].variables.otp).toBe('883011');
+export function providersFromEnv(): OtpProvider[] {
+  const names = (process.env.OTP_PROVIDERS ?? 'startmessaging').split(',');
+  return names.map((name) => {
+    const create = available[name.trim()];
+    if (!create) throw new Error(`Unknown OTP provider: ${name}`);
+    return create();
   });
-});
+}
+
+export async function sendOtp(providers: OtpProvider[], input: SendInput): Promise<SendResult> {
+  let last: SendResult | undefined;
+  for (const provider of providers) {
+    let result = await provider.send(input);
+    if (result.outcome === 'unknown' && provider.replaySafe) {
+      await sleep(1000);
+      const repeat = await provider.send(input); // same key: this cannot send a second SMS
+      // Only `sent` settles it. A refused repeat (429, 401, no connection) says nothing about the first try.
+      if (repeat.outcome === 'sent') result = repeat;
+    }
+    last = result;
+    if (result.outcome !== 'not_sent') return result; // sent, or perhaps sent: stop here
+    console.warn('OTP refused by %s: %s (%s)', result.provider, result.reason, result.detail);
+    // Another provider must not be a way round a bad number or a send limit.
+    if (result.reason === 'BAD_NUMBER' || result.reason === 'NUMBER_LIMIT') return result;
+  }
+  if (!last) throw new Error('No OTP provider configured');
+  return last;
+}
+
+/** Send 1 starts with the first provider, the first Resend with the second, and so on. */
+export function orderFor(providers: OtpProvider[], sendNumber: number): OtpProvider[] {
+  const start = (sendNumber - 1) % providers.length;
+  return [...providers.slice(start), ...providers.slice(0, start)];
+}
 ```
 
-Mocking the provider ensures your test suite executes quickly, requires no external credentials, and prevents billing charges for fake test numbers.
+The common version of this loop tries the next provider after any error. We ran that version too: the first provider sent the SMS and its answer was lost, so the loop sent a second one, and you would pay for both. These are the rules that replace it:
+
+| Outcome | Next step |
+|---|---|
+| `sent` | Stop |
+| `not_sent`: `FAILED`, `BUSY`, `ACCOUNT` or `UNREACHABLE` | Try the next provider, and alert on `ACCOUNT` |
+| `not_sent`: `BAD_NUMBER` or `NUMBER_LIMIT` | Stop, and tell the user |
+| `unknown`, and `replaySafe` is true | Repeat once with the same key |
+| Still not `sent` | Stop, even if the repeat was refused. Show the code screen; a Resend uses the other provider |
+
+The last row matters most. Suppose the first answer was lost and the repeat gets a `429`, a `401` or a refused connection. That refusal is about the repeat. It does not say that the first SMS never left, so the router stays at `unknown` and does not call the second provider.
+
+MSG91's reference lists no separate error for a bad number, and its adapter reports one as `ACCOUNT`, so check the number before you call the router.
+
+`orderFor()` handles the Resend. When the user asks for a new code, the resend starts with the other provider, after the [resend timer](/blog/otp-resend-cooldown-implementation) has given the first SMS a fair chance. It also helps when one provider's route to a single operator is the problem. Each provider counts only its own sends, so keep your own limit per number above the router.
+
+If one provider keeps failing, every login still tries it first. A [circuit breaker](/blog/circuit-breaker-pattern-otp-services) around `provider.send` skips it for a while.
+
+## Step 4: generate and check the code yourself
+
+With your own codes, checking does not depend on any provider. It also means that the limit on tries is now your job, and it must hold when 200 guesses arrive at once.
+
+```typescript
+// otp-codes.ts: your own codes, kept as a keyed hash in Redis
+import { createHmac, randomInt } from 'node:crypto';
+import { Redis } from 'ioredis';
+
+const redis = new Redis(process.env.REDIS_URL ?? 'redis://127.0.0.1:6379');
+const secret = Buffer.from(process.env.OTP_HMAC_KEY ?? '', 'base64');
+if (secret.length !== 32) throw new Error('OTP_HMAC_KEY must be 32 random bytes in base64');
+
+const TTL_SECONDS = 300;
+const MAX_TRIES = 5; // for the whole login: a Resend does not reset the count
+const redisKey = (loginId: string) => `otp:code:${loginId}`;
+const hash = (loginId: string, code: string) => createHmac('sha256', secret).update(`${loginId}:${code}`).digest('hex');
+
+/** Makes a new code and replaces any earlier one. Null once this login has used up its tries. */
+export async function newCode(loginId: string): Promise<string | null> {
+  const key = redisKey(loginId);
+  if (Number(await redis.hget(key, 'tries')) >= MAX_TRIES) return null; // a new SMS could not be used
+  const code = randomInt(0, 1_000_000).toString().padStart(6, '0');
+  await redis.multi().hset(key, { hash: hash(loginId, code) }).expire(key, TTL_SECONDS).exec();
+  return code;
+}
+
+// One script, so parallel guesses queue up: count the try, refuse above the limit, and only then compare.
+const CHECK = `
+  local stored = redis.call('HGET', KEYS[1], 'hash')
+  if not stored then return 'EXPIRED' end
+  if redis.call('HINCRBY', KEYS[1], 'tries', 1) > tonumber(ARGV[2]) then return 'TOO_MANY_TRIES' end
+  if stored ~= ARGV[1] then return 'WRONG' end
+  redis.call('DEL', KEYS[1])
+  return 'OK'`;
+
+export async function checkCode(loginId: string, code: string) {
+  const answer = await redis.eval(CHECK, 1, redisKey(loginId), hash(loginId, code), MAX_TRIES);
+  return answer as 'OK' | 'WRONG' | 'TOO_MANY_TRIES' | 'EXPIRED';
+}
+```
+
+The script counts the try first and compares second, as one step in Redis. Code that reads the count, compares and then adds one lets every parallel guess through before the first count is saved. The count belongs to the login and survives a Resend, because [NIST SP 800-63B](https://pages.nist.gov/800-63-4/sp800-63b.html) (read on 24 December 2026) says "Generating a new authentication secret SHALL NOT reset the failed authentication count". Why the hash needs a key is covered in [should you hash OTPs](/blog/should-you-hash-otp-in-database).
+
+A new login starts a new count, so also limit wrong codes per phone number, as in [OTP expiry and attempt limits](/blog/otp-expiry-attempt-limits).
+
+Your send route then needs four lines. `sendNumber` is 1 for the first code and goes up with each Resend.
+
+```typescript
+const code = await newCode(loginId);
+if (!code) throw new Error('START_AGAIN'); // out of tries: this login is over
+const order = orderFor(providers, sendNumber); // providers = providersFromEnv(), once at start-up
+const result = await sendOtp(order, { phoneNumber, code, key: `otp-${loginId}-${sendNumber}` });
+```
+
+If you will only ever use one provider, skip this step and let it do the work: leave out `variables`, and `POST /otp/verify` checks the code for you at no charge.
+
+## Run it and check every outcome
+
+Test the router with stubs that fail in each way, because the paths that matter are the ones you never see in a normal week. On 25 December 2026 the files passed `tsc` in strict mode (TypeScript 7.1) and ran on Node.js 26.4.0 with ioredis 6.2.0 and Valkey 9.1.2, against one local stub for each provider. Nothing was sent to a live API.
+
+| What the first provider did | Result | SMS sent |
+|---|---|---|
+| StartMessaging: `OTP_SEND_FAILED` | Sent by MSG91 | 1 |
+| StartMessaging: empty wallet | Sent by MSG91 | 1 |
+| StartMessaging: connection refused, or host name not found | Sent by MSG91 | 1 |
+| StartMessaging: bad number, or a fourth OTP in 5 minutes | Stopped, MSG91 not called | 0 |
+| StartMessaging: SMS sent, answer lost | Same key repeated, `sent` after 11 seconds | 1 |
+| StartMessaging: SMS sent, answer lost, then the repeat met a `429`, a `401` or a refused connection | `unknown`, MSG91 not called | 1 |
+| StartMessaging: `503` twice | `unknown`, MSG91 not called | 0 |
+| MSG91: HTTP 200 with an invalid template | Sent by StartMessaging | 1 |
+| MSG91: SMS sent, answer lost | `unknown` after 10 seconds, no repeat | 1 |
+
+For the codes, 200 parallel wrong guesses against one login reached the comparison 5 times, and the other 195 were refused. Twenty parallel copies of the right code signed in once. A Resend on the login that had used up its tries got no code and sent no SMS.
+
+The `503` row is the cost of the rule. Nothing had been sent, and the user still waited for a Resend, because from outside a `503` looks the same whether or not the SMS went out.
+
+In your application's own tests, pass a fake provider to `sendOtp` that records its input and returns `sent`. No key is needed and no SMS is paid for.
 
 ## Frequently Asked Questions
 
-**Q: Should the SMS abstraction layer live inside the application or as a separate microservice?**
+**Q: Should I fail over to a second SMS provider after a timeout?**
 
-A: For small to medium systems, hosting the abstraction layer as a shared service class inside your monolith codebase is sufficient. For distributed microservice architectures, deploying a dedicated messaging service that exposes an internal HTTP or gRPC API is a better design.
+A: Not automatically. A timeout does not tell you whether the SMS went out, so a second provider can mean two messages and two charges. Repeat the request to the first provider with the same idempotency key. If that does not answer `sent`, stop, and let the user's Resend go through the second provider.
 
-**Q: How do you handle provider-specific error codes uniformly?**
+**Q: How do I handle different error codes from each SMS provider?**
 
-A: Each provider has distinct error responses. Your adapter classes should parse these errors and translate them into a standardized enum (e.g., `INVALID_NUMBER`, `INSUFFICIENT_FUNDS`, `RATE_LIMIT_EXCEEDED`) before returning the response to the coordinator.
+A: Map them inside the adapter to a short list of reasons that your application acts on, such as bad number, number limit, busy, account and failed. Keep the provider's own code in a separate field for your logs. Anything you do not recognise should count as unknown, not as a failure.
 
-**Q: Does using multiple providers mean I have to register on multiple DLT portals?**
+**Q: Do I need DLT registration with every SMS provider?**
 
-A: Yes, if you use standard gateways. You must register your business headers and templates across each gateway's operator portal. However, by routing through StartMessaging as your primary provider, you can bypass local DLT registration requirements and start sending immediately.
+A: You register your entity, header and templates on an operator's DLT portal, not with the SMS provider, and then give the details to each provider that sends under your name. StartMessaging's OTP API sends one fixed message under its own registration, so that adapter needs none from you.
 
-**Q: Can this pattern work with message queues?**
+**Q: Can the same OTP be verified whichever provider sent it?**
 
-A: Yes. In production systems, you should avoid calling your SMS abstraction service synchronously within HTTP request cycles. Instead, queue the send job (using BullMQ or RabbitMQ) and allow background worker processes to execute the coordinator's dispatch method.
+A: Yes, if you generate the code and check it in your own backend, as here. If the provider generates it, store which provider sent it next to its request id and call that provider's verify endpoint.
 
-Ready to build a resilient messaging architecture? Sign up at [StartMessaging](https://app.startmessaging.com) to get your API keys and test your first provider adapter.
+---
+
+Start with the interface and one adapter, and add the second when you have an account that is ready to send. If the thing you want to survive is the loss of your own servers and not of a provider, read [multi-region failover for an OTP service](/blog/multi-region-failover-otp-api). To test the first adapter, [create a StartMessaging account](https://app.startmessaging.com/register).

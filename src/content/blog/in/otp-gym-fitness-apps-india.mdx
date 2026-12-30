@@ -1,89 +1,173 @@
 ---
-title: "OTP for Gym and Fitness Apps in India"
-description: "How gym, yoga and fitness apps in India use OTP for membership sign-up, class check-in, trainer access and pay-as-you-go bookings, with DLT-safe SMS templates."
+title: "OTP for Gym and Fitness Apps in India: Stop Shared Passes"
+description: "A gym app OTP should tie a membership to one phone, once, and not run at every visit. Tested entry-code sample, rules for cancelling, and the monthly cost."
 publishedAt: "2026-04-30"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: use-cases
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "gym app otp"
-  - "fitness app sms"
+  - "gym check in app india"
+  - "gym membership sharing"
   - "class check in otp"
-  - "yoga booking otp"
-  - "membership otp"
-  - "pt session otp"
+  - "fitness app otp"
+  - "yoga studio app login"
+  - "pt session confirmation"
 relatedSlugs:
   - "otp-salon-spa-booking-india"
-  - "otp-school-coaching-apps-india"
   - "otp-coworking-membership-india"
-  - "otp-hyperlocal-services-india"
+  - "otp-event-ticketing-india"
+  - "upi-autopay-otp-authentication-subscription-apps-india"
 featured: false
+summary: "Send a gym member one SMS code when they join and one when they change phones. That ties the membership to a single phone, which then shows a changing QR code at the door. A gym with 800 members needs about 110 codes a month this way, or ₹27.50. A code at every visit would take 9,600 and hold up the morning queue."
 ---
 
+A gym app OTP works best when a member meets it twice a year, not twelve times a month. Send one code when they join and one when they change phones. That ties the membership to a single phone, which then opens the door with a changing QR code. It is a cheap way to make a shared membership awkward, at ₹0.25 per delivered SMS.
 
-Indian gym, yoga and fitness apps thread between high-frequency
-        check-ins, membership lifecycle and trainer-side access. OTP is the
-        glue that lets a small front-desk team manage all of it from a phone.
+This page is for teams who build software for gyms, yoga studios and fitness chains. It answers one question: how do you stop one membership from being used by three friends without making everybody wait at the door? The examples use the StartMessaging [OTP API](/otp-api). For bookings, prepaid packages and no-shows, read [OTP for salons and spas](/blog/otp-salon-spa-booking-india), where the same flows apply.
 
+## Why not send a code at every check-in?
 
-## Why Fitness Apps Lean on OTP
+Because the queue forms at six in the morning, and an SMS code is the slowest thing you can put in it.
 
+Say 150 members arrive between 6 and 7 a.m. at one tablet. These timings are assumptions, so time your own door.
 
-- Members rarely download the app before signing up.
-- Class check-ins must be 5-second fast.
-- Trainers need to authenticate without sharing passwords.
-- Membership renewals are SMS-driven.
+| Check-in | Time for each person | Tablet time for 150 people |
+|---|---|---|
+| Scan a QR code from the app | 3 seconds | 7.5 minutes |
+| Wait for an SMS and type a code | 25 seconds | 62.5 minutes, longer than the hour |
 
+A code at the door also fails at its own job. A friend who has borrowed the membership rings the member and asks for the six digits. The SMS says "Do not share this code with anyone", and people share it anyway when both sides want them to.
 
+A basement gym with no signal has a third problem: the message does not arrive at all. A QR code drawn by the app needs no signal at the door.
 
-## OTP Flows
+## How do you tie a membership to one phone?
 
+Use the SMS code once, then let the phone prove itself. Each membership has one active phone, and moving it signs the old one out.
 
-- Sign-up OTP.
-- Class booking confirmation OTP.
-- Class check-in OTP at the gym.
-- Trainer schedule OTP.
-- Membership renewal SMS.
+1. The member signs in with a mobile number. Your server finds the membership and calls `POST /otp/send` with the number **saved on it**, not with a number from the request.
+2. The member types the code. `POST /otp/verify` allows 3 tries in 5 minutes, and a code works once.
+3. Your server creates 32 random bytes, saves them on the membership as its device key, and gives them to the app. The app keeps them in the phone's secure storage. Mark the key as never backed up, or a restored backup carries it to a second phone.
+4. A sign-in on another phone repeats these steps. The new key replaces the old one, so the first phone stops opening the door that second.
+5. Record every move. Two in a month is a new handset and a repair. Six in a month is a shared membership.
 
+After the second move in a month, ask the member to come to the desk, where staff compare the face with the photo on file. **A photo on the staff screen at each scan is worth more than any code.** It is the only check here that looks at the person.
 
+## What does the changing QR code look like?
 
-## Class Check-In Patterns
+It is the member's id, the current half-minute and a signature made with the device key. The app draws a new one every 30 seconds. The server accepts one for up to a minute, and then no other code from that member for about 10 minutes.
 
-Two common designs:
+```js
+import { createHmac, timingSafeEqual } from 'node:crypto';
 
+const SLOT_MS = 30_000;
+const sign = (deviceKey, text) =>
+  createHmac('sha256', deviceKey).update(text).digest('base64url');
 
+// In the member's app. deviceKey is the 32 random bytes this phone received
+// when its OTP was verified. serverNow is your server's time in milliseconds,
+// carried forward by the phone's uptime. Never pass the phone's own clock.
+export function entryCode(memberId, deviceKey, serverNow) {
+  const text = `${memberId}.${Math.floor(serverNow / SLOT_MS)}`;
+  return `${text}.${sign(deviceKey, text)}`;
+}
 
-- **QR + OTP:** member scans a QR on the wall, gets an OTP by SMS, types into a kiosk. Survives bad Wi-Fi.
-- **Self-serve OTP:** member opens app, taps check-in, OTP arrives — front desk verifies on their phone.
+// On your server. findMember returns { deviceKey, activeUntil } or null.
+// activeUntil is in milliseconds. claimSlot runs the UPDATE shown below and
+// returns true only when it changed one row.
+export async function checkEntry(scanned, { findMember, claimSlot, now = Date.now() }) {
+  const match = /^([A-Za-z0-9-]{1,40})\.(\d{1,12})\.([A-Za-z0-9_-]{43})$/.exec(scanned);
+  if (!match) return 'unreadable';
+  const [, memberId, slotText, given] = match;
 
+  const age = Math.floor(now / SLOT_MS) - Number(slotText);
+  if (age < 0 || age > 1) return 'old_code';
 
+  const member = await findMember(memberId);
+  // Unknown member, no phone tied yet, or a damaged key.
+  if (!(member?.deviceKey?.length >= 32)) return 'refused';
+  const wanted = sign(member.deviceKey, `${memberId}.${slotText}`);
+  if (!timingSafeEqual(Buffer.from(given), Buffer.from(wanted))) return 'refused';
+  // Written this way round so that a missing or unreadable date keeps the door shut.
+  if (!(member.activeUntil > now)) return 'expired_membership';
 
-## Trainer-Side Auth
+  return (await claimSlot(memberId, Number(slotText))) ? 'open' : 'already_used';
+}
+```
 
-Trainers should never share the front-desk password. Issue them
-        phone-based OTP login with role-based permissions. Sensitive actions
-        (price overrides, membership refunds) require fresh OTP.
+`claimSlot` is one statement, so two doors scanning at the same moment cannot both win. The 20 is the gap in half-minutes, so a member who has just come in cannot let a friend in with the next code.
 
+```sql
+UPDATE members
+SET last_entry_slot = :slot
+WHERE id = :id
+  AND (last_entry_slot IS NULL OR last_entry_slot <= :slot - 20);
+```
 
-## Membership Lifecycle SMS
+We ran both on 25 December 2026 in Node.js 26.4 with a local SQLite table. A fresh code opened the door once. These were all refused: the same code again, the next code at a second door, a minute-old code, a code from a replaced phone, and one with another member's id. So were a lapsed membership, an end date that was missing or typed as text, and a missing, empty or short device key. Of 50 scans of one code sent together, one opened the door, and the same member got in again 10 minutes later. We did not run it on a phone, and the SMS steps were not run against the live API.
 
+**Do not trust the phone's clock.** In our test a code made for 12 hours ahead was refused at once and opened the door 12 hours later. A member could set the clock to tomorrow and send a friend that code today. So take the time from your server whenever the app is online, and count forward from the phone's uptime. Uptime starts again at zero when the phone restarts, so the app then needs a moment of signal before it can draw a code.
 
-- Welcome SMS — transactional.
-- Renewal reminder T-15d, T-3d, T-1d — service-explicit.
-- Renewal payment OTP — bank-issued.
-- Cancellation confirmation — transactional.
+Even so, a screenshot works for up to a minute if the friend is standing at the door, which is why the photo check stays. Someone who steps out and returns within 10 minutes is let in by the desk.
 
+## What about classes and personal training sessions?
 
+Neither needs an SMS. The phone is already tied to the member, so a tap in the app carries the same weight as a code.
 
-## FAQ
+- **Class booking:** the member taps to book and to cancel. The entry scan marks them present.
+- **Personal training:** a trainer paid by the session has a reason to record one that never happened. When the trainer ends a session, send the member's app a prompt: "End session 7 of 20 with your trainer?" The balance moves only when the member taps yes.
+- **A member with no smartphone:** the desk finds them by name and photo. Do not make them buy a phone to use a gym.
+- **Staff and trainers:** give each person a login of their own by mobile number, with a code on a new device. A shared desk password is how free months get added.
 
-[StartMessaging](/dlt-free-otp) handles
-        sign-up, check-in and renewal OTP traffic on a single API key — at
-        Rs 0.25 per OTP regardless of how lumpy your check-in pattern is.
+## Can you ask for a code when a member cancels?
 
-## Related reading
+One code is reasonable if the member is not signed in. A visit to the desk, a phone call or a form that nobody answers is not. The [Guidelines for Prevention and Regulation of Dark Patterns, 2023](https://consumeraffairs.gov.in/public/upload/files/The%20Guidelines%20for%20Prevention%20and%20Regulation%20of%20Dark%20Patterns,%202023_1732707717.pdf), read on 25 December 2026, forbid a "subscription trap". They define it as, among other things, "making cancellation of a paid subscription impossible or a complex and lengthy process" or "hiding the cancellation option". They apply to platforms and sellers that offer goods or services in India.
 
-- [OTP for Salon and Spa Booking Apps in India](/blog/otp-salon-spa-booking-india)
-- [OTP for School and Coaching Apps in India](/blog/otp-school-coaching-apps-india)
-- [OTP for Coworking and Membership Apps in India](/blog/otp-coworking-membership-india)
+From 1 January 2027 the amended E-Commerce Rules also require e-commerce entities to follow these Guidelines, audit themselves every year and display a certificate of compliance. That is from the Press Information Bureau's release of 10 September 2026 (ID 2308759), read on 25 December 2026. Ask your adviser whether your app counts as one.
+
+So put "Cancel membership" and "Pause" beside "Renew", at the same size. A signed-in member on their own phone needs no code. If the fee is collected by an automatic mandate, cancel the mandate in the same step, or the bank will try again next month. The [UPI AutoPay guide](/blog/upi-autopay-otp-authentication-subscription-apps-india) covers those mandates. This is informational content, not legal advice.
+
+## What does it cost, and which messages are not ours?
+
+₹27.50 a month for the gym below. All volumes are assumptions: 800 active members who visit 12 times a month.
+
+| Code | OTPs a month | Cost at ₹0.25 |
+|---|---|---|
+| New members | 60 | ₹15 |
+| Members changing phones | 40 | ₹10 |
+| Staff and trainers on a new device | 10 | ₹2.50 |
+| **Total** | **110** | **₹27.50** |
+| With a code at every visit instead of the QR code | 9,600 more | ₹2,400 more |
+
+Codes are charged only when the operator confirms delivery, and verifying is free. The only thing added is Razorpay's gateway fee when you top up: 2% plus GST on that fee, about ₹24 on ₹1,000.
+
+Every OTP is the same SMS: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." The self-serve API therefore cannot send a welcome message, a renewal reminder, a payment receipt or a cancellation notice. Send those by email or app notification, or as templates from your own WhatsApp Business Account through the [WhatsApp API](/whatsapp). An offer such as "renew now and get a month free" is marketing, so it needs the member's agreement.
+
+## In what order should you build it?
+
+1. Finish KYC and mobile verification on the StartMessaging account. It takes 1 to 2 business days, and sending answers `403` until then.
+2. Take a photo of every member at the desk. This alone cuts the easiest sharing.
+3. Add sign-in with a code, one phone for each membership, and a log of moves.
+4. Put the QR code in the app, and run it beside the old register for a week.
+5. Add the pause and cancel buttons.
+
+Then watch four numbers: moves per member each month, entries refused as `already_used`, members let in by hand, and codes that end `failed` in `GET /messages/:id`. An office with desks and guests has a different problem, because the member there is a company: see [OTP for coworking spaces](/blog/otp-coworking-membership-india).
+
+## Frequently Asked Questions
+
+**Q: Can an OTP stop people from sharing a gym membership?**
+
+A: Not by itself, because a member can read a code to a friend. Tying the membership to one phone, limiting how often it can move and showing staff the member's photo at each scan make sharing hard enough that few people bother.
+
+**Q: Should a gym send an OTP at every check-in?**
+
+A: No. It slows the busiest hour, costs more and fails where there is no signal. Use one code to set up the phone and a changing QR code at the door.
+
+**Q: Can the OTP SMS carry our gym's name or a renewal date?**
+
+A: No. The self-serve OTP API sends one fixed text from a fixed sender. Put your name on the screen where the code is typed, and send renewal dates by email, app notification or WhatsApp.
+
+---
+
+Start with the photo and the one-phone rule, and leave the door alone until both work. [Create a StartMessaging account](https://app.startmessaging.com/register) to begin the KYC.

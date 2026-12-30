@@ -1,8 +1,8 @@
 ---
-title: "SMS OTP for India's Digital Health Apps: Compliance Guide (2026)"
-description: "Learn how to integrate the abdm otp verification india flows. A technical guide on telemedicine patient verification, ABHA ID linking, and pharmacy compliance."
+title: "SMS OTP for India's Digital Health Apps: Compliance Guide (2027)"
+description: "SMS OTP for digital health apps in India: where ABDM, the Telemedicine Practice Guidelines and the DPDP Act ask for an OTP, where they do not, and the cost."
 publishedAt: "2026-07-16"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: "use-cases"
 country: "in"
 author: "StartMessaging Team"
@@ -14,310 +14,260 @@ keywords:
   - "hospital sms otp india developer"
   - "online pharmacy otp india compliance"
   - "ayushman bharat otp developer"
-  - "health app otp india 2026"
+  - "health app otp india 2027"
 relatedSlugs:
   - "sebi-2fa-otp-trading-app-developer-guide-india-2026"
   - "dpdp-act-sms-otp-india-developer-compliance-guide-2027"
   - "irdai-otp-rules-insurance-india"
-  - "rbi-authentication-directions-2025-developer-guide"
   - "whatsapp-otp-india-developer-guide-authentication-template-sms-fallback"
 featured: false
-image: "/blog/images/sms-otp-digital-health-india-abdm-teleconsultation-2026.webp"
+summary: "A health app in India sends its own SMS OTP for patient login, for ABDM's user-initiated record linking and for report access. Only the linking OTP is asked for in an official document. For ABHA creation UIDAI or ABDM sends the code, consent is approved in the ABHA app, and each delivered OTP costs ₹0.25."
 ---
 
-Ravi stared at the red validation failures on the staging logs of HealthSet, a Delhi-based telemedicine and diagnostics platform. The company's compliance auditor had just flagged their digital prescription module. The platform allowed registered medical practitioners to conduct video teleconsultations and issue digital prescriptions, but patient identity verification was handled via a simple persistent session cookie. Under the National Medical Commission (NMC) guidelines and the Ayushman Bharat Digital Mission (ABDM) framework, this flow was non-compliant. Before generating a prescription or linking diagnostic results to an Ayushman Bharat Health Account (ABHA), developers must verify patient consent and identity using a secure, real-time mechanism: a mobile-bound SMS OTP. For Ravi's team, a simple system upgrade turned into a refactoring task covering regulatory verification pipelines, custom [DLT template](/blog/dlt-template-variables-rules-india) registration, and high-stress delivery mechanics. This guide details how to implement compliant and reliable healthcare verification flows for Indian digital health platforms.
+A digital health app in India sends its own SMS OTP in three places: patient login, ABDM's user-initiated record linking, and access to a report or prescription. Only the linking OTP is asked for in an official document, where ABDM's developer documentation tells a facility to "Send an OTP to the mobile number you hold for the patient". Each delivered OTP costs ₹0.25.
 
----
+This guide is for a developer adding OTP to a healthcare app in India: teleconsultation, hospital, lab or pharmacy. It reads the National Health Authority's ABDM documents, the Telemedicine Practice Guidelines and the DPDP Act and Rules for what each says about an OTP. Your own codes go out through the [StartMessaging OTP API](/otp-api) as one fixed message, with no DLT registration on your side.
 
-## Why Healthcare Is a High-Stakes OTP Vertical in India
+Neither the telemedicine guidelines nor the Drugs and Cosmetics Act mandates an OTP, and our API sends one fixed OTP message: it cannot carry ABHA or prescription text.
 
-Healthcare applications operating in India face different authentication requirements than standard consumer platforms. When building a retail e-commerce or gaming application, a login or verification failure represents lost engagement or transaction drop-off. In digital health systems, verification failures can directly impact clinical safety and regulatory compliance.
+> This is informational content, not legal advice.
 
-There are three primary reasons patient identity verification has a higher risk profile:
+## Where does a health app send an SMS OTP?
 
-1. **Clinical and Legal Security:** Linking medical data to the incorrect patient profile creates significant clinical risks. If a patient is granted access to another citizen's lab results, medical history, or digital prescriptions, it constitutes both a HIPAA-style data breach under Indian data protection laws and a clinical hazard if doctors make decisions based on mismatched records.
-2. **Overlapping Regulatory Frameworks:** Healthtech platforms operate under multiple regulatory structures simultaneously. This includes the Ayushman Bharat Digital Mission (ABDM) overseen by the National Health Authority (NHA), the NMC Telemedicine Practice Guidelines, the Drugs and Cosmetics Act (governing online pharmacies), and the Digital Personal Data Protection ([DPDP](/blog/dpdp-act-sms-otp-india-developer-compliance-guide-2027)) Act.
-3. **High-Stress Scenarios:** Patient-facing verification often occurs during high-stress situations. A caregiver attempting to retrieve critical ICU diagnostic reports at midnight, or a patient verifying their profile for an emergency teleconsultation, has a low tolerance for authentication delays. A failed OTP in these moments has human consequences beyond a poor digital user experience.
+In three flows of its own, and in none of ABDM's identity or consent steps. The table separates the two.
 
-| Indian Digital Health Segment | Regulatory Authority | Verification Trigger | Required Action |
-| :--- | :--- | :--- | :--- |
-| **ABDM / ABHA Portals** | National Health Authority (NHA) | ABHA ID Creation & Linking | OTP verification against Aadhaar-linked mobile registry. |
-| **Teleconsultation Apps** | National Medical Commission (NMC) | Session Initialization | Identity verification before consultation and prescription delivery. |
-| **Online Pharmacies** | State Licensing & Drugs Act | Scheduled Drug Dispensing | OTP confirmation at prescription upload for Schedule H/H1 drugs. |
-| **Diagnostic Labs** | NHA & DPDP Registry | Report Access Control | Identity verification before releasing diagnostic data. |
+| Flow | Trigger | Who sends the code | Asked for in an official document? |
+|---|---|---|---|
+| Patient login | Sign-up, a new device or an expired session | Your app, by SMS | No. The telemedicine guidelines list a phone number among the ways to confirm identity |
+| ABDM user-initiated linking | The ABDM gateway calls `link/care-context/init` on your system | Your facility, by SMS or email | Yes, in ABDM's developer documentation |
+| Report or prescription access | A patient opens a report or prescription link | Your app, by SMS | No. It is a safeguard you choose |
+| ABHA creation with Aadhaar | A person gives an Aadhaar number | UIDAI, to the mobile number linked with the Aadhaar number | Not your SMS |
+| Consent to share records | Another facility asks for a patient's records | Nobody: the patient approves in the ABHA app | Not your SMS |
 
-India's digital health infrastructure is scaling rapidly. As of 2026, the unique Ayushman Bharat Health Account registry exceeds 600 million users, driving demand for compliant patient-verification systems. Developer teams must build robust authentication architectures to meet these regulatory standards.
+For the three flows that are yours, the message is the same fixed text every time: `Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.` It cannot name your hospital, the ABHA programme or an order. A code is valid for 5 minutes and allows 3 tries.
 
----
+### Patient login before a consultation
 
-## ABDM and Health ID (ABHA) Verification: The OTP Requirement
+Send the code at sign-up, on a new device or when a session has expired, and again when the patient taps to join if the session is old. Send it while the patient is on the screen, not minutes ahead, because the code lasts 5 minutes. It replaces a password, or a phone field nobody checked.
 
-The Ayushman Bharat Digital Mission (ABDM) is a key initiative in India's digital health infrastructure. ABDM introduces a unified 14-digit identifier: the Ayushman Bharat Health Account (ABHA). This ID serves as the master index for a patient's health records across hospitals, clinics, and diagnostics centers. Linking clinical records to an ABHA ID requires verification.
+What it proves is narrow: the person in the session holds the phone number on the record at that moment. It does not confirm a name or an age, which the guidelines expect the doctor to confirm as well. Tell patients that nobody from the clinic will ask for the code on a call; the guide to [OTP flows that resist social engineering](/blog/otp-social-engineering-smishing-prevention-india-developer-2026) covers the screen copy. Walk-in registration and appointment flows are in the older [OTP for healthcare and telemedicine apps](/blog/otp-healthcare-telemedicine) post.
 
-### 1. The Two Primary ABDM Verification Flows
+### ABDM user-initiated linking
 
-Developers integrating their platforms with the ABDM API sandbox encounter two main verification flows:
+This is the one ABDM step where the SMS is yours. A patient searches for their records at your facility from a personal health record app, picks the visits to link, and the ABDM gateway calls `link/care-context/init` on your system. The ABDM Developer Portal's [Milestone 2 page](https://docs.abdm.gov.in/docs/hiecm/v3/milestones/m2), last updated on 4 October 2026 and read on 25 December 2026, then lists three steps:
 
-- **ABHA Creation:** When a new user registers an ABHA ID, the platform requests their Aadhaar number or mobile number. The National Health Authority (NHA) gateway triggers an OTP sent to the citizen's registered mobile number. Your backend must submit this OTP back to the NHA APIs to complete the registration.
-- **ABHA Linking:** When an existing ABHA holder links their health record locker to your application, the platform triggers an ABHA transaction flow. The user enters their ABHA ID, and a consent request OTP is sent to their registered mobile number. Your app submits the code to verify consent before pulling or pushing health documents.
+- "Your system prepares OTP verification."
+- "An OTP is sent to the patient's mobile. The user enters the OTP received on the mobile."
+- "Your system validates the OTP and confirms the link."
 
-### 2. DLT Template Compliance for ABDM Messages
+The portal's page for the `on-init` answer names the sender: "Send an OTP to the mobile number you hold for the patient." The medium you report back is `MOBILE` or `EMAIL`. The patient is waiting inside the app, so send at once. The number is the one in your own records for that patient.
 
-Because mobile verification is a regulatory requirement, all [transactional SMS](/blog/how-to-send-transactional-sms-india) templates must be registered on Indian Distributed Ledger Technology (DLT) portals under the transactional category. The NHA requires strict template structures containing approved ABHA branding.
+The other route, HIP-initiated linking, starts from your side with the patient's ABHA details, and the same page says "a link token valid for six months is generated". Its listed steps include no OTP sent by the facility.
 
-```
-Your OTP for linking Ayushman Bharat Health Account (ABHA) on [App Name] is [OTP]. Valid for 10 minutes. Do not share. - [SENDER_ID]
-```
+### Report and prescription access
 
-To prevent carrier filtering and message blocks under TRAI rules, ensure your DLT PE-ID ([Principal Entity](/blog/peid-registration-india) ID) is bound to these templates. StartMessaging provides transactional routing options that simplify these template approvals, enabling teams to deploy ABDM integrations without managing complex carrier registrations.
+An OTP before a report or prescription opens replaces a link that anyone can forward. No document we read asks for it. The guidelines tell the doctor to give the patient a "photo, scan, digital copy of a signed prescription or e-Prescription" by "email or any messaging platform", and say nothing about how the link is protected.
 
----
+Two cases need a decision in your data model, not in the SMS.
 
-## Teleconsultation OTP: NMC Telemedicine Guidelines
+- **Family members.** The guidelines let a caregiver consult for a patient: "a family member, or any person authorized by the patient". For a minor, a consultation is allowed "only if the minor is consulting along-with an adult whose identity needs to be ascertained". Verify the caregiver's number, and store the patient and the relationship as separate fields.
+- **Medicine orders.** An OTP at order confirmation is your choice. The SMS cannot carry an order number or a medicine's name, so show the order on the screen where the code is typed. That also keeps a medicine's name out of the SMS inbox.
 
-The Telemedicine Practice Guidelines issued by the National Medical Commission (NMC) establish the rules for online consultations in India. Under these guidelines, registered medical practitioners (RMPs) must verify patient identity before conducting a video or audio consultation that results in a prescription.
+## What do the rules say, document by document?
 
-For digital health platforms, this identity check is implemented using phone-bound OTP verification at the start of the consultation session.
+Four sets of documents apply, and only ABDM's developer documentation asks for an OTP that you send. Each was read on the date shown.
 
-```
-User Schedules Consult ➔ Requests Phone OTP ➔ Verify OTP in App 
-  ➔ Patient Flagged as "Verified" ➔ Video Session Launches ➔ Doctor Generates Prescription
-```
+| Document | From | On identity and consent | An OTP you send? |
+|---|---|---|---|
+| ABDM Developer Portal, Milestones 1 to 3 | National Health Authority; pages updated 3 and 4 October 2026 | ABHA creation, record linking and consent requests | Yes, for user-initiated linking only |
+| Health Data Management Policy | National Health Authority, on `abdm.gov.in` | Valid consent, privacy notice, voluntary participation | Not mentioned |
+| Telemedicine Practice Guidelines | Board of Governors in supersession of the Medical Council of India, 25 March 2020 | Identity of doctor and patient, consent to the consultation | Not mentioned |
+| DPDP Act, 2023 and DPDP Rules, 2025 | Ministry of Electronics and Information Technology | Notice, consent, retention, children | Not mentioned |
 
-A teleconsultation platform that allows doctors to issue digital prescriptions without verifying the patient's identity via OTP is non-compliant with NMC guidelines. 
+### ABDM: who sends which OTP
 
-### 1. Flow Integration Checklist
+The ABHA number is ABDM's identifier, and on the Aadhaar route UIDAI sends the OTP that creates it. The Developer Portal's Milestone 1 page (read on 25 December 2026) says "ABHA is a 14-digit unique health identifier issued to an individual upon successful completion of the prescribed verification process". Its endpoint page for the first call says: "UIDAI sends an OTP to the mobile number linked with the Aadhaar number." The same page describes the `otpSystem` field as the "System that generates and delivers the OTP", with `aadhaar` for UIDAI and `abdm` for ABDM. Your app collects that code and passes it to ABDM, encrypted. You send no SMS and pay us nothing for it.
 
-- **Booking Consent:** When booking an appointment, the user registers their mobile number.
-- **Pre-Session Verification:** Five minutes before the video consultation launches, the app sends an SMS OTP. The patient must enter this code to open the session link.
-- **Verification Flag:** The doctor's interface displays a "Verified Patient" badge once the code is successfully matched. If the check is bypassed, the platform's prescription generation module remains locked.
-- **Prescription Access Control:** When the consultation completes, the platform sends a secure link to the digital prescription PDF. Accessing or downloading this document triggers a second OTP check, creating a secure audit trail.
+Three more points from the same pages matter to a developer.
 
-### 2. The Caregiver Verification Model
+1. **Consent comes before the Aadhaar number.** "Before your system sends a person's Aadhaar number, show them the terms and conditions below and collect their agreement". Keep a record that they agreed.
+2. **OTP is not the only route.** The page also describes ABHA creation by face authentication, for "Individuals who are unable to use OTP-based authentication", and by fingerprint or iris.
+3. **Consent to share records is approved in an app.** "The consent manager notifies the patient in the ABHA app that a consent request is pending. The patient approves the consent in the ABHA app."
 
-In family healthcare, a parent often books consultations for a minor child, or a caregiver manages appointments for elderly relatives. In these scenarios, the phone number belongs to the booking party, not the patient. 
+The National Digital Health Mission: Health Data Management Policy, read on 24 December 2026 in the copy on `abdm.gov.in`, sets the consent standard behind all of this. Clause 9.1: "Data fiduciaries can collect or process personal data only with the consent of the data principal." Clause 9.2 counts consent as valid only if it is free, informed, specific, clearly given and capable of being withdrawn at any time. The Policy also says participation is voluntary and that refusing Aadhaar "would not result in the denial of access to any health facility or service". It does not mention an OTP.
 
-To remain compliant, implement a distinct consent flow: verify the booking party's mobile number via OTP, but document the patient's details and relationship separately in the session metadata log.
+### Telemedicine Practice Guidelines: identity, not OTP
 
----
+The guidelines require that doctor and patient know who the other is; they do not name a method. They were issued on 25 March 2020 by the Board of Governors in supersession of the Medical Council of India, as Appendix 5 to the Indian Medical Council (Professional Conduct, Etiquette and Ethics) Regulations, 2002. We read the [copy on the Health Ministry's eSanjeevani site](https://esanjeevani.mohfw.gov.in/assets/guidelines/Telemedicine_Practice_Guidelines.pdf) on 24 December 2026 and searched it: the word OTP does not appear.
 
-## Online Pharmacy OTP: Drugs and Cosmetics Act Compliance
+- **Identity.** Paragraph 3.2.2: "An RMP should verify and confirm patient's identity by name, age, address, email ID, phone number, registered ID or any other identification as may be deemed to be appropriate." RMP is the registered medical practitioner.
+- **Follow-ups.** The doctor "should be reasonably convinced that he/she is communicating with the known patient, for e.g. if the patient is communicating with RMP through the registered phone number or registered email id".
+- **Consent.** Paragraph 3.4.1: "If, the patient initiates the telemedicine consultation, then the consent is implied". Explicit consent is needed when a health worker, the doctor or a caregiver starts it, and paragraph 3.4.3 lets it be recorded "in any form".
+- **Platforms.** Paragraph 5.1 obliges a platform to ensure that patients are consulting practitioners "duly registered with national medical councils or respective state medical council". The identity duty in section 3 is written for the doctor.
+- **Medicines.** Schedule X medicines and narcotic and psychotropic substances cannot be prescribed by telemedicine at all. A doctor who sends a prescription straight to a pharmacy "must ensure explicit consent of the patient".
 
-Online pharmacy platforms in India operate under the Drugs and Cosmetics Act and its subsequent e-pharmacy amendments. Dispensing Schedule H and Schedule H1 drugs—such as antibiotics, psychotropics, and cardiac medicines—requires verifying user identity and obtaining a valid prescription.
+So an OTP on the registered number supports the phone-number part of that check. The text does not say an OTP satisfies it, and neither do we.
 
-A standard consumer login OTP is insufficient for dispensing scheduled drugs. E-pharmacies must implement transaction-specific verification at the point of order placement.
+The National Medical Commission still works from this text. Its [public notice of 13 October 2026](https://nmc.org.in/whats-new/download/1878) (No. R-19022/25/2026/Ethics, read on 25 December 2026) cites "the Telemedicine Practice Guidelines, 2020" and tells healthcare establishments to keep electronic records with "appropriate security measures, audit trails, authentication logs, date and time stamps". The notice is about doctors signing records remotely and does not mention OTP; the habit it asks for, a dated log of every authentication, is the one to copy for patient OTP checks.
 
-```
-Upload Prescription PDF ➔ Select Medicines ➔ Checkout 
-  ➔ Dispatch Prescription Dispensing OTP (Contains Medicine & Order ID) ➔ Verify OTP ➔ Pharmacist Audits Order
-```
+On pharmacies, the Health Ministry published draft e-pharmacy rules as G.S.R. 817(E) on 28 August 2018. Its Press Information Bureau release of 25 June 2019, read on 25 December 2026, said "no timeline for finalization of the rules can be provided". None of the documents above contains an OTP requirement for dispensing.
 
-### 1. DLT Template for Prescription Dispensing
+### DPDP: what applies to an OTP record
 
-To satisfy compliance audits and prevent social engineering attacks, use transaction-specific OTP messages containing the order ID and primary medicine name.
+A patient's mobile number is personal data, and the DPDP Act sets up no separate class of sensitive personal data for health records. Section 2(t) defines personal data as "any data about an individual who is identifiable by or in relation to such data". Sensitivity enters once, in section 10(1)(a): "the volume and sensitivity of personal data processed" is a factor when the Government notifies a Significant Data Fiduciary, which carries extra duties, so a large health platform should watch for that notification. The phrase "sensitive personal data" in ABDM's Policy is defined there by pointing to the IT Rules of 2011. The Act and the DPDP Rules, 2025 were read on 25 December 2026 in the copies on `meity.gov.in`.
 
-- **DLT Template Structure:** `Your OTP to confirm prescription-based order #[ORDER_ID] for [MEDICINE_NAME] on [PHARMACY_NAME] is [OTP]. Valid for 10 minutes. Do not share. - [SENDER_ID]`
-- **Rendered Message:** `Your OTP to confirm prescription-based order #98412 for Amoxycillin on HealthSet is 921048. Valid for 10 minutes. Do not share. - HLTHST`
+- **Consent.** Section 6(1) limits consent to what the purpose needs, and its own illustration is a telemedicine app that asks for the phone's contact list: consent covers "the processing of her personal data for making available telemedicine services" and not the contacts.
+- **Retention.** Rule 8(3) has you keep personal data and logs of the processing "for a minimum period of one year from the date of such processing", then erase them unless another law requires longer. The earlier advice here to purge OTP logs after 90 days was wrong. Medical records follow their own retention rules.
+- **Security.** Rule 6(1)(a) names "encryption, obfuscation, masking or the use of virtual tokens". A plain SHA-256 of a 10-digit number can be reversed by trying every number, so use a keyed hash or a token.
+- **Children.** Section 9(1) asks for a parent's verifiable consent. The Fourth Schedule lifts that for a clinical establishment or healthcare professional where "Processing is restricted to provision of health services to the child". A booking app should check which of the two it is.
+- **Dates.** MeitY's release of 14 November 2026 (Press Information Bureau release ID 2336151) says these duties "are scheduled to come into effect on 13 May 2027".
 
-### 2. Data Privacy and DPDP Act Compliance
+You stay responsible for an SMS provider's processing under section 8(1). The [DPDP Act and SMS OTP guide](/blog/dpdp-act-sms-otp-india-developer-compliance-guide-2027) covers the notice and the contract.
 
-Prescription data, including specific drug names and patient conditions, is classified as sensitive health data under the Digital Personal Data Protection (DPDP) Act. The verification logs that link a citizen's phone number to a specific prescription order contain personal information that must be protected.
+### What we could not confirm
 
-To ensure compliance:
-- Hash phone numbers in the operational transaction logs using a secure hashing algorithm like SHA-256.
-- Do not store raw OTP codes in the database.
-- Purge patient-linked OTP log details after 90 days, retaining only anonymized counts for volume reporting.
+Three things, as of 25 December 2026.
 
----
+- **Final e-pharmacy rules.** We did not find a notification that finalises the 2018 draft.
+- **The number of ABHA accounts.** ABDM's public dashboard did not load for us, so this page gives no count.
+- **Whether the Health Data Management Policy has been revised.** The copy we read carries the National Digital Health Mission title. The National Health Authority put a draft revision out for comment in April 2022; we could not open that page or confirm whether it was finalised, so check the clause numbers against the current copy.
 
-## OTP Architecture for Healthcare: The Reliability Standard
+## What does OTP cost a health app?
 
-Healthcare applications face unique accessibility challenges compared to standard consumer platforms. System design must accommodate these specific user demographics and operational contexts:
+₹0.25 for each OTP that is delivered, so the bill is your OTP count times ₹0.25. A failed message is not charged, and verifying is free. The OTPs that UIDAI or ABDM sends for ABHA creation cost you nothing from us.
 
-### 1. Supporting Older Demographics
+Say a teleconsultation app sends two OTPs per consultation, one at login and one when the report or prescription opens: 2 × ₹0.25 = ₹0.50 a consultation. The last column adds resends at 10% of sends, a made-up share; measure your own.
 
-A significant portion of healthcare users in India are elderly citizens (aged 60 and above). These users often have lower digital literacy, may use feature phones, or rely on basic network signals. To support this demographic, implement the following UX patterns:
+| Consultations a month | OTPs at two each | Cost at ₹0.25 | With 10% resends |
+|---|---|---|---|
+| 2,000 | 4,000 | 4,000 × ₹0.25 = ₹1,000 | 4,400 × ₹0.25 = ₹1,100 |
+| 20,000 | 40,000 | 40,000 × ₹0.25 = ₹10,000 | 44,000 × ₹0.25 = ₹11,000 |
+| 2,00,000 | 4,00,000 | 4,00,000 × ₹0.25 = ₹1,00,000 | 4,40,000 × ₹0.25 = ₹1,10,000 |
 
-- **Simpler UI:** Avoid complex autofill inputs that hide code entry. Use large text input fields.
-- **Extended Expiry Window:** Set OTP validity to 15 minutes instead of the standard 5 minutes to give users sufficient time to read and input the code.
-- **Voice OTP Fallback:** Provide a prominent "Call me to verify" voice OTP option. If the SMS OTP is delayed due to carrier issues, the platform can fall back to an IVR voice call.
+The money sits in a prepaid INR wallet with no monthly fee. Razorpay's gateway fee, 2% plus GST on that fee, is added at checkout: about ₹24 on a ₹1,000 top-up. A record-linking OTP adds one more message for each linking attempt. Payments inside a health app fall under RBI's rules, covered in [OTP for fintech](/blog/otp-fintech-india), and health insurance flows in [OTP for insurance apps](/blog/otp-insurance-apps-india).
 
-### 2. Low-Latency Delivery for High-Stress Moments
+## How do you set it up?
 
-A patient trying to retrieve lab results or access an emergency teleconsultation requires fast verification. Delayed codes lead to user frustration and support escalations. Platforms require Tier-1 direct route SMS delivery with a p50 latency of under 5 seconds to ensure reliable access.
+Six steps, in this order.
 
-### 3. Rural Network Coverage
+1. **Create an account and finish KYC.** Sending answers `403 FORBIDDEN` until mobile verification and KYC are done, and approval usually takes 1 to 2 business days, so start this first.
+2. **Name each check.** Login, record linking, report access. Write each purpose into your consent notice.
+3. **Send.** `POST /otp/send` with the patient's `phoneNumber` in `+91` format. Leave out `variables` and the API generates a 6-digit code.
+4. **Keep `data.requestId` on the server.** The code itself is never returned to you, so it cannot end up in your logs.
+5. **Verify.** `POST /otp/verify` with that `requestId` and the code the patient typed. Handle `OTP_INVALID`, `OTP_ATTEMPTS_EXCEEDED`, `OTP_EXPIRED` and `OTP_ALREADY_VERIFIED`.
+6. **Record the result.** Patient reference, purpose, `requestId` and `verifiedAt`. That row is your authentication log.
 
-The ABDM is designed to reach rural and tier-3 communities across India. A healthcare platform must deliver OTPs to users on BSNL and MTNL networks in remote regions. Implementing a robust voice fallback ensures coverage in areas with poor cellular data connectivity.
-
-### 4. Implementation Code: Healthcare OTP Verification Flow
-
-Let's build a Node.js/Express implementation that handles healthcare OTP verification, sets a 15-minute expiration window, and manages the voice fallback cascade (SMS through StartMessaging, voice through a separate voice provider, since StartMessaging does not offer voice OTP).
+The two routes below do steps 3 to 6 in Node.js with Express. They were run against a local stand-in for the two endpoints, not against the live API.
 
 ```javascript
-// healthOtpService.js
+// health-otp.js: Node.js 18 or later, Express
 import express from 'express';
-import { createClient } from 'redis';
-import crypto from 'node:crypto';
+import { randomUUID } from 'node:crypto';
+
+const API = 'https://api.startmessaging.com';
+const KEY = process.env.STARTMESSAGING_API_KEY;
+
+// checkId -> { requestId, purpose, patientRef }. Use Redis or a table in production.
+const pending = new Map();
 
 const app = express();
 app.use(express.json());
 
-const redisClient = createClient({ url: process.env.REDIS_URL || 'redis://localhost:6379' });
-await redisClient.connect();
-
-const HEALTH_OTP_EXPIRY_SECONDS = 900; // 15 minutes for accessibility
-
-/**
- * Endpoint: Request Healthcare Verification OTP
- */
-app.post('/api/health/otp/request', async (req, res) => {
-  const { phoneNumber, purpose, patientId, orderId } = req.body;
-
+app.post('/health/otp/request', async (req, res) => {
+  const { phoneNumber, purpose, patientRef } = req.body;
   if (!phoneNumber || !purpose) {
-    return res.status(400).json({ success: false, error: 'Phone number and verification purpose are required.' });
+    return res.status(400).json({ error: 'phoneNumber and purpose are required' });
   }
 
-  const phoneHash = crypto.createHash('sha256').update(phoneNumber).digest('hex');
-  const storageKey = `health-otp:${phoneHash}`;
-  const otpCode = crypto.randomInt(100000, 999999).toString();
-
-  // Store OTP state in Redis with 15-minute TTL
-  await redisClient.hSet(storageKey, {
-    code: otpCode,
-    purpose,
-    patientId: patientId || 'ANONYMOUS',
-    orderId: orderId || 'NONE',
-    attempts: '0',
-    createdAt: Date.now().toString()
+  const response = await fetch(`${API}/otp/send`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-API-Key': KEY,
+      'X-Idempotency-Key': randomUUID(),
+    },
+    body: JSON.stringify({ phoneNumber }),
   });
-  await redisClient.expire(storageKey, HEALTH_OTP_EXPIRY_SECONDS);
-
-  // Pick the message template based on regulatory purpose
-  let templateId = 'YOUR_LOGIN_TEMPLATE_ID'; // "Your HealthSet verification OTP is ..."
-  
-  if (purpose === 'ABDM_LINK') {
-    templateId = 'YOUR_ABHA_LINK_TEMPLATE_ID'; // "Your OTP for linking Ayushman Bharat Health Account (ABHA) ..."
-  } else if (purpose === 'PRESCRIPTION_DISPENSE' && orderId) {
-    templateId = 'YOUR_PRESCRIPTION_TEMPLATE_ID'; // "Your OTP to confirm prescription-based order ..."
+  const result = await response.json();
+  if (!response.ok) {
+    return res.status(response.status).json({ error: result.error.code });
   }
 
-  try {
-    const response = await fetch('https://api.startmessaging.com/otp/send', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': process.env.STARTMESSAGING_API_KEY
-      },
-      body: JSON.stringify({
-        phoneNumber,
-        templateId,
-        variables: {
-          otp: otpCode,
-          appName: 'HealthSet'
-        }
-      })
-    });
-
-    const result = await response.json();
-    if (!response.ok || !result.success) {
-      throw new Error('StartMessaging primary dispatch failed.');
-    }
-
-    return res.status(200).json({
-      success: true,
-      otpRequestId: result.data.otpRequestId,
-      message: 'Verification SMS dispatched successfully.'
-    });
-
-  } catch (error) {
-    console.error('Primary SMS delivery failed, initiating system log:', error);
-    return res.status(500).json({
-      success: false,
-      error: 'Primary OTP delivery failed. Please request a Voice OTP fallback.'
-    });
-  }
+  const checkId = randomUUID();
+  pending.set(checkId, { requestId: result.data.requestId, purpose, patientRef });
+  res.status(201).json({ checkId, expiresAt: result.data.expiresAt });
 });
 
-/**
- * Endpoint: Request Voice OTP Fallback
- */
-app.post('/api/health/otp/voice-fallback', async (req, res) => {
-  const { phoneNumber } = req.body;
-  if (!phoneNumber) {
-    return res.status(400).json({ success: false, error: 'Phone number is required.' });
+app.post('/health/otp/verify', async (req, res) => {
+  const { checkId, otpCode } = req.body;
+  const check = pending.get(checkId);
+  if (!check) return res.status(404).json({ error: 'UNKNOWN_CHECK' });
+
+  const response = await fetch(`${API}/otp/verify`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-API-Key': KEY },
+    body: JSON.stringify({ requestId: check.requestId, otpCode }),
+  });
+  const result = await response.json();
+  if (!response.ok) {
+    return res.status(response.status).json({ error: result.error.code });
   }
 
-  const phoneHash = crypto.createHash('sha256').update(phoneNumber).digest('hex');
-  const storageKey = `health-otp:${phoneHash}`;
-
-  const storedState = await redisClient.hGetAll(storageKey);
-  if (!storedState || !storedState.code) {
-    return res.status(400).json({ success: false, error: 'No active OTP verification session found.' });
-  }
-
-  try {
-    // StartMessaging does not offer voice OTP: call a separate voice provider
-    // with the active OTP code. The URL, auth header and body are placeholders.
-    const voiceRes = await fetch(process.env.VOICE_PROVIDER_OTP_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${process.env.VOICE_PROVIDER_API_KEY}`
-      },
-      body: JSON.stringify({
-        phoneNumber,
-        code: storedState.code, // Read the existing OTP code out of Redis
-        voiceMessage: `Your verification code is ${storedState.code.split('').join(' ')}.`
-      })
-    });
-
-    const voiceResult = await voiceRes.json();
-    if (!voiceRes.ok) throw new Error('Voice API failed');
-
-    return res.status(200).json({
-      success: true,
-      message: 'Voice callback initiated. You will receive a call with your code shortly.'
-    });
-
-  } catch (error) {
-    console.error('Voice fallback API failed:', error);
-    return res.status(500).json({
-      success: false,
-      error: 'Voice verification callback failed. Please retry later.'
-    });
-  }
+  pending.delete(checkId);
+  res.json({
+    verified: true,
+    purpose: check.purpose,
+    patientRef: check.patientRef,
+    verifiedAt: result.data.verifiedAt,
+  });
 });
+
+app.listen(process.env.PORT ?? 3000);
 ```
 
----
+The browser or app only ever sees `checkId`; the `requestId` and the API key stay on your server. For ABDM's user-initiated linking, the same two calls sit inside the gateway's callbacks.
+
+| ABDM step on your system | What you do | StartMessaging call |
+|---|---|---|
+| Gateway calls `link/care-context/init` | Send an OTP to the mobile number you hold for the patient | `POST /otp/send` |
+| You answer with `on-init` | Report a link reference number, type `DIRECT`, medium `MOBILE` and the expiry | Use `data.expiresAt` as the expiry |
+| Gateway calls `link/care-context/confirm` with the token | Validate the OTP | `POST /otp/verify` with `data.requestId` and the token as `otpCode` |
+| You answer with `on-confirm` | Confirm the linked care contexts | None |
+
+Three limits shape the screens. A fourth OTP to one number inside 5 minutes is refused with `400 RATE_LIMIT_EXCEEDED`, so put a 30 to 60 second timer on the resend button. If 5 minutes is too short for your patients, send your own 4 to 6 digit code as `variables.otp` and check it in your backend with the expiry you choose. And if the SMS must name your hospital, that needs your own registration as a [Principal Entity](/blog/peid-registration-india) and templates that follow the [DLT template variable rules](/blog/dlt-template-variables-rules-india); our terms of use say sending on your own DLT header and templates is available on request.
+
+## What should you measure?
+
+Measure five things from the first week; none needs a vendor benchmark.
+
+- **Delivered share.** Poll `GET /messages/:id` with the `messageId` until it reads `delivered` or `failed`. The SMS API has no delivery webhooks.
+- **Send-to-verify time.** The gap between your send and `verifiedAt`, by flow.
+- **Expired and exhausted codes.** Counts of `OTP_EXPIRED` and `OTP_ATTEMPTS_EXCEEDED`. A high share on one screen is a design problem on that screen.
+- **Resends.** The share of sends that are repeats, and how often you hit the per-number limit.
+- **Linking completion.** `on-init` answers sent against links confirmed.
 
 ## Frequently Asked Questions
 
-**Q: Does ABDM require SMS OTP for Health ID creation, or can other methods be used?**
+**Q: Does ABDM require an SMS OTP to create an ABHA number?**
 
-A: The Ayushman Bharat Digital Mission (ABDM) requires SMS OTP verification for Health ID (ABHA) creation. The NHA gateway sends the OTP to the citizen's Aadhaar-linked mobile number to verify their identity before generating the ABHA.
+A: No single method is required. Aadhaar OTP is one route, and on it UIDAI sends the code to the mobile number linked with the Aadhaar number; your app passes it on and sends no SMS. ABDM's Developer Portal, read on 25 December 2026, also describes face authentication and fingerprint or iris.
 
-**Q: Does NMC's telemedicine guideline mandate OTP for every teleconsultation?**
+**Q: Do the Telemedicine Practice Guidelines mandate an OTP before a teleconsultation?**
 
-A: Yes, registered medical practitioners conducting teleconsultations must verify the patient's identity before generating digital prescriptions. Digital platforms implement this requirement by enforcing mobile OTP checks prior to starting the consultation.
+A: No. The guidelines of 25 March 2020 do not contain the word OTP. They say the doctor should verify the patient's identity by name, age, address, email ID, phone number, registered ID or other identification. An OTP confirms the phone number only.
 
-**Q: What DLT template should I use for ABDM Health ID verification OTP?**
+**Q: Which ABDM step needs an OTP sent by my own system?**
 
-A: You must register a transactional template on your DLT portal that references the ABHA linking action. The standard format requires approved ABHA branding: `Your OTP for linking Ayushman Bharat Health Account (ABHA) on [App Name] is [OTP]. Valid for 10 minutes. Do not share. - [SENDER_ID]`.
+A: User-initiated linking, where a patient links records held at your facility from a health record app. ABDM's developer documentation tells the facility to "Send an OTP to the mobile number you hold for the patient" and to validate it when the gateway calls back.
 
-**Q: Can I use the same OTP template for patient login and prescription dispensing?**
+**Q: Can the OTP SMS carry my hospital's name or an order number?**
 
-A: No. While basic account login can use a generic template, prescription-dispensing OTPs should use transaction-specific context containing the order ID and primary medicine name to prevent social engineering attacks and comply with Drugs and Cosmetics Act regulations.
+A: Not through the self-serve OTP API. Every OTP is one fixed message with a fixed sender, which is what lets you send without your own DLT registration. Our terms of use say sending on your own DLT header and templates is available on request.
 
-**Q: How long should I retain OTP logs for a healthcare app under DPDP Act?**
+**Q: How long should a health app keep OTP logs under the DPDP Rules?**
 
-A: Prescription-linked OTP logs contain sensitive health data under the DPDP Act. It is recommended to hash phone numbers, omit raw OTP codes, and purge user-identifiable log details after 90 days.
-
-**Q: What OTP expiry time is appropriate for elderly healthcare users in India?**
-
-A: A 15-minute OTP expiration window is recommended for elderly demographics to accommodate lower digital literacy, feature phone usage, or network coverage delays.
+A: At least one year. Rule 8(3) requires personal data and logs of the processing to be kept for a minimum of one year from the processing and then erased, unless another law requires longer. MeitY's release of 14 November 2026 puts the start of these duties at 13 May 2027.
 
 ---
 
-By integrating this compliance flow and implementing voice-based fallbacks, Ravi resolved the verification issues on HealthSet. The updated teleconsultation flow satisfied the NMC audits, and the platform maintained a 99.8% patient-verification success rate across rural markets. If you are building digital health solutions in India, reliable OTP delivery is essential for compliance. [Sign up for a StartMessaging account](https://app.startmessaging.com/register) to access low-latency SMS OTP delivery for ₹0.25 per SMS, and pair it with a separate voice provider for the voice fallback.
+Ship patient login first, then the linking OTP if your facility is an ABDM Health Information Provider. [Create an account](https://app.startmessaging.com/register); each delivered OTP is ₹0.25.

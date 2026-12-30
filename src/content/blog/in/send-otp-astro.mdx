@@ -1,135 +1,563 @@
 ---
-title: "How to Send OTP with Astro (2026)"
-description: "Astro OTP login tutorial using the StartMessaging API: Astro Actions and API routes, server-only environment variables, and a two-step phone verification flow."
+title: "How to Send OTP with Astro 7: Actions, Sessions and Login"
+description: "Send OTP with Astro 7 and keep the rest of the site static: two Astro Actions, a server session with a new id at login, a guard and tests on the built server."
 publishedAt: "2026-05-07"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "send otp astro"
-  - "astro otp tutorial"
+  - "send otp with astro"
+  - "astro otp login"
   - "astro authentication"
-  - "astro sms otp"
+  - "astro actions form"
+  - "astro sessions login"
+  - "astro phone verification"
+  - "astro server islands login"
 relatedSlugs:
   - "send-otp-sveltekit"
+  - "send-otp-nuxt"
   - "send-otp-nextjs-app-router"
-  - "send-otp-remix"
   - "send-otp-nodejs"
 featured: false
+summary: "An Astro site can stay static and still have an OTP login. Two pages opt out of prerendering. One action posts the number to /otp/send and keeps the request id in Astro's server session; the other posts the code to /otp/verify, stores the number the API returns and renews the session id. No auth library is needed."
 ---
 
+To send OTP with Astro, write two Astro Actions. `send` posts the +91 number to `POST /otp/send` and keeps the returned `requestId` in `context.session`. `verify` posts that id with the typed code to `POST /otp/verify`, stores the phone number the API answers with, and renews the session id. The platform makes, texts and checks the code.
 
-Astro is increasingly used for marketing-led SaaS sites that need a
-        thin auth layer. This tutorial adds OTP login with 
-        [StartMessaging](/otp-api) on top of Astro's
-        server output.
+This tutorial adds that login to a site that is otherwise static, using the [StartMessaging OTP API](/otp-api) and nothing outside Astro 7 and its Node adapter. Only two pages run on a server. The rest is still built once, and a small server island shows who is signed in on it. Most of the trouble in Astro comes from that split, so the post spends its time there: a guard that only ran at build time, a logout button that did nothing, and a reload that used up a try.
 
+## Set up Astro 7 with the Node adapter
 
-## Project Setup
-      
+Astro 7.5 needs Node.js 22.23.4 or newer. The adapter gives you a server for the pages that need one, and a session store with it.
+
 ```bash
-pnpm create astro@latest otp-astro
-cd otp-astro && pnpm install
-pnpm astro add node
-# astro.config.mjs: output: 'server'
+npm create astro@latest otp-site -- --template minimal --install --no-git --yes
+cd otp-site
+npx astro add node --yes
+npm install --save-dev @types/node
 ```
 
+Replace `astro.config.mjs`. There is no `output: 'server'`: the default stays static.
 
-## Environment Variables
-      
+```javascript
+// astro.config.mjs
+import node from '@astrojs/node';
+import { defineConfig, envField } from 'astro/config';
+
+const WEEK = 7 * 24 * 60 * 60;
+
+export default defineConfig({
+	adapter: node({ mode: 'standalone' }),
+	session: { ttl: WEEK, cookie: { maxAge: WEEK } }, // seconds; without a ttl nothing expires
+	env: {
+		schema: {
+			STARTMESSAGING_API_KEY: envField.string({ context: 'server', access: 'secret' }),
+			STARTMESSAGING_BASE_URL: envField.string({
+				context: 'server',
+				access: 'secret',
+				default: 'https://api.startmessaging.com',
+			}),
+		},
+	},
+});
+```
+
+`astro:env` keeps the key out of browser code and names a missing variable in the log. Put the key in `.env`, which the template already ignores in git:
+
 ```bash
-# .env
-SM_API_KEY=sm_live_xxxxxxxxxxxxxxxx
+STARTMESSAGING_API_KEY=sm_live_your_api_key_here
 ```
 
+It comes from the **API Keys** page of a [StartMessaging account](https://app.startmessaging.com/register) with mobile verification and KYC finished; before that a send answers `403 FORBIDDEN`. An OTP costs ₹0.25 when it is delivered. Last, tell TypeScript what the session holds:
 
-## API Routes
-      
 ```typescript
-// src/pages/api/send-otp.ts
-import type { APIRoute } from 'astro';
-import { randomInt, randomUUID } from 'node:crypto';
+// src/env.d.ts
+declare namespace App {
+	interface Locals {
+		phone: string | null;
+	}
+	interface SessionData {
+		pending: { requestId: string; phone: string; attempt: string; sentAt: number };
+		phone: string;
+	}
+}
+```
 
-export const POST: APIRoute = async ({ request, cookies }) => {
-  const { phoneNumber } = await request.json();
-  const otp = randomInt(100000, 1000000).toString(); // your backend generates the code
-  const res = await fetch('https://api.startmessaging.com/otp/send', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-API-Key': import.meta.env.SM_API_KEY },
-    body: JSON.stringify({ phoneNumber, variables: { otp }, idempotencyKey: randomUUID() }),
-  });
-  if (!res.ok) return new Response(JSON.stringify({ error: 'send failed' }), { status: res.status });
-  const { data } = await res.json();
-  // data.otpRequestId is what /otp/verify needs (StartMessaging enforces expiry and attempt limits there);
-  // the cookie maxAge only clears stale state
-  cookies.set('otp_req', data.otpRequestId, { httpOnly: true, sameSite: 'lax', secure: true, maxAge: 900 });
-  return new Response(JSON.stringify({ sent: true }));
+## Step 1: Write the API client
+
+The client is two functions over one `post`. Importing from `astro:env/server` also marks the file as server code.
+
+```typescript
+// src/lib/otp.ts
+import { setTimeout as sleep } from 'node:timers/promises';
+import { STARTMESSAGING_API_KEY, STARTMESSAGING_BASE_URL } from 'astro:env/server';
+
+export class OtpError extends Error {
+	constructor(
+		readonly code: string, // error.code from the API: branch on this
+		readonly status = 0, // 0 when no answer arrived
+		readonly attemptsLeft?: number,
+	) {
+		super(`${code} (HTTP ${status})`);
+	}
+}
+
+async function post(path: string, body: object, headers: Record<string, string> = {}) {
+	let res: Response;
+	try {
+		res = await fetch(STARTMESSAGING_BASE_URL + path, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json', 'X-API-Key': STARTMESSAGING_API_KEY, ...headers },
+			body: JSON.stringify(body),
+			signal: AbortSignal.timeout(10_000),
+		});
+	} catch {
+		throw new OtpError('NO_ANSWER');
+	}
+	const json = await res.json().catch(() => null);
+	if (res.ok && json?.data) return json.data;
+	const error = json?.error;
+	throw new OtpError(error?.code ?? 'UNEXPECTED_RESPONSE', res.status, error?.details?.attemptsLeft);
+}
+
+/** Texts a platform-generated code. One key never texts twice, so a lost call is repeated. */
+export async function sendOtp(phoneNumber: string, key: string): Promise<{ requestId: string; expiresAt: string }> {
+	for (let attempt = 1; ; attempt++) {
+		try {
+			return await post('/otp/send', { phoneNumber }, { 'X-Idempotency-Key': key });
+		} catch (err) {
+			const { code, status } = err as OtpError;
+			const repeat = status >= 500 || code === 'NO_ANSWER' || code === 'IDEMPOTENCY_IN_PROGRESS';
+			if (!repeat || attempt === 3) throw err;
+			await sleep(attempt * 1000);
+		}
+	}
+}
+
+/** Returns the proven number. Never repeated: each call uses up one of 3 tries. */
+export async function verifyOtp(requestId: string, otpCode: string): Promise<string> {
+	return (await post('/otp/verify', { requestId, otpCode })).phoneNumber;
+}
+```
+
+The send carries an `X-Idempotency-Key`, so repeating it after a lost answer cannot text twice. A verify is never repeated: if the answer to a right code gets lost, that code is spent and the visitor has to ask for a new one. The [SMS OTP API reference](/docs/sms/send-sms) lists every error code.
+
+## Step 2: Put the login in two actions
+
+With `accept: 'form'`, an action takes an ordinary HTML form, so the login works without JavaScript. Astro checks the fields against the schema before your handler runs.
+
+```typescript
+// src/actions/index.ts
+import { ActionError, defineAction } from 'astro:actions';
+import { z } from 'astro/zod';
+import { OtpError, sendOtp, verifyOtp } from '../lib/otp';
+
+const BAD_PHONE = 'Enter a 10-digit Indian mobile number.';
+const BAD_CODE = 'Enter the 6 digits from the SMS.';
+
+/** '098765 43210' becomes '+919876543210'. The + is kept, so +65 8123 4567 is refused. */
+const indianMobile = z.string({ error: BAD_PHONE }).transform((typed, ctx) => {
+	const match = /^(?:\+91|91|0)?([6-9]\d{9})$/.exec(typed.replace(/[\s-]/g, ''));
+	if (match) return `+91${match[1]}`;
+	ctx.addIssue(BAD_PHONE);
+	return z.NEVER;
+});
+
+/** Verify calls that are running, and right answers for 10 seconds more: a second tap needs one too. */
+const checks = new Map<string, Promise<string>>();
+
+export const server = {
+	send: defineAction({
+		accept: 'form',
+		input: z.object({ phone: indianMobile, attempt: z.uuid() }),
+		handler: async ({ phone, attempt }, { session, cookies }) => {
+			const pending = await session!.get('pending');
+			if (pending?.phone === phone && pending.attempt === attempt) return; // a second tap on Send
+			if (pending?.phone === phone && Date.now() - pending.sentAt < 30_000) {
+				throw new ActionError({ code: 'TOO_MANY_REQUESTS', message: 'Wait 30 seconds before asking for another code.' });
+			}
+			let sent = await sendOtp(phone, `${attempt}:${phone}`).catch(explain);
+			if (Date.parse(sent.expiresAt) < Date.now()) {
+				// A key kept from a lost answer can replay a code that has expired since.
+				sent = await sendOtp(phone, crypto.randomUUID()).catch(explain);
+			}
+			session!.set('pending', { requestId: sent.requestId, phone, attempt, sentAt: Date.now() }, { ttl: 5 * 60 });
+			cookies.delete('attempt', { path: '/login' }); // this OTP is out, so the next one gets its own key
+		},
+	}),
+
+	verify: defineAction({
+		accept: 'form',
+		input: z.object({ code: z.string({ error: BAD_CODE }).trim().regex(/^\d{6}$/, BAD_CODE), attempt: z.uuid() }),
+		handler: async ({ code, attempt }, { session, locals }) => {
+			if (locals.phone) return; // a late second tap: signed in already
+			const pending = await session!.get('pending');
+			const tap = `${attempt} ${code}`;
+			if (!checks.has(tap)) {
+				if (pending?.attempt !== attempt) throw new ActionError({ code: 'GONE', message: FINISHED.OTP_EXPIRED });
+				const check = verifyOtp(pending.requestId, code);
+				const forget = () => checks.delete(tap);
+				checks.set(tap, check);
+				check.then(() => setTimeout(forget, 10_000).unref(), forget);
+			}
+			const phone = await checks.get(tap)!.catch((err: OtpError) => {
+				if (err.code in FINISHED || err.attemptsLeft === 0) session!.delete('pending');
+				return explain(err);
+			});
+			session!.delete('pending');
+			session!.set('phone', phone); // the number the API proved, not one the browser sent
+			await session!.regenerate(); // a new session id, now that the visitor is someone
+		},
+	}),
+
+	restart: defineAction({ accept: 'form', handler: (_, { session }) => session!.delete('pending') }),
+	logout: defineAction({ accept: 'form', handler: (_, { session }) => session!.destroy() }),
 };
-```
 
-      
-```typescript
-// src/pages/api/verify-otp.ts
-import type { APIRoute } from 'astro';
-
-export const POST: APIRoute = async ({ request, cookies }) => {
-  const { otpCode } = await request.json();
-  const requestId = cookies.get('otp_req')?.value;
-  if (!requestId) return new Response(JSON.stringify({ error: 'no active OTP' }), { status: 400 });
-
-  const res = await fetch('https://api.startmessaging.com/otp/verify', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-API-Key': import.meta.env.SM_API_KEY },
-    body: JSON.stringify({ requestId, otpCode }),
-  });
-  const { data } = await res.json();
-  if (!res.ok || data?.verified !== true) {
-    return new Response(JSON.stringify({ error: 'verify failed' }), { status: res.ok ? 400 : res.status });
-  }
-
-  cookies.delete('otp_req');
-  cookies.set('session', 'verified', { httpOnly: true, sameSite: 'lax', secure: true, maxAge: 1800 });
-  return new Response(JSON.stringify({ verified: true }));
+const FINISHED: Record<string, string> = {
+	OTP_ATTEMPTS_EXCEEDED: 'No tries left. Ask for a new code.',
+	OTP_EXPIRED: 'That code has expired. Ask for a new one.',
+	OTP_ALREADY_VERIFIED: 'That code was already used. Ask for a new one.',
+	NOT_FOUND: 'That code no longer works. Ask for a new one.',
 };
+
+/** Turns a refusal into what the visitor may read. The rest is logged and kept vague. */
+function explain(err: OtpError): never {
+	const { code, status, attemptsLeft } = err;
+	if (code === 'OTP_INVALID' && attemptsLeft) {
+		throw new ActionError({ code: 'BAD_REQUEST', message: `That code is not right. Tries left: ${attemptsLeft}.` });
+	}
+	if (code === 'OTP_INVALID') throw new ActionError({ code: 'GONE', message: FINISHED.OTP_ATTEMPTS_EXCEEDED });
+	if (code in FINISHED) throw new ActionError({ code: 'GONE', message: FINISHED[code] });
+	if (code === 'RATE_LIMIT_EXCEEDED' && status === 400) {
+		throw new ActionError({ code: 'TOO_MANY_REQUESTS', message: 'Too many codes to this number. Wait 5 minutes.' });
+	}
+	console.error('OTP call failed:', err.message); // key, KYC, balance, network: ours to fix
+	throw new ActionError({ code: 'SERVICE_UNAVAILABLE', message: 'We could not do that just now. Try again in a minute.' });
+}
 ```
 
+Five things to know about this file:
 
-## Frontend Form
-      
-```typescript
+1. **The request id never reaches the browser.** The session lives on the server and the cookie is a random id. `verify` takes no phone number, so a visitor cannot prove one and sign in as another.
+2. **`regenerate()` comes with the login.** An id planted in someone's browser beforehand must not turn into a signed-in one. In our test the old id was refused afterwards.
+3. **Two taps on Verify get one answer.** With JavaScript off, a browser sends both and shows only the second answer. The first has ended the old session by then, so `checks` keeps the right answer for 10 seconds under the form's `attempt`. In Chromium, 24 such double taps all ended signed in; without the map, 12 of 24 did not. The map lives in one Node process, so behind several, a second tap can still miss it and that visitor needs a new code.
+4. **Every API error passes through `explain`.** Astro sends the message of any error you throw to the browser. When we removed the `catch`, a bad key showed the visitor `UNAUTHORIZED (HTTP 401)`.
+5. **An action is a public address.** Each one also answers at `/_actions/<name>`, whatever page its form is on. The [Astro guide](https://docs.astro.build/en/guides/actions/) says you must use the same authorization checks as for an API endpoint (read on 25 December 2026). Any action that needs a login must check `context.locals.phone` itself.
+
+## Step 3: Add the login page, the guard and the account page
+
+`prerender = false` takes one page out of the static build. The page reads the result of a form post with `Astro.getActionResult`:
+
+```astro
 ---
 // src/pages/login.astro
----
-<form id="phone-form">
-  <input name="phoneNumber" placeholder="+919876543210" />
-  <button>Send OTP</button>
-</form>
-<form id="otp-form" hidden>
-  <input name="otpCode" placeholder="482910" />
-  <button>Verify</button>
-</form>
+import { actions, isInputError } from 'astro:actions';
 
-<script>
-  document.getElementById('phone-form')!.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const fd = new FormData(e.target as HTMLFormElement);
-    await fetch('/api/send-otp', { method: 'POST', body: JSON.stringify(Object.fromEntries(fd)) });
-    document.getElementById('otp-form')!.hidden = false;
-  });
-</script>
+export const prerender = false; // this page only; the rest of the site stays static
+
+if (Astro.locals.phone) return Astro.redirect('/account');
+
+const results = [actions.send, actions.verify, actions.restart].map((a) => Astro.getActionResult(a));
+const result = results.find(Boolean);
+if (result && !result.error) return Astro.redirect('/login'); // so a reload does not post again
+
+const error = result?.error;
+const message = isInputError(error) ? Object.values(error.fields).flat()[0] : error?.message;
+const pending = await Astro.session!.get('pending');
+
+// The key of the next OTP. It stays until a send works, so a reload or a second press cannot text twice.
+let attempt = Astro.cookies.get('attempt')?.value;
+if (!attempt) {
+	attempt = crypto.randomUUID();
+	Astro.cookies.set('attempt', attempt, { path: '/login', maxAge: 5 * 60, httpOnly: true, sameSite: 'lax' });
+}
+---
+
+<!doctype html>
+<html lang="en">
+	<head><meta charset="utf-8" /><title>Log in</title></head>
+	<body>
+		<h1>Log in</h1>
+		{message && <p role="alert">{message}</p>}
+		{pending ? (
+			<form method="POST" action={actions.verify}>
+				<input type="hidden" name="attempt" value={pending.attempt} />
+				<label>
+					Code sent to {pending.phone}
+					<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required />
+				</label>
+				<button>Verify</button>
+			</form>
+			<form method="POST" action={actions.send}>
+				<input type="hidden" name="phone" value={pending.phone} />
+				<input type="hidden" name="attempt" value={attempt} />
+				<button>Send again</button>
+				<button formaction={actions.restart}>Change number</button>
+			</form>
+		) : (
+			<form method="POST" action={actions.send}>
+				<input type="hidden" name="attempt" value={attempt} />
+				<label>
+					Mobile number
+					<input name="phone" type="tel" autocomplete="tel-national" placeholder="98765 43210" required />
+				</label>
+				<button>Send code</button>
+			</form>
+		)}
+		<script>
+			// Reloading after a wrong code must ask for the page, not post the code again.
+			history.replaceState(null, '', '/login');
+
+			// Only the first tap counts: a second one, even a late one, would post a used code.
+			for (const form of document.forms) {
+				let sent = false;
+				form.addEventListener('submit', (event) => {
+					if (sent) event.preventDefault();
+					sent = true;
+				});
+				addEventListener('pageshow', () => { sent = false; }); // the Back button brings the page back as it was
+			}
+		</script>
+	</body>
+</html>
 ```
 
+`attempt` is part of the idempotency key. Two clicks on one form send the same key, so the API answers the second with the first response. The key stays until a send works, so a reload repeats it too. Give it a cookie of its own. When we kept it in the session, the page that refused a late second tap wrote to that session, and the new session cookie replaced the login that had just succeeded.
 
-## Session Cookie
+The script stops a second tap before it leaves. It also keeps a reload after a wrong code from posting that code again, which used up a try when we tested without it.
 
-Astro's `cookies` API on `APIContext` 
-        handles signed cookies natively. Configure secrets through your
-        adapter settings.
+The guard is middleware, so no page can forget it:
 
+```typescript
+// src/middleware.ts
+import { defineMiddleware } from 'astro:middleware';
 
-## FAQ
+export const onRequest = defineMiddleware(async (context, next) => {
+	context.locals.phone = null;
+	if (context.isPrerendered) return next(); // runs at build time: there is no visitor yet
 
-Need the same flow in [Next.js](/blog/send-otp-nextjs-app-router) or SvelteKit? Browse our 
-        [tutorial library](/blog).
+	context.locals.phone = (await context.session?.get('phone')) ?? null;
+	if (context.routePattern.startsWith('/account') && !context.locals.phone) {
+		return context.redirect('/login');
+	}
+	return next();
+});
+```
 
+And the page it protects:
+
+```astro
+---
+// src/pages/account.astro
+import { actions } from 'astro:actions';
+
+export const prerender = false; // without this line the page is built once, for nobody
+
+if (Astro.getActionResult(actions.logout)) return Astro.redirect('/login');
+---
+
+<!doctype html>
+<html lang="en">
+	<head><meta charset="utf-8" /><title>Account</title></head>
+	<body>
+		<p>Signed in as {Astro.locals.phone}</p>
+		<form method="POST" action={actions.logout}><button>Log out</button></form>
+	</body>
+</html>
+```
+
+Two traps here fail without any error.
+
+**A guard cannot protect a static page.** For a prerendered page, middleware runs once, during the build. We removed `prerender = false` from the account page and built the site: the page was served to everyone with status 200, no cookie needed. Every page behind the login needs that line.
+
+**A form can only call an action from an on-demand page.** Our first logout form posted to `/`, the static home page. The server answered 200, the action never ran, and the visitor stayed signed in. Post the form to the page it is on, as above, and redirect when the result is there.
+
+## Step 4: Show the login state on static pages
+
+A static page is the same file for every visitor, so it cannot print a phone number. A server island can: it is one component, fetched after the page loads, with the visitor's cookie.
+
+```astro
+---
+// src/components/SignedIn.astro
+const phone = await Astro.session?.get('phone');
+---
+
+{phone ? <a href="/account">{phone}</a> : <a href="/login">Log in</a>}
+```
+
+Use it in a static page or layout, with a fallback for the first moment:
+
+```astro
+<SignedIn server:defer><a href="/login" slot="fallback">Log in</a></SignedIn>
+```
+
+Our home page stayed prerendered and showed the number after login. Treat the island as decoration. The middleware does the guarding.
+
+## Step 5: Test the server you will deploy
+
+These tests start the built server and a small fake API, then act like a browser. They cover what a unit test would miss: the session store, the cookie, the redirects and the middleware.
+
+```javascript
+// test/login.test.mjs: run after `npm run build`
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { after, before, beforeEach, test } from 'node:test';
+
+const PHONE = '+919876543210';
+const SITE = 'http://localhost:4400';
+let answers, calls, cookie, attempt, api, site;
+
+before(async () => {
+	// Stands in for the API: returns the next queued answer and records the call.
+	api = createServer(async (req, res) => {
+		const body = JSON.parse(Buffer.concat(await req.toArray()).toString());
+		calls.push({ path: req.url, body, key: req.headers['x-idempotency-key'] });
+		const [status, answer] = answers.shift();
+		if (!status) return req.socket.destroy();
+		res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(answer));
+	}).listen(0, '127.0.0.1');
+	await once(api, 'listening');
+
+	site = spawn(process.execPath, ['dist/server/entry.mjs'], {
+		env: {
+			...process.env,
+			PORT: '4400',
+			STARTMESSAGING_API_KEY: 'sm_live_test',
+			STARTMESSAGING_BASE_URL: `http://127.0.0.1:${api.address().port}`,
+		},
+		stdio: ['ignore', 'pipe', 'inherit'],
+	});
+	await once(site.stdout, 'data'); // "Server listening on ..."
+});
+after(() => {
+	site.kill();
+	api.close();
+});
+beforeEach(() => {
+	answers = [];
+	calls = [];
+	cookie = '';
+	attempt = crypto.randomUUID();
+});
+
+const sent = [201, { data: { requestId: '98ed10e6-4314-4802-b64a-c63d06db6bef' } }];
+const verified = [200, { data: { verified: true, phoneNumber: PHONE } }];
+const refused = (status, code, details) => [status, { error: { code, details } }];
+
+// A browser in ten lines: sends the cookie it has, keeps the one it gets, follows redirects.
+async function visit(path, fields) {
+	const init = { headers: { cookie, origin: SITE }, redirect: 'manual' };
+	if (fields) Object.assign(init, { method: 'POST', body: new URLSearchParams(fields) });
+	const res = await fetch(SITE + path, init);
+	const set = res.headers.getSetCookie().find((line) => line.startsWith('astro-session='));
+	if (set) cookie = set.split(';')[0];
+	const to = res.headers.get('location');
+	return to ? visit(to) : { status: res.status, path, html: await res.text() };
+}
+const send = () => visit('/login?_action=send', { phone: '98765 43210', attempt });
+const verify = (code, more) => visit('/login?_action=verify', { code, attempt, ...more });
+
+test('a right code signs in the number the API proved, under a new session id', async () => {
+	answers = [sent, verified];
+	assert.match((await send()).html, /Code sent to/);
+	const before = cookie;
+	const page = await verify('482913', { phone: '+919999999999' });
+	assert.equal(page.path, '/account');
+	assert.match(page.html, /Signed in as \+919876543210/);
+	assert.notEqual(cookie, before);
+	cookie = before;
+	assert.equal((await visit('/account')).path, '/login');
+});
+
+test('a wrong code keeps the login, an expired one ends it', async () => {
+	answers = [sent, refused(400, 'OTP_INVALID', { attemptsLeft: 2 }), refused(410, 'OTP_EXPIRED')];
+	await send();
+	const wrong = await verify('000000');
+	assert.match(wrong.html, /Tries left: 2/);
+	assert.match(wrong.html, /name="code"/);
+	const expired = await verify('482913');
+	assert.match(expired.html, /has expired/);
+	assert.doesNotMatch(expired.html, /name="code"/);
+});
+
+test('logging out ends the session on the server, not only in this browser', async () => {
+	answers = [sent, verified];
+	await send();
+	await verify('482913');
+	const copied = cookie;
+	assert.equal((await visit('/account?_action=logout', {})).path, '/login');
+	cookie = copied;
+	assert.equal((await visit('/account')).path, '/login');
+});
+
+test('two taps on one form and a lost call share one key', async () => {
+	answers = [[0], sent, sent];
+	await send(); // lost, then answered
+	cookie = ''; // the second tap left before the first brought a session
+	await send();
+	assert.deepEqual(calls.map((call) => call.key), Array(3).fill(`${attempt}:${PHONE}`));
+});
+
+test('the second of two taps on Verify is signed in too, with one call', async () => {
+	answers = [sent, verified];
+	await send();
+	const before = cookie;
+	await verify('482913');
+	cookie = before; // the second tap left before the first brought a new session
+	assert.equal((await verify('482913')).path, '/account');
+	assert.equal(calls.length, 2);
+});
+```
+
+Run `npm run build && node --test`:
+
+```text
+✔ a right code signs in the number the API proved, under a new session id (227.454917ms)
+✔ a wrong code keeps the login, an expired one ends it (19.942917ms)
+✔ logging out ends the session on the server, not only in this browser (26.445541ms)
+✔ two taps on one form and a lost call share one key (1025.795459ms)
+✔ the second of two taps on Verify is signed in too, with one call (30.311625ms)
+```
+
+**What was run.** On 25 December 2026, on Node.js 26.4.0 with Astro 7.5.3 and `@astrojs/node` 11.2.2: `astro check`, the build and these tests. Then the built server ran against a local stand-in for the API that answers in the documented shapes. We tried right, wrong and expired codes, all 3 tries, a fourth send to one number, another phone number in the verify form, made-up session cookies, a cookie copied before logout, a form post from another site, an empty wallet, a `429`, a `500` and dropped connections. The login also ran in headless Chromium, in `astro dev` and in the build, with JavaScript on and off: a reload during a send, a second press after three lost answers, and double taps with and without 240 ms of network delay. The live API was not called.
+
+## Problems you will hit, and what production needs
+
+The first two rows come from the built server behaving differently from `astro dev`.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| The login page opens, but Send answers 500 and the log says `STARTMESSAGING_API_KEY is missing` | The built server does not read `.env` | Set the variable on the host, or start with `node --env-file=.env dist/server/entry.mjs` |
+| `403 Cross-site POST form submissions are forbidden` on your own form | The browser sent no `Sec-Fetch-Site` header, which happens on plain `http`, and Astro does not trust the host name | Use HTTPS, or list the name in `security.allowedDomains` |
+| Everyone is signed out after a deploy | The Node adapter keeps sessions as files under `node_modules/.astro/sessions` | Set `session.driver` to Redis or another shared store |
+| "Too many codes to this number" while testing | The API allows 3 OTPs to one number in 5 minutes | Wait, or use a second number |
+
+Change the session store before you run a second server, because files on one machine are not visible to the other. We ran the file store only.
+
+Astro has no rate limiter. Count sends per `context.clientAddress` in a shared store inside the `send` action, or at your CDN on `/login` and `/_actions/send`. The API allows 3 OTPs to one number in 5 minutes, however many addresses ask. A script that walks through many numbers stays below that and costs ₹0.25 for each delivered SMS. The [OTP rate limiting guide](/blog/otp-rate-limiting-guide) has starting values.
+
+## Frequently Asked Questions
+
+**Q: Do I need `output: 'server'` for authentication in Astro?**
+
+A: No. Leave the default and add `export const prerender = false` to the pages that depend on the visitor. Use `output: 'server'` when most pages do, and then mark the static ones with `prerender = true`.
+
+**Q: Can I use API routes instead of actions?**
+
+A: Yes. The same two handlers work as `POST` endpoints, and they also have `context.session`. Actions save you the form parsing, the schema check and the typed errors, which is most of the code here.
+
+**Q: Does this work on Cloudflare or Netlify?**
+
+A: Sessions should: the [Astro sessions guide](https://docs.astro.build/en/guides/sessions/) says those adapters set up a default driver too (read on 25 December 2026). The client imports `node:timers/promises`, so check that the platform supports that module. We ran it on Node only.
+
+**Q: Can I use Better Auth instead of the session?**
+
+A: Yes. Keep both API calls, and where `verify` stores the phone, create the user and session through the library for the returned number.
+
+---
+
+Next, set a shared session store, add the per-address limit and look up your user by the proven number. The same login is written up for [SvelteKit](/blog/send-otp-sveltekit) and [Nuxt](/blog/send-otp-nuxt), and the [Node.js tutorial](/blog/send-otp-nodejs) covers the API in more depth. You need no [DLT registration of your own](/dlt-free-otp) for any of them.

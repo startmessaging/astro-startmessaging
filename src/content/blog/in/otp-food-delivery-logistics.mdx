@@ -1,8 +1,8 @@
 ---
-title: "OTP for Food Delivery and Logistics Apps"
-description: "How Indian food delivery and logistics platforms use OTP for order handoff, driver authentication, delivery confirmation and COD verification at high volume."
+title: "OTP for Food Delivery and Logistics Apps: Flows, Code, Cost"
+description: "OTP for food delivery and logistics in India: which handovers need an SMS code, how to tie a code to one order, Node.js code, rider login, returns and costs."
 publishedAt: "2026-02-12"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: use-cases
 country: "in"
 author: "StartMessaging Team"
@@ -18,347 +18,181 @@ keywords:
 relatedSlugs:
   - "otp-ecommerce-india"
   - "otp-fintech-india"
+  - "cash-on-delivery-otp-verification-india-ecommerce-cod-fraud"
+  - "otp-hyperlocal-services-india"
 featured: false
+summary: "A delivery app needs an SMS OTP only where it cannot show the code on its own screen: a customer without the app, or a rider on a new phone. The SMS names no order, so your server ties each code to the stop. At 10,000 orders a day that costs ₹19,000 a month, against ₹1,61,250 with every code by SMS."
 ---
 
+OTP in food delivery and logistics proves a handover: the person receiving the parcel holds the phone on the order. Send it by SMS only where your app cannot show a code itself, such as to customers without the app. Each delivered SMS code costs ₹0.25, and your server must tie it to the order, because the SMS does not.
+
+This playbook is for teams building ordering apps, courier systems and own-fleet delivery. It sorts the handovers by whether they need an SMS, gives tested Node.js code that binds one code to one stop, and works out the cost at 10,000 orders a day. The examples use the StartMessaging [OTP API](/otp-api); other sectors are on the [use cases](/use-cases) page.
 
-India's food delivery and logistics sector processes millions of deliveries every day.
-        From Swiggy and Zomato handling food orders to Delhivery and Ecom Express moving
-        e-commerce packages, every handoff in the delivery chain is a point where things can go
-        wrong: packages can be misdelivered, food can be given to the wrong person, drivers can
-        claim deliveries they did not make, and cash collected on delivery can go unaccounted.
+## Which handovers need an SMS code?
 
+Fewer than most designs assume. If both people at the handover are looking at a screen you control, show the code there and send nothing.
 
-OTP verification at each handoff point creates accountability and trust. This guide
-        covers every major OTP use case in Indian food delivery and logistics, the unique
-        high-volume and time-sensitive patterns these platforms face, and practical strategies
-        for implementation.
+| Handover | Who is present | Best code | SMS needed? |
+|---|---|---|---|
+| Restaurant or store to rider | Staff with your tablet, rider with your app | A pickup code in the rider app, typed into the tablet | No |
+| Rider to a customer who has your app | Both have your app | A code shown in the customer's app, with your own wording | No |
+| Rider to a customer without your app | A web, phone or marketplace buyer | OTP by SMS to the number on the order | Yes |
+| Warehouse to warehouse | Two staff members | A barcode scan on each parcel or bag | No |
+| Return pickup | Customer and pickup agent | The same choice as a delivery | Only without the app |
+| Locker | Customer alone at a machine | A code you generate, sent by SMS or shown in your app | Often |
 
+A code in your own app can say anything you like: "Give this code to the rider for order 4471". The SMS cannot. Every OTP sent through our API is one fixed message: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." That difference decides the rest of the design.
 
-## OTP in Delivery and Logistics
+## The delivery code: who types it, and when
 
-The delivery and logistics industry has a unique relationship with OTP verification.
-        Unlike fintech (where OTP protects digital assets) or healthcare (where OTP protects
-        data), logistics OTP protects physical handoffs. It answers a simple but critical
-        question: did the right person receive the right package?
+Let the customer type the code on their own phone, and send it when the rider taps "Arrived". Both choices follow from the message.
 
+- **Trigger:** the rider marks arrival at the address.
+- **Message:** the fixed SMS above, to the mobile number on the order.
+- **Timing:** a code checked with `POST /otp/verify` lasts 5 minutes and allows 3 tries. Sent at dispatch, it is dead before the rider reaches the gate.
 
+The SMS tells people not to share the code. If your rider then asks for it, a careful customer will refuse, and you have taught everyone else to read codes out to strangers. So the customer enters it on the order page, and your server tells the rider app to release the parcel.
 
-- **Proof of delivery:** OTP creates an indisputable digital record that the package was handed to someone who had access to the customer's phone.
-- **Driver accountability:** Without OTP, drivers can mark deliveries as complete without actually delivering. OTP eliminates this entirely.
-- **Dispute resolution:** When a customer claims non-delivery, the OTP log provides clear evidence of whether the handoff occurred.
-- **Cash accountability:** For COD orders, OTP ties the cash collection event to a verified delivery, reducing discrepancies in cash reconciliation.
+That needs the customer to have the order page open. Someone who ordered on the web can get the link by email, or as a WhatsApp utility message from your own WhatsApp Business Account through the [WhatsApp API](/whatsapp). Both of those can name the order, which the SMS cannot.
 
+If the rider has to take the code by voice, say so on the order page before the delivery, and expect some refusals. If the SMS itself has to say "share this with the delivery partner", that is your own wording on your own DLT header and template, which our terms list as available on request. The [cash on delivery OTP guide](/blog/cash-on-delivery-otp-verification-india-ecommerce-cod-fraud) compares four versions of this step and covers the code that confirms a COD order before dispatch.
 
+For contactless drops, the customer types the code after the rider's photo of the parcel appears on the order page. Decide in advance what the rider does when no code comes: a call to the number on the order, a photo, then a neighbour or a return.
 
-Explore more industry OTP implementations on our 
-        [use cases](/use-cases) page.
+## How do you tie a code to the right order?
 
+Keep the `requestId` from the send response next to the order on your server, and verify against that. The SMS will not help: two codes that reach the same phone read the same apart from the digits.
 
-## Order Handoff Verification
+Two situations break a design that skips this.
 
-In food delivery, the order handoff from the restaurant to the delivery rider is the
-        first critical verification point.
+1. **Two orders, one phone.** Lunch from one kitchen and a parcel from another arrive together. The code for the first, typed on the page of the second, answers `400 OTP_INVALID` and uses up one of three tries. Your page has to say which order it is for.
+2. **One number, many parcels.** An office reception or a hostel desk can take ten parcels in one visit. A fourth OTP to the same number inside 5 minutes is refused with `400 RATE_LIMIT_EXCEEDED`. Send one code per stop, not per parcel.
 
-### Restaurant-to-Rider Handoff
+The module below does both. It stores a stop with its list of orders, and needs no packages.
 
-When a delivery rider arrives at a restaurant to pick up an order, the system generates
-        an OTP. The restaurant staff verifies the rider's identity by checking this OTP before
-        handing over the food. This prevents wrong orders from going out and ensures the
-        assigned rider (not someone else) picks up the order.
+```javascript
+// handover.js: Node.js 18 or later, "type": "module" in package.json
+import { randomUUID } from 'node:crypto';
 
-### Why This Matters
+const API = process.env.STARTMESSAGING_API_URL ?? 'https://api.startmessaging.com';
 
-Without pickup verification, several problems occur frequently:
+// stopId -> { phoneNumber, orderIds, requestId }. Filled when the route is planned; use a table in production.
+export const stops = new Map();
 
+async function post(path, body, extraHeaders = {}) {
+  const response = await fetch(`${API}${path}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-API-Key': process.env.STARTMESSAGING_API_KEY,
+      ...extraHeaders,
+    },
+    body: JSON.stringify(body),
+  });
+  const result = await response.json();
+  if (!response.ok) {
+    const error = new Error(result.error.code);
+    error.attemptsLeft = result.error.details?.attemptsLeft;
+    throw error;
+  }
+  return result.data;
+}
 
+// The rider taps "Arrived". One code covers every order at this stop. The number and
+// the orders come from your record, never from the rider's app.
+export async function sendHandoverCode(stopId) {
+  const stop = stops.get(stopId);
+  if (!stop) throw new Error('UNKNOWN_STOP');
+  const data = await post(
+    '/otp/send',
+    { phoneNumber: stop.phoneNumber },
+    { 'X-Idempotency-Key': randomUUID() },
+  );
+  stop.requestId = data.requestId;
+  return { stopId, orderIds: stop.orderIds, expiresAt: data.expiresAt };
+}
 
-- Riders pick up the wrong order, leading to customer complaints and wasted food.
-- Unauthorized persons claim orders, resulting in theft and replacement costs.
-- Multiple riders show up for the same order during peak hours, causing confusion at the restaurant.
+// The customer types the code on the page that lists these orders.
+export async function confirmHandover(stopId, otpCode) {
+  const stop = stops.get(stopId);
+  if (!stop?.requestId) throw new Error('NO_OPEN_CODE');
+  const data = await post('/otp/verify', { requestId: stop.requestId, otpCode: String(otpCode) });
+  stops.delete(stopId);
+  return { orderIds: stop.orderIds, confirmedAt: data.verifiedAt };
+}
+```
 
+We ran it on 25 December 2026 against a local stand-in for the two endpoints, not against the live API: two stops for one number, the first code typed on the second page (`OTP_INVALID`, 2 tries left), each code on its own page (confirmed), a fourth send inside 5 minutes (`RATE_LIMIT_EXCEEDED`), and a call that tried to name its own phone number (`UNKNOWN_STOP`, no SMS sent). Put your own login check in front of both functions, so that only the assigned rider can send and only the order's page can confirm. Pass only the stop's id from the rider's app: if the app could name the phone number, a rider could receive the code on their own phone and close the order. Disable the "Arrived" button until the reply comes back, because a second tap sends a second code.
 
-### The Flow
+## Rider login: what a code proves and what it does not
 
+An OTP at rider login proves that the registered SIM is in reach. It does not prove who is holding the phone, so it does not stop a rider lending an account to a friend: the friend borrows the phone, or gets the code by a call.
 
-- Order is ready for pickup at the restaurant.
-- System sends a pickup OTP to the assigned rider's app.
-- Rider shows the OTP to restaurant staff (or enters it on a tablet at the counter).
-- Restaurant confirms the OTP, and the order status changes to "out for delivery."
+Use the code where it does work.
 
+- **A new device.** Send an OTP to the registered number before a new phone can take orders. This stops someone who has the password but not the SIM.
+- **A change of bank account or payout UPI ID.** Ask for a fresh code, then notify the rider in the app.
+- **Not every shift.** Once a device is registered, the phone's own fingerprint or face unlock is faster and costs nothing. To check that the right person is working, ask for a selfie against the onboarding photo.
 
+Trip and vehicle assignment is the same case. The driver is signed in already, so a tap in the app with a time and a vehicle number gives you the log, and no SMS is involved.
 
-For a food delivery platform processing 200,000 orders per day, that is 200,000 pickup
-        OTPs daily -- just for the restaurant-to-rider handoff.
+## Returns, lockers and warehouse transfers
 
+A return pickup reverses the delivery: the customer confirms on the order page while the agent is there, by app or by SMS code. Photograph the item too, because a code records that people met and not what was handed over.
 
-## Driver and Rider Authentication
+Lockers suit an OTP well, because the customer types the code into the machine and shares it with nobody. Generate a 4 to 6 digit code yourself, send it as `variables.otp`, and let the locker system check it. It must count each try and close the code after a few, in one atomic step before the compare, because a code that lives for days gives someone time to guess. A code you check yourself lasts as long as you decide, so a parcel can wait two days. The SMS will not say which locker, so send the location through your app, email or WhatsApp.
 
-Delivery personnel are the operational backbone of logistics platforms. OTP verification
-        ensures only verified drivers handle deliveries.
+Between warehouses, scan. A barcode read on each bag at each end tells you where a parcel went missing, at no cost per message, and it works when a hundred bags move at once.
 
-### Daily Login Verification
+## What does it cost at 10,000 orders a day?
 
-When a delivery rider starts their shift, OTP verification confirms their identity. This
-        is critical because rider accounts can be shared or sold (a verified rider lending their
-        account to an unverified person), which creates safety and liability issues.
+₹1,61,250 a month if every code goes by SMS, and ₹19,000 if SMS is used only where the app cannot show a code. The volumes are assumptions for a mid-sized operator with 1,000 riders, over 30 days, so replace them with your own.
 
-### New Device Registration
+| Code | Assumption | Every code by SMS | SMS only where needed |
+|---|---|---|---|
+| Restaurant pickup | One per order | 3,00,000 | 0, shown in the rider app |
+| Delivery | One per order; one customer in five has no app | 3,00,000 | 60,000 |
+| Rider login | 1,000 riders, daily or once a month | 30,000 | 1,000 |
+| Customer sign-up | 500 new customers a day | 15,000 | 15,000 |
+| **OTPs a month** | | **6,45,000** | **76,000** |
+| **Cost at ₹0.25** | | **₹1,61,250** | **₹19,000** |
 
-If a rider switches to a new phone, OTP verification on the previously registered number
-        ensures the account is not being accessed by someone who stole or purchased the rider's
-        old device.
+Codes are charged only when the operator confirms delivery, and verifying is free. Razorpay's fee, 2% plus GST on that fee or about ₹24 on ₹1,000, is added when you top up the prepaid wallet; nothing else is added at checkout. The [pricing page](/pricing) has the current figures.
 
-### Shift Change Verification
+## Rush hour, setup order and what to measure
 
-For logistics operations with multiple shifts, OTP verification at shift boundaries
-        ensures proper handoff of responsibility. The incoming driver verifies via OTP before
-        taking over the delivery queue.
+The dinner peak is where the API limits matter: 200 requests in 10 seconds on send and on verify, and 1,200 requests a minute per IP across all endpoints.
 
-### Fleet Operations
+Say 40% of the day's deliveries fall in a three-hour dinner window. With 10,000 orders and an SMS code for each, that is 4,000 sends and 4,000 verifies in 180 minutes, about 44 requests a minute. At 2,00,000 orders a day the same sum gives about 889 a minute on average, close enough to 1,200 that a busy ten minutes will cross it. Queue the sends, honour the `Retry-After` header on a `429`, and ask for a higher limit, which our [limits page](/limits) says is available on request. The [OTP rate limit guide](/blog/otp-rate-limit-error-fix) has the retry code.
 
-Large logistics companies with vehicle fleets use OTP to verify the driver assigned to
-        each vehicle at the start of each trip. The fleet manager assigns a vehicle, the system
-        sends an OTP to the driver, and the driver enters it to start the trip. This creates an
-        auditable log of which driver operated which vehicle at what time.
+Build in this order:
 
+1. Finish KYC and mobile verification first. Approval usually takes 1 to 2 business days, and the API answers `403` until then.
+2. Put pickup and delivery codes inside your own apps.
+3. Add the SMS code for customers without the app, with the stop-level binding above.
+4. Add rider codes for new devices and payout changes.
+5. Write the fallback for a missing code before the first live delivery.
 
-## Package Delivery Confirmation
+Then measure the share of handovers closed with a code and the share closed by the fallback, the time from "Arrived" to confirmation, the share of messages that end `failed` in `GET /messages/:id` (there are no delivery webhooks, so poll), and disputes per 1,000 orders before and after. A handover log ties a phone number to an address, so it is personal data: the [OTP data privacy guide](/blog/otp-data-privacy-india) covers how long to keep it. Home-service visits use the same pattern, described in [OTP for hyperlocal services](/blog/otp-hyperlocal-services-india), and rider payouts or wallets bring in the rules in [OTP for fintech](/blog/otp-fintech-india).
 
-Delivery confirmation OTP is the most widely recognized OTP use case in logistics. It
-        has become an industry standard that customers actively expect.
+## Frequently Asked Questions
 
-### Standard Delivery OTP Flow
+**Q: Can the delivery OTP SMS show the order number or restaurant name?**
 
+A: Not through the self-serve OTP API, where every code is one fixed message with a fixed sender. Store the `requestId` against the order on your server and show the order on the page where the code is typed. Sending your own wording on your own DLT header and template is available on request.
 
-- When the delivery agent is approaching the drop location (or when the order is marked as "out for delivery"), the system sends an OTP to the customer's mobile number.
-- At the doorstep, the customer verbally shares the OTP with the delivery agent.
-- The agent enters the OTP in their delivery app to confirm handoff.
-- The order is marked as "delivered" with the OTP verification timestamp.
+**Q: How long should a food delivery OTP be valid?**
 
+A: A code checked by our API lasts 5 minutes, so send it when the rider arrives and not at dispatch. If you need longer, send your own code as `variables.otp` and check it in your backend, counting each try in one atomic step before the compare. Thirty minutes covers a slow gate or lift.
 
-### Food Delivery Specifics
+**Q: How does a delivery OTP work for contactless delivery?**
 
-Food delivery OTP has tighter time constraints than package delivery. The food is
-        perishable and often hot -- any delay at the doorstep affects quality. The OTP should be
-        sent early enough that the customer has it ready when the rider arrives, but not so early
-        that it expires before delivery.
+A: The rider leaves the parcel and uploads a photo, and the customer then types the code on the order page to close the delivery. If no code arrives, the photo and the location are the record. Do not ask customers to paste codes into a chat with the rider.
 
+**Q: Does a delivery OTP stop false "not delivered" claims?**
 
-Best practice: send the delivery OTP when the rider is 2-3 minutes away from the
-        customer's location. Set validity to 30 minutes to account for building access delays,
-        elevator waits, and address confusion.
+A: It gives you a timed record that someone with the customer's phone confirmed the handover, which settles many disputes. It does not show what was in the bag or who was holding the phone. Compare disputes per 1,000 orders before and after to see the effect in your own data.
 
-### Contactless Delivery
+---
 
-For contactless delivery (leave at door), the OTP flow adapts. The customer may share
-        the OTP via the app's chat feature instead of verbally. Some platforms also allow the
-        customer to pre-authorize delivery by entering the OTP in the app before the rider
-        arrives, signaling that the package can be left at the door.
-
-### Impact Numbers
-
-Platforms that implement delivery OTP consistently report:
-
-
-
-- 60-80% reduction in false delivery claims by riders.
-- 40-50% reduction in "not received" customer complaints.
-- Significant decrease in replacement and refund costs.
-
-
-
-## COD and Payment Verification
-
-Cash on Delivery remains a significant portion of orders in India, especially for food
-        delivery and grocery delivery. OTP verification adds a layer of accountability to cash
-        transactions.
-
-### COD Collection Verification
-
-When a delivery agent collects cash for a COD order, the OTP verification serves double
-        duty: it confirms the delivery to the right person AND creates a record that cash was
-        exchanged at that moment. This helps reconcile cash collected by riders at the end of
-        their shift.
-
-### Exact Change and Partial Payment Issues
-
-A common problem with COD is disputes about the amount paid. Did the customer give Rs
-        500 for a Rs 487 order and not receive change? The OTP timestamp, combined with the
-        order amount, creates a clear audit trail for resolving such disputes.
-
-### High-Value COD Orders
-
-For high-value e-commerce deliveries (electronics, jewelry), some platforms implement a
-        two-step OTP: one at the time of order placement to confirm intent (reducing fake
-        orders) and another at delivery to confirm receipt. This dual OTP approach can reduce
-        return-to-origin rates for high-value COD orders by 30-40%.
-
-
-For more on COD verification in e-commerce, see our detailed guide on 
-        [e-commerce OTP use cases](/blog/otp-ecommerce-india).
-
-
-## Return and Pickup OTP
-
-Returns and reverse logistics generate their own set of OTP requirements.
-
-### Return Pickup Verification
-
-When a customer schedules a return, an OTP is sent to their number at the time of
-        pickup. The pickup agent must collect this OTP along with the returned item. This
-        prevents scenarios where an agent claims to have attempted pickup but the customer was
-        unavailable, or where the wrong item is collected.
-
-### Warehouse Handoff
-
-In multi-tier logistics operations, packages pass through multiple warehouses and sorting
-        centers. OTP verification at each handoff point creates a chain of custody, making it
-        easy to identify where a package was lost or damaged if issues arise later.
-
-### Customer-to-Locker Drop
-
-Smart locker services (like Amazon Lockers or Delhivery's pickup points) use OTP for
-        both dropping off and picking up packages. The customer receives an OTP to open the
-        designated locker compartment, creating a verified drop or pickup event.
-
-
-## High-Volume Patterns and Time Sensitivity
-
-Food delivery and logistics OTP has distinct traffic patterns that differ significantly
-        from other industries.
-
-### Food Delivery Patterns
-
-
-- **Lunch rush (11:30 AM - 1:30 PM):** 25-30% of daily delivery OTPs concentrate in this 2-hour window. A platform handling 200,000 daily orders generates 50,000-60,000 delivery OTPs in this window alone.
-- **Dinner rush (7:00 PM - 10:00 PM):** 35-40% of daily volume. This is the peak window with the highest per-minute OTP rate.
-- **Weekend spikes:** Saturday and Sunday see 30-50% higher order volumes than weekdays, with corresponding OTP increases.
-- **Event days:** IPL match days, New Year's Eve, and major cricket matches see food delivery order spikes of 2-3x normal, with concentrated OTP traffic during commercial breaks and post-match periods.
-
-
-### E-Commerce Logistics Patterns
-
-
-- **Delivery window (9 AM - 8 PM):** Steady stream of delivery OTPs throughout the day, with mild peaks in morning (9-11 AM) and evening (5-8 PM) when customers are home.
-- **Post-sale surges:** After major e-commerce sales (Big Billion Days, Great Indian Festival), the logistics network handles 3-5x normal delivery volume for 7-10 days, with corresponding OTP volume increases.
-
-
-### Time Sensitivity
-
-Delivery OTP is uniquely time-sensitive. The rider is standing at the customer's door.
-        Every second of OTP delivery delay is a second the rider waits, the food gets cold, and
-        the next delivery gets pushed back. A 10-second OTP delivery delay, multiplied across
-        200,000 daily deliveries, equals over 23 rider-days of wasted time per day.
-
-
-StartMessaging delivers OTPs in under 2 seconds, keeping your delivery operations
-        running at maximum efficiency. See our 
-        [delivery speed benchmarks](/features).
-
-
-## Implementation and Optimization
-
-Here is how to implement and optimize OTP for food delivery and logistics operations with
-        StartMessaging.
-
-### Volume and Cost Estimates
-      <div>
-      <table>
-        <thead>
-          <tr>
-            <th>Use Case</th>
-            <th>Daily Volume (200K orders/day)</th>
-            <th>Monthly Volume</th>
-            <th>Monthly Cost (Rs 0.25)</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td>Restaurant Pickup</td>
-            <td>200,000</td>
-            <td>6,000,000</td>
-            <td>Rs 15,00,000</td>
-          </tr>
-          <tr>
-            <td>Delivery Confirmation</td>
-            <td>200,000</td>
-            <td>6,000,000</td>
-            <td>Rs 15,00,000</td>
-          </tr>
-          <tr>
-            <td>Rider Login</td>
-            <td>50,000</td>
-            <td>1,500,000</td>
-            <td>Rs 3,75,000</td>
-          </tr>
-          <tr>
-            <td>COD Verification</td>
-            <td>60,000</td>
-            <td>1,800,000</td>
-            <td>Rs 4,50,000</td>
-          </tr>
-          <tr>
-            <td>Return Pickup</td>
-            <td>10,000</td>
-            <td>300,000</td>
-            <td>Rs 75,000</td>
-          </tr>
-          <tr>
-            <td>**Total**</td>
-            <td>**520,000**</td>
-            <td>**15,600,000**</td>
-            <td>**Rs 39,00,000**</td>
-          </tr>
-        </tbody>
-      </table>
-      </div>
-
-For a large-scale platform processing 200,000 orders per day, total OTP costs at Rs 0.25
-        per OTP come to approximately Rs 39 lakhs per month. This is a direct investment in
-        operational efficiency, dispute reduction, and customer trust. With other providers
-        charging Rs 0.50-0.70 per SMS, the same volume would cost Rs 78 lakhs to Rs 1.09 crore
-        -- StartMessaging saves 50% or more.
-
-### Optimization Strategies
-
-
-- **Consolidate pickup and delivery OTP:** For food delivery, consider whether you need both a pickup OTP and a delivery OTP. If your primary concern is delivery verification to the customer, you might skip the pickup OTP for trusted restaurant partners.
-- **Smart rider verification:** Instead of requiring OTP at every shift start, use biometric (fingerprint) on the rider's phone for daily logins, and reserve OTP for new device registration and suspicious activity only.
-- **Delivery OTP timing:** Send the OTP when the rider is 2-3 minutes away rather than at the start of the trip. This reduces the time window (and customer confusion) while still ensuring the code is available at the doorstep.
-- **Batch processing for logistics:** For warehouse-to-warehouse transfers, send a batch OTP covering multiple packages in the same shipment rather than individual OTPs per package.
-
-
-### Getting Started
-
-
-- Sign up at  [app.startmessaging.com](https://app.startmessaging.com)  and get your API credentials.
-- Start with delivery confirmation OTP as it provides the most immediate ROI.
-- Expand to pickup verification and rider authentication based on your operational needs.
-- Monitor delivery rates and latency via the dashboard to ensure optimal performance.
-
-
-
-Review our [OTP API documentation](/otp-api) for integration details,
-        or check our [pricing](/pricing) for volume-based rates. See how 
-        [fintech platforms](/blog/otp-fintech-india) handle transaction-level
-        OTP verification for related security patterns.
-
-
-## FAQ
-
-**How does delivery OTP work for contactless delivery?**
-
-For contactless delivery, the customer can share the OTP via the app's chat feature instead of verbally at the door. Some platforms also support pre-authorization: the customer enters the OTP in the app before the rider arrives, signaling that the package can be left at the door. The rider then enters the same OTP in their app to complete the delivery.
-
-**What is the ideal OTP validity for food delivery?**
-
-Send the delivery OTP when the rider is 2–3 minutes away from the customer and set validity to 30 minutes. This gives enough time for building access, elevator waits, and address confusion while ensuring the code is fresh. For restaurant pickup OTPs, 15 minutes is usually sufficient since the rider is already at the location.
-
-**How much can delivery OTP reduce false delivery claims?**
-
-Platforms that implement delivery OTP consistently report 60–80% reduction in false delivery claims by riders and 40–50% reduction in customer "not received" complaints. The combination of these reductions typically saves more in refund, replacement, and investigation costs than the OTP implementation costs.
-
-**How do I handle OTP during peak meal times when volumes spike 3–5x?**
-
-Use an OTP provider with auto-scaling infrastructure that does not require pre-provisioning. StartMessaging handles burst traffic without rate limiting or degradation. On the application side, send delivery OTPs at the optimal time (2–3 minutes before arrival) rather than at order dispatch to spread the load. Also ensure idempotent OTP requests so rider app retries do not create additional traffic.
+Move the pickup and delivery codes into your own apps first, then send an SMS only to the customers who are left. For those, [create a StartMessaging account](https://app.startmessaging.com/register) and start the KYC before you build.

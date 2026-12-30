@@ -1,78 +1,203 @@
 ---
 title: "Rotating SMS API Keys Without Taking Login Offline"
-description: "Key lifecycle for SMS OTP APIs: dual-key cutover with zero login downtime, secrets storage, rotation, incident response, and protecting DLT credentials."
+description: "Rotate an SMS API key with no failed logins: create the new key, test it for free, deploy with both, then remove the old one. With tested code and a leak plan."
 publishedAt: "2026-04-14"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "API key rotation"
-  - "SMS API key security"
-  - "rotate API keys zero downtime"
-  - "OTP API key leak"
-  - "secrets manager SMS"
-  - "API key best practices"
-  - "DLT SMS API credentials"
-  - "TRAI SMS API security India"
-  - "OTP SMS API India key"
-  - "bulk SMS API authentication"
-  - "SMS gateway API key leak"
+  - "api key rotation"
+  - "rotate api keys zero downtime"
+  - "sms api key security"
+  - "otp api key leak"
+  - "rotate sms api key"
+  - "api key best practices"
+  - "api key ip allow list"
+  - "sms gateway api key leak"
 relatedSlugs:
   - "otp-security-best-practices"
   - "testing-otp-flows-staging-sandboxes"
   - "send-otp-nodejs"
-  - "tcccpr-third-amendment-sms-developer-guide"
+  - "otp-outage-postmortem-template"
 featured: false
+summary: "To rotate an SMS API key without downtime, keep two keys valid for a while. Create the new key, check it with a free balance call from your production server, deploy with the new key first and the old one behind it, and remove the old key only when nothing uses it. In a leak, the order can change."
 ---
 
+To rotate an SMS API key without failed logins, let two keys work at the same time for a while. Create the new key, test it from your production server with a call that sends nothing, deploy it with the old key still behind it, and remove the old key last. If you remove the old key first, every login fails until the deploy is done.
 
-[OTP security best practices](/blog/otp-security-best-practices) 
-        cover bcrypt for codes and HTTPS for transport. This article focuses on
-        a different secret: **your SMS gateway API key**—the
-        credential that authorizes spend and sends. It complements, not
-        duplicates, that guide.
+This guide is for the developer who holds the key to an [OTP API](/otp-api) in production. It has the order of steps, a small client that can hold two keys, what happened when we ran the swap in the right and the wrong order, and what to do when a key has leaked. It is about the key that lets your server send. Protecting the codes themselves is in our guide to [OTP security](/blog/otp-security-best-practices).
 
+## What do our docs say about the key?
 
-## Different From Hashing OTP Codes
+A StartMessaging SMS key is one secret string that your server sends in the `X-API-Key` header. These are the facts to plan around, from our [getting started page](/docs/sms/getting-started) and the [API reference](/docs/sms/send-sms).
 
-User-facing OTP values are short-lived secrets you hash at rest. API
-        keys are long-lived authentication to your provider. Leaked keys let an
-        attacker send messages on your bill—see 
-        [OTP fraud](/blog/prevent-otp-fraud) 
-        for attack patterns. Rotation reduces how long a stolen key works.
+| Fact | What it means for a rotation |
+|---|---|
+| You create a key on the API Keys page of the dashboard | A person has to do this step; the reference has no endpoint for it |
+| It starts with `sm_live_` and is shown once | Copy it straight into your secret store. If you lose it, create another |
+| A wrong or missing key gets `401 UNAUTHORIZED` | Nothing was sent, so the call can be repeated with another key |
+| So does "a request from an IP outside the key's allow list" | Test the new key from the production server, not from your laptop |
+| `GET /wallet/balance` works with a key and sends nothing | It is the free way to test a key |
+| An OTP belongs to your account | A code sent with the old key can be verified with the new one |
 
+The last row matters during the swap. A user may ask for a code just before the change and type it just after. The reference answers `404 NOT_FOUND` for "No such request on your account", so the account is what counts, not the key.
 
-## Dual-Key Cutover Pattern
+Two things are not in the SMS docs: how many keys you may hold at once, and how soon a removed key stops working. You do not need to guess at either, because the steps below test both.
 
-If your dashboard allows creating a second key before revoking the old
-        one, deploy in three steps: add new key to secrets store, roll pods or
-        Lambdas to pick up new secret, verify traffic, revoke old key. Avoid
-        big-bang restarts during peak login unless you run blue-green with both
-        keys briefly valid.
+## Which order keeps login working?
 
+Add first, remove last. The time in between, when both keys work, is what saves you.
 
-## Where Keys Live
+1. **Create the second key** and put it in your secret store under a new name. Do not touch the old one.
+2. **Copy the allow list.** If the old key has one, give the new key the same addresses.
+3. **Test both keys from the production server** with the script below. Both must print `200`. If the old key now prints `401`, stop: your account does not keep two keys, and you need a quiet hour and a fast deploy.
+4. **Deploy with both keys, new one first.** Replace your servers one at a time, as in any normal deploy. If the first one refuses to start because a key is malformed, fix the setting; the others are still running on the old key.
+5. **Watch for an hour.** Look for the alert that the new key was refused, and check that logins still succeed at their usual rate.
+6. **Remove the old key** in the dashboard, then test it again. It must print `401`. From here on, do not roll back to settings that hold only the old key.
+7. **Deploy once more with only the new key,** so that the old one is gone from your settings too.
 
-Never commit keys to git. Use a secrets manager or encrypted CI
-        variables. For local dev, document a fake key that points to mocks as in 
-        [testing OTP in staging](/blog/testing-otp-flows-staging-sandboxes)
-        . Production keys should be readable only to the runtime role that calls 
-        [your OTP API](/otp-api)
-        .
+This is the test for steps 3 and 6. It reads the key from the environment and passes it to `curl` on standard input, so the key ends up neither in your shell history nor among the arguments that `ps` shows:
 
+```bash
+# check-key.sh: is this key accepted from this machine? Sends nothing and costs nothing.
+# Usage: read -rs KEY && export KEY && bash check-key.sh
+# The header goes in on standard input, because "ps" shows a command's arguments to everyone on the machine.
+curl -s -o /dev/null -w '%{http_code}\n' -H @- \
+  "${STARTMESSAGING_BASE_URL:-https://api.startmessaging.com}/wallet/balance" <<< "X-API-Key: $KEY"
+```
 
-## Leak Response Checklist
+The balance endpoint allows 60 calls a minute per key, so you can repeat it safely.
 
+## The code: a client that can hold two keys
 
-- Revoke the compromised key immediately in the provider dashboard.
-- Issue a new key and deploy through your normal pipeline.
-- Review recent sends for anomalous countries or volume spikes.
-- Postmortem: how did the key leak—log, ticket, screenshot?
+The client reads a list of keys, newest first. On an ordinary day the list has one key. During a rotation it has two, and if the first is refused, the client tries the second and raises an alert.
 
+```javascript
+// sm-client.mjs: calls the OTP API with the newest key and keeps the old one ready. Node.js 18 or newer.
+import { randomUUID } from 'node:crypto';
 
+const API = process.env.STARTMESSAGING_BASE_URL ?? 'https://api.startmessaging.com';
 
-## FAQ
+// Newest first. One key on an ordinary day, two during a rotation: "sm_live_new,sm_live_old"
+const keys = (process.env.STARTMESSAGING_API_KEYS ?? '').split(',').map((key) => key.trim()).filter(Boolean);
+if (keys.length === 0) throw new Error('STARTMESSAGING_API_KEYS is not set');
+// A stray quote or line break makes fetch throw, sometimes with the key in its message. Stop here instead.
+for (const [index, key] of keys.entries()) {
+  if (!/^sm_live_\w+$/.test(key)) throw new Error(`Key ${index + 1} in STARTMESSAGING_API_KEYS is malformed`);
+}
 
-See FAQ above.
+async function call(method, path, body, headers = {}) {
+  for (const [index, key] of keys.entries()) {
+    const res = await fetch(`${API}${path}`, {
+      method,
+      headers: { 'Content-Type': 'application/json', 'X-API-Key': key, ...headers },
+      body: body && JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (res.status === 401) {
+      // Refused before anything was sent, so trying the next key is safe. Log the position, never the key.
+      console.error(`ALERT: the OTP API refused key ${index + 1} of ${keys.length}`);
+      continue;
+    }
+    const json = await res.json();
+    if (res.ok) return json.data;
+    throw Object.assign(new Error(json.error.code), { status: res.status });
+  }
+  throw Object.assign(new Error('UNAUTHORIZED'), { status: 401 });
+}
 
+export const sendOtp = (phoneNumber) =>
+  call('POST', '/otp/send', { phoneNumber }, { 'X-Idempotency-Key': randomUUID() });
+export const verifyOtp = (requestId, otpCode) => call('POST', '/otp/verify', { requestId, otpCode });
+export const getBalance = () => call('GET', '/wallet/balance');
+```
+
+Your settings during the swap then look like this:
+
+```bash
+# during the rotation
+STARTMESSAGING_API_KEYS=sm_live_new_key,sm_live_old_key
+
+# after it
+STARTMESSAGING_API_KEYS=sm_live_new_key
+```
+
+Four details keep this safe.
+
+- **Only a `401` moves on to the next key.** A timeout does not, because the SMS may already have gone out. A `400` does not either, because a second key gets the same answer.
+- **The log line has a number, not the key.** The OWASP [Secrets Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html) (read on 25 December 2026) says that secrets should "never be logged".
+- **A malformed key stops the app at start.** If the paste picked up a line break or a curly quote, `fetch` throws before it sends anything, so the old key is never tried and every login fails. The error text can even contain the key. The check at the top gives the position of the bad key and stops the new process instead.
+- **The old key is a safety net, not a plan.** If the new key is well formed but wrong, logins go on working, but each call makes two requests. Treat the alert as something to fix today.
+
+The client makes one attempt with each key. Your retry for timeouts goes around it, with the same [idempotency key](/blog/idempotency-keys-otp) on every attempt.
+
+## What happened when we ran the swap?
+
+We ran the client on 25 December 2026 with Node.js 26.4.0 against a local stub that accepts only the keys we tell it to. Nothing was sent to the live API. A small script started about 20 logins a second, each one a send and, 1.5 seconds later, a verify, while we changed the keys and replaced the running process.
+
+| Order | Logins | Failed |
+|---|---|---|
+| Add the new key, deploy both, remove the old key, deploy the new one alone | 279 | 0 |
+| Remove the old key first, deploy the new one 10 seconds later: the old process | 257 | 230 |
+| New key well formed but wrong, old key behind it: the new process | 79 | 0, with 179 alerts |
+| New key with a line break inside: the new process refuses to start, the old one stays up | 80 | 0 |
+| The same line break, without the check at the top of the client | 79 | 79 |
+| Go back to the old key alone, before it is removed | 130 | 0 |
+| Go back to the old key alone, after it is removed | 89 | 89 |
+
+The second row is the usual mistake. Ten seconds is a fast deploy, and nine out of ten logins on the old process still failed. The third row shows what the list of two keys buys you: a key that is wrong by one character becomes an alert and not an outage. There are about two alerts per login because the send and the verify each hit the bad key first. The next two rows are why the client checks the shape of each key: `fetch` cannot send a key with a line break in it, so the old key behind it was never tried. The last two rows are about rolling back. It is safe until the old key is removed, and an outage afterwards.
+
+The test proves the order and the code. It does not measure how long your own deploy takes, so time that before you plan the change.
+
+## What if the key has leaked?
+
+Then speed matters more than a perfect swap. Decide between two costs: what a thief can spend while both keys work, and the logins you lose if you remove the old key at once.
+
+The first cost has a ceiling. The API takes 200 send requests in 10 seconds from one address, which is 1,200 a minute. At ₹0.25 for each delivered OTP that is 1,200 × ₹0.25 = ₹300 a minute, so a five-minute deploy with the leaked key still alive risks up to ₹1,500 per attacking address. The wallet is prepaid, so the loss also stops at your balance. The people who receive those messages are the other cost, and they are not your users.
+
+- **If you can deploy in a few minutes,** follow the normal order without the hour of watching.
+- **If a deploy takes long, or money is going out fast,** remove the key now and accept that logins fail until the new one is live. Put a notice on the login page.
+- **If the key has an allow list with only your servers on it,** a copy of it is refused everywhere else with `401`. You still replace it, but not in a panic. This is the best reason to set an allow list today.
+
+If the key was committed to Git, replacing it comes before cleaning up. GitHub's own [advice](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository) (read on 25 December 2026) is to "first revoke or rotate the secret", and it adds that afterwards "you generally don't need to rewrite repository history".
+
+Then find out what was sent. Add up the OTPs your own system asked for and compare that with the money that left the wallet: every ₹0.25 beyond your own count is a message you did not send. For a single message, `GET /messages/:id` also returns `apiKeyId`, which says which key sent it. Write the timeline down while the logs exist; our [postmortem template](/blog/otp-outage-postmortem-template) has the sections.
+
+## Where should the key live, and how often should you change it?
+
+Keep it on the server, in one place that few people can read, and change it when something happens rather than by the calendar.
+
+**Where.** Use a secret manager, or the encrypted settings of your hosting service, and give each environment a key of its own. Never put the key in a website or a mobile app, where anyone can take it out of the bundle. A laptop and a CI job need no real key at all: our guide to [testing OTP in staging](/blog/testing-otp-flows-staging-sandboxes) shows how to run both against a stub, and has a CI check that fails when something shaped like a key is committed.
+
+**How often.** The OWASP page says rotation "should align with credential privilege, exposure surface, provider lease policies, and operational risk rather than an arbitrary calendar schedule". For an SMS key, these are good moments:
+
+1. Someone who could read the key leaves the team.
+2. The key was pasted into a chat, a ticket or a screenshot.
+3. A server or a laptop that held it was lost or broken into.
+4. The wallet falls faster than your login count explains.
+5. You have never done it. Practise once on a quiet day, so that the first time is not during a leak.
+
+**Your WhatsApp key is separate.** The WhatsApp API has its own keys, and its docs do describe removal: a revoked key "stops working immediately, and webhook endpoints created with that key are turned off too", and revoking cannot be undone. Read the [WhatsApp authentication page](/docs/whatsapp/authentication) before you rotate that one.
+
+## Frequently Asked Questions
+
+**Q: How do I rotate an API key without downtime?**
+
+A: Keep two keys valid at once. Create the new key, test it, deploy your app with the new key first and the old one behind it, and remove the old key only after nothing uses it. Removing the old key first makes every call fail until the deploy finishes.
+
+**Q: How do I test a new SMS API key without sending an SMS?**
+
+A: Call `GET /wallet/balance` with it from your production server. A `200` means the key works from that address. A `401` means the key is wrong or the address is not on its allow list. The call sends nothing and costs nothing.
+
+**Q: What can someone do with a leaked OTP API key?**
+
+A: Send OTPs to Indian numbers at your cost, at ₹0.25 for each one delivered, until the wallet is empty or the key is removed. They can also read your balance. An IP allow list on the key stops this, because requests from other addresses get `401`.
+
+**Q: Will codes sent with the old key still verify after the swap?**
+
+A: Yes, within their 5 minutes. A request belongs to your account and not to one key, so `POST /otp/verify` with the new key finds it. The usual 3 tries still apply.
+
+---
+
+Create the second key on a quiet day, run the check from your server and practise the swap once. If you do not have a key yet, [create a StartMessaging account](https://app.startmessaging.com/register).

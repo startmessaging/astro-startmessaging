@@ -1,171 +1,133 @@
 ---
-title: "Verify OTP — API Reference"
-description: "Complete API reference for the Verify OTP endpoint. Verification flow, security considerations, and error handling."
+title: "Verify an OTP"
+description: "Check a one-time password with POST /otp/verify: request, response, wrong and expired codes, and a complete login example."
 product: auth-api
 order: 3
 countries: ["in"]
 ---
 
-> **Coming soon.** The Auth API is not yet self-serve. Hosted OTP generate + verify is available on request: contact [support@startmessaging.com](mailto:support@startmessaging.com). To send OTPs today, use the [SMS OTP API](/docs/sms/send-sms).
-
 ## Endpoint
 
 ```
-POST /v1/auth/verify-otp
+POST https://api.startmessaging.com/otp/verify
 ```
 
-## Request Body
-
-```json
-{
-  "request_id": "auth_abc123def456",
-  "otp": "123456"
-}
+```bash
+curl -X POST https://api.startmessaging.com/otp/verify \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: sm_live_your_api_key_here" \
+  -d '{
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "otpCode": "482913"
+  }'
 ```
 
-## Parameters
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `request_id` | string | ✅ | The request ID from the send-otp response |
-| `otp` | string | ✅ | The OTP code entered by the user |
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `requestId` | string | ✅ | `data.requestId` from the [send response](/docs/auth-api/send-otp) |
+| `otpCode` | string | ✅ | The 4–6 digits the user typed |
 
 ## Response
 
-### Verified (200)
-
 ```json
 {
   "success": true,
-  "verified": true,
-  "phone": "+919876543210",
-  "channel": "sms",
-  "metadata": {
-    "user_id": "usr_123",
-    "action": "login"
-  },
-  "verified_at": "2026-01-15T10:32:00Z"
+  "statusCode": 200,
+  "requestId": "req_2f0f6b0c1d2e4a55",
+  "timestamp": "2026-12-22T10:58:31.204Z",
+  "data": {
+    "verified": true,
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "phoneNumber": "+919876543210",
+    "verifiedAt": "2026-12-22T10:58:31.201Z"
+  }
 }
 ```
 
-### Invalid OTP (200)
+A `200` always means the code was right. Every other outcome is an error, so a wrong code can never look like a success.
+
+Use the `phoneNumber` in this response as the verified number, not one sent again by the browser.
+
+## Errors
+
+| HTTP | `error.code` | Meaning | What to do |
+|------|--------------|---------|------------|
+| 400 | `OTP_INVALID` | Wrong code. `error.details.attemptsLeft` says how many tries remain | Let the user try again |
+| 400 | `OTP_ATTEMPTS_EXCEEDED` | All 3 tries were used | Send a new OTP |
+| 410 | `OTP_EXPIRED` | More than 5 minutes since it was sent | Send a new OTP |
+| 409 | `OTP_ALREADY_VERIFIED` | This code was already used | Send a new OTP |
+| 404 | `NOT_FOUND` | No such request on your account | Check the `requestId` |
+| 400 | `VALIDATION_ERROR` | `requestId` is not a UUID, or `otpCode` is not 4–6 digits | Fix the request |
 
 ```json
 {
-  "success": true,
-  "verified": false,
-  "attempts_remaining": 2,
-  "message": "Invalid OTP. 2 attempts remaining."
+  "success": false,
+  "statusCode": 400,
+  "requestId": "7f0c5a52-51d9-4a3f-9a64-0b1f9a1f8b77",
+  "timestamp": "2026-12-22T10:58:12.480Z",
+  "error": {
+    "code": "OTP_INVALID",
+    "message": "The code is not correct",
+    "details": { "attemptsLeft": 2 }
+  }
 }
 ```
 
-### Expired (200)
+## Rules
 
-```json
-{
-  "success": true,
-  "verified": false,
-  "attempts_remaining": 0,
-  "message": "OTP has expired. Please request a new one."
-}
-```
+- **5 minutes.** `expiresAt` in the send response is the exact time.
+- **3 tries.** Wrong codes count, even when many arrive at once.
+- **One use.** A verified code cannot be used again.
+- **Your account only.** A `requestId` from another account answers `404`.
+- **Free.** You pay for the delivered SMS, not for verifying.
+- **Your own codes too.** If you sent `variables.otp`, you can verify it here or check it yourself.
 
-## Error Codes
+## Complete example
 
-| Code | HTTP | Description |
-|------|------|-------------|
-| `INVALID_REQUEST_ID` | 400 | Request ID not found or already consumed |
-| `OTP_EXPIRED` | 400 | OTP has expired |
-| `MAX_ATTEMPTS_EXCEEDED` | 400 | Maximum verification attempts (3) exceeded |
-| `ALREADY_VERIFIED` | 400 | OTP already successfully verified |
-
-## Security Features
-
-### Attempt Limiting
-
-Each OTP allows **3 verification attempts**. After 3 failed attempts, the OTP is invalidated and the user must request a new one.
-
-### One-Time Use
-
-Once an OTP is successfully verified, it cannot be used again. The `request_id` is consumed.
-
-### Expiry
-
-OTPs automatically expire after the configured `expiry_seconds` (default: 5 minutes). Expired OTPs cannot be verified.
-
-### Rate Limiting
-
-Verification attempts are rate-limited per phone number to prevent brute-force attacks:
-
-| Limit | Value |
-|-------|-------|
-| Failed verifications per number | 10 / hour |
-| Cooldown after max failures | 1 hour lockout |
-
-## Complete Flow Example
-
-Plain HTTP calls from your backend (Node.js 18+ `fetch`):
+An Express server with both steps. The `requestId` stays in the session, so the browser cannot swap it.
 
 ```javascript
-const express = require('express');
+import express from 'express';
+import session from 'express-session';
+import { randomUUID } from 'node:crypto';
 
 const app = express();
-const API = 'https://api.startmessaging.com';
-const headers = {
-  'Content-Type': 'application/json',
-  'X-API-Key': process.env.SM_API_KEY,
+app.use(express.json());
+app.use(session({ secret: process.env.SESSION_SECRET, resave: false, saveUninitialized: false }));
+
+const call = async (path, body, headers = {}) => {
+  const res = await fetch(`https://api.startmessaging.com${path}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-API-Key': process.env.STARTMESSAGING_API_KEY,
+      ...headers,
+    },
+    body: JSON.stringify(body),
+  });
+  return { ok: res.ok, status: res.status, ...(await res.json()) };
 };
 
-// Step 1: User requests OTP
-app.post('/auth/request-otp', async (req, res) => {
-  const { phone } = req.body;
+app.post('/login/send', async (req, res) => {
+  const sent = await call('/otp/send', { phoneNumber: req.body.phoneNumber }, { 'X-Idempotency-Key': randomUUID() });
+  if (!sent.ok) return res.status(sent.status).json({ error: sent.error.code });
 
-  const r = await fetch(`${API}/v1/auth/send-otp`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ phone, channel: 'sms', otp_length: 6, expiry_seconds: 300 }),
-  });
-  const result = await r.json();
-
-  // Store request_id in session
-  req.session.otpRequestId = result.request_id;
-  res.json({ success: true, message: 'OTP sent' });
+  req.session.otpRequestId = sent.data.requestId;
+  res.json({ expiresAt: sent.data.expiresAt });
 });
 
-// Step 2: User submits OTP
-app.post('/auth/verify-otp', async (req, res) => {
-  const { otp } = req.body;
+app.post('/login/verify', async (req, res) => {
+  const checked = await call('/otp/verify', { requestId: req.session.otpRequestId, otpCode: req.body.code });
+  if (!checked.ok) return res.status(checked.status).json({ error: checked.error.code, ...checked.error.details });
 
-  const r = await fetch(`${API}/v1/auth/verify-otp`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ request_id: req.session.otpRequestId, otp }),
-  });
-  const result = await r.json();
-
-  if (result.verified) {
-    // OTP verified — create session / JWT
-    req.session.authenticated = true;
-    req.session.phone = result.phone;
-    delete req.session.otpRequestId;
-    res.json({ success: true, verified: true });
-  } else {
-    res.json({
-      success: true,
-      verified: false,
-      attemptsRemaining: result.attempts_remaining,
-    });
-  }
+  delete req.session.otpRequestId;
+  req.session.phoneNumber = checked.data.phoneNumber; // signed in
+  res.json({ verified: true });
 });
+
+app.listen(3000);
 ```
 
-## FAQ
+## Resending
 
-**What happens if the user doesn't receive the OTP?**
-Call the send-otp endpoint again with the same phone number. A new OTP will be generated and sent. The old OTP is automatically invalidated.
-
-**Can I verify an OTP multiple times?**
-No — each OTP is single-use. Once verified, the request_id is consumed. If you need to re-verify, send a new OTP.
-
-**How secure is the OTP?**
-OTPs are generated using a cryptographically secure random number generator. They are stored as salted hashes on our servers — we never store plain-text OTPs.
+Call `/otp/send` again with a **new** idempotency key and use the new `requestId`. Show a 30–60 second timer first: we allow 3 OTPs to one number in 5 minutes.

@@ -1,118 +1,926 @@
 ---
-title: "How to Send OTP in React Native (Expo) — 2026"
-description: "React Native OTP tutorial using Expo and StartMessaging. Includes secure storage, auto-fill (Android SMS Retriever / iOS keychain), and a Node backend pattern."
+title: "React Native OTP Verification in Expo Without Firebase"
+description: "React Native OTP verification in Expo SDK 58: phone and code screens, resend timer, autofill hints, secure token storage and a Node backend that holds the key."
 publishedAt: "2026-05-12"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "react native otp expo"
-  - "expo sms otp"
-  - "react native otp india"
-  - "react native auth otp"
+  - "react native otp verification"
+  - "expo otp login"
+  - "react native send otp"
+  - "react native otp without firebase"
+  - "expo secure store session token"
+  - "react native otp autofill"
+  - "expo router phone login"
+  - "react native otp input"
 relatedSlugs:
-  - "send-otp-flutter-firebase"
-  - "mobile-app-otp-backend-react-native-flutter"
   - "otp-autofill-android-ios-sms-retriever"
+  - "send-otp-flutter-firebase"
+  - "send-otp-any-framework"
   - "send-otp-nodejs"
 featured: false
+summary: "Build phone login in an Expo app with two screens and a small Express backend. The app never sees the API key: the backend calls POST /otp/send and POST /otp/verify, the platform creates and checks the 6-digit code, and the session token sits in expo-secure-store. Written for Expo SDK 58 and React Native 0.88."
 ---
 
+React Native OTP verification in an Expo app needs three parts: a phone screen, a code screen, and a small backend of your own that holds the API key and calls `POST /otp/send` and `POST /otp/verify`. This tutorial builds all three on Expo SDK 58 (React Native 0.88) in about an hour, with no Firebase and no OTP input library.
 
-Expo + React Native is a popular stack for Indian consumer apps.
-        This tutorial wires 
-        [StartMessaging](/otp-api) via a small Node
-        backend, with auto-fill and secure session storage.
+At the end, phone login works in Expo Go: a +91 number screen, a six-box code screen with paste support, autofill hints and a resend timer set by the server, and a session token in `expo-secure-store`. The SMS goes out through the [StartMessaging OTP API](/otp-api), which creates and checks the code, so no code is stored in your app or your database.
 
+You need:
 
-## Overview
+- Node.js 22.13 or newer (on the 24 line, 24.3 or newer), which Expo SDK 58 tooling requires
+- Expo Go on a phone, or an iOS Simulator or Android emulator
+- A StartMessaging account with KYC done, wallet balance and an API key that starts with `sm_live_`
+- Working knowledge of React and TypeScript
 
+## Setup: one Expo app, one backend folder, one rule for the key
 
-- Backend: Express + StartMessaging.
-- App: phone screen → OTP screen.
-- Android SMS Retriever for auto-fill.
-- Expo SecureStore for the JWT token.
+Setup is two separate folders, an Expo app and an Express backend, and the API key goes only in the second. Create the app from the SDK 58 template, clear the demo screens and add two Expo packages.
 
-
-
-## Setup
-      
 ```bash
-npx create-expo-app otp-rn
-cd otp-rn
-npx expo install expo-secure-store expo-otp-input
-npm install zustand
+npx create-expo-app@latest otp-login --template default@sdk-58
+cd otp-login
+npm run reset-project      # answer n to delete the demo screens
+rm src/app/index.tsx       # the home screen moves to src/app/(app)/ in step 4
+npx expo install expo-secure-store expo-crypto
 ```
 
+The template brings Expo Router, TypeScript and the `@/` import alias for `src/`. Now create the backend beside the app, not inside it.
 
-## Login Screens
-      
-```typescript
-// App.tsx
-import { useState } from 'react';
-import { TextInput, Button, View } from 'react-native';
-import { otp } from './src/otpService';
+```bash
+mkdir ../otp-backend && cd ../otp-backend
+npm init -y
+npm install express
+echo "STARTMESSAGING_API_KEY=sm_live_your_api_key_here" > .env
+```
 
-export default function App() {
-  const [phone, setPhone] = useState('');
-  const [code, setCode]   = useState('');
-  const [requestId, setRequestId] = useState<string|null>(null);
+Those commands installed the versions below on 24 December 2026, and every Expo, React Native, Google and Apple page quoted in this post was read on 24 December 2026.
 
-  return requestId === null ? (
-    <View><TextInput value={phone} onChangeText={setPhone} placeholder="+919876543210" />
-      <Button title="Send OTP" onPress={async () => setRequestId((await otp.send(phone)).requestId)} />
-    </View>
-  ) : (
-    <View><TextInput value={code} onChangeText={setCode} keyboardType="number-pad" />
-      <Button title="Verify" onPress={() => otp.verify(requestId, code)} />
-    </View>
+| Piece | Version |
+|---|---|
+| Expo SDK | 58, stable since 15 October 2026 (SDK 59 is in beta) |
+| React Native and React | 0.88.2 and 19.3.0 |
+| expo-router | 58.1 |
+| expo-secure-store and expo-crypto | 58.0 |
+| Express | 5.3 |
+| Node.js | 22.13+, 24.3+ or 26 (26.4 used here) |
+
+The app needs one setting, the backend's address, in `otp-login/.env.local`:
+
+```bash
+EXPO_PUBLIC_API_URL=http://192.168.1.20:4000
+```
+
+Put your computer's own LAN address there. Expo inlines every `EXPO_PUBLIC_` variable your code reads into the JavaScript bundle, and its [environment variables guide](https://docs.expo.dev/guides/environment-variables/) says such values "will be visible in plain-text in your compiled application". A URL can live with that. An API key cannot, so the key gets no `EXPO_PUBLIC_` name and no place in the app folder:
+
+| Where | Holds | Never holds |
+|---|---|---|
+| App bundle, readable by anyone | Backend URL | API key |
+| App secure storage | Session token | OTP code |
+| Your backend | API key, sessions, last send time per number | OTP code |
+| StartMessaging | The code, its 5-minute life, its 3 tries | Your sessions |
+
+The same reasoning, to [keep OTP secrets on the server](/blog/send-otp-any-framework#react-native-and-flutter), applies to every mobile stack.
+
+## Step 1: Build the backend's two routes
+
+The backend has two routes, `POST /auth/otp/send` and `POST /auth/otp/verify`, each a thin wrapper over the StartMessaging endpoint of the same name. The contract is in the [SMS OTP API reference](/docs/sms/send-sms). A send answers `201 Created`:
+
+```json
+{
+  "success": true,
+  "statusCode": 201,
+  "requestId": "req_fe3d7ab51f4a40be",
+  "timestamp": "2026-12-22T10:56:59.898Z",
+  "data": {
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "expiresAt": "2026-12-22T11:01:59.894Z",
+    "attemptsLeft": 3,
+    "messageId": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+    "status": "sent",
+    "phoneNumber": "+919876543210",
+    "createdAt": "2026-12-22T10:56:59.894Z"
+  }
+}
+```
+
+That response has two ids. `data.requestId` names the OTP and is the one to verify with; the top-level `requestId` names the HTTP call and belongs in your logs for support. The code itself is never returned. A correct `POST /otp/verify` with `requestId` and `otpCode` answers:
+
+```json
+{
+  "success": true,
+  "statusCode": 200,
+  "requestId": "req_2f0f6b0c1d2e4a55",
+  "timestamp": "2026-12-22T10:58:31.204Z",
+  "data": {
+    "verified": true,
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "phoneNumber": "+919876543210",
+    "verifiedAt": "2026-12-22T10:58:31.201Z"
+  }
+}
+```
+
+Each code is valid for 5 minutes, allows 3 tries and works once, and the platform enforces all three. A refusal carries an `error.code` to branch on:
+
+```json
+{
+  "success": false,
+  "statusCode": 400,
+  "requestId": "62d583b1-20dc-4ed7-a313-c618abb4ebea",
+  "timestamp": "2026-12-22T10:56:59.943Z",
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Phone number must be a valid Indian mobile in +91 format"
+  }
+}
+```
+
+With the contract known, save the whole backend as `otp-backend/server.mjs`.
+
+```javascript
+// server.mjs
+import { randomBytes } from 'node:crypto';
+import express from 'express';
+
+const SM = 'https://api.startmessaging.com';
+const API_KEY = process.env.STARTMESSAGING_API_KEY;
+if (!API_KEY) throw new Error('Set STARTMESSAGING_API_KEY');
+
+const RESEND_AFTER_SECONDS = 30;
+const PHONE = /^\+91[6-9]\d{9}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Demo stores for one process. Move both to your database or Redis.
+// Neither one ever holds an OTP code.
+const lastSend = new Map(); // phoneNumber -> { at, key }
+const sessions = new Map(); // token -> phoneNumber
+
+// StartMessaging error.code -> [status for the app, code for the app, seconds to wait]
+const SEND_ERRORS = {
+  VALIDATION_ERROR: [400, 'INVALID_PHONE'],
+  RATE_LIMIT_EXCEEDED: [429, 'TOO_MANY_CODES', 300], // 3 OTPs to one number in 5 minutes
+  OTP_SEND_FAILED: [502, 'SEND_FAILED'],
+  IDEMPOTENCY_IN_PROGRESS: [409, 'SEND_IN_PROGRESS', 3],
+  IDEMPOTENCY_CONFLICT: [400, 'BAD_REQUEST'],
+};
+const VERIFY_ERRORS = {
+  OTP_INVALID: [400, 'CODE_WRONG'],
+  OTP_ATTEMPTS_EXCEEDED: [400, 'CODE_LOCKED'],
+  OTP_EXPIRED: [410, 'CODE_EXPIRED'],
+  OTP_ALREADY_VERIFIED: [409, 'CODE_USED'],
+  NOT_FOUND: [404, 'CODE_NOT_FOUND'],
+  VALIDATION_ERROR: [400, 'BAD_REQUEST'],
+};
+
+async function startMessaging(path, body, idempotencyKey) {
+  const headers = { 'Content-Type': 'application/json', 'X-API-Key': API_KEY };
+  if (idempotencyKey) headers['X-Idempotency-Key'] = idempotencyKey;
+  const response = await fetch(SM + path, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  });
+  return { response, result: await response.json() };
+}
+
+// Turn a StartMessaging error into the small answer the app understands.
+function refuse(res, response, result, table) {
+  const code = result?.error?.code;
+  // The top-level requestId names the HTTP call. Keep it for support.
+  console.warn('StartMessaging said', response.status, code, 'call', result?.requestId);
+
+  if (response.status === 429) {
+    // More than 200 requests in 10 seconds. Not the per-number limit, which is a 400.
+    const retryAfterSeconds = Number(response.headers.get('retry-after')) || 10;
+    return res.status(429).json({ error: 'BUSY', retryAfterSeconds });
+  }
+  // Anything not in the table is ours to fix (key, balance, KYC): the app only hears "unavailable".
+  const [status, error, retryAfterSeconds] = table[code] ?? [503, 'SMS_UNAVAILABLE'];
+  res.status(status).json({
+    error,
+    retryAfterSeconds,
+    attemptsLeft: result?.error?.details?.attemptsLeft,
+  });
+}
+
+const app = express();
+app.use(express.json());
+
+app.post('/auth/otp/send', async (req, res) => {
+  const { phoneNumber, idempotencyKey } = req.body ?? {};
+  if (typeof phoneNumber !== 'string' || !PHONE.test(phoneNumber)) {
+    return res.status(400).json({ error: 'INVALID_PHONE' });
+  }
+  if (typeof idempotencyKey !== 'string' || !UUID.test(idempotencyKey)) {
+    return res.status(400).json({ error: 'BAD_REQUEST' });
+  }
+
+  // Our own resend timer. A repeat of the same attempt (same key) may pass:
+  // StartMessaging answers it with the first response and sends nothing.
+  const last = lastSend.get(phoneNumber);
+  const isRepeat = last?.key === idempotencyKey;
+  const waitMs = last ? last.at + RESEND_AFTER_SECONDS * 1000 - Date.now() : 0;
+  if (!isRepeat && waitMs > 0) {
+    return res
+      .status(429)
+      .json({ error: 'RESEND_TOO_SOON', retryAfterSeconds: Math.ceil(waitMs / 1000) });
+  }
+
+  const { response, result } = await startMessaging('/otp/send', { phoneNumber }, idempotencyKey);
+  if (!response.ok) return refuse(res, response, result, SEND_ERRORS);
+
+  if (!isRepeat) lastSend.set(phoneNumber, { at: Date.now(), key: idempotencyKey });
+  const sentAt = lastSend.get(phoneNumber).at;
+  const resendAfterSeconds = Math.max(
+    0,
+    Math.ceil((sentAt + RESEND_AFTER_SECONDS * 1000 - Date.now()) / 1000),
+  );
+
+  // data.requestId is the OTP request: the only thing the app needs to verify with.
+  res.json({ requestId: result.data.requestId, resendAfterSeconds });
+});
+
+app.post('/auth/otp/verify', async (req, res) => {
+  const { requestId, otpCode } = req.body ?? {};
+  if (typeof requestId !== 'string' || !UUID.test(requestId)) {
+    return res.status(400).json({ error: 'BAD_REQUEST' });
+  }
+  if (typeof otpCode !== 'string' || !/^\d{6}$/.test(otpCode)) {
+    return res.status(400).json({ error: 'BAD_REQUEST' });
+  }
+
+  const { response, result } = await startMessaging('/otp/verify', { requestId, otpCode });
+  if (!response.ok) return refuse(res, response, result, VERIFY_ERRORS);
+
+  // The verified number comes from StartMessaging's answer, never from the app.
+  const token = randomBytes(32).toString('base64url');
+  sessions.set(token, result.data.phoneNumber);
+  res.json({ token, phoneNumber: result.data.phoneNumber });
+});
+
+app.get('/auth/me', (req, res) => {
+  const token = (req.get('authorization') ?? '').replace(/^Bearer /, '');
+  const phoneNumber = sessions.get(token);
+  if (!phoneNumber) return res.status(401).json({ error: 'NOT_SIGNED_IN' });
+  res.json({ phoneNumber });
+});
+
+// A timeout or network failure towards StartMessaging lands here (Express 5 forwards rejected promises).
+// The outcome is unknown, so the app may retry with the same idempotency key.
+app.use((err, req, res, next) => {
+  console.error(err);
+  res.status(err.status === 400 ? 400 : 503).json({
+    error: err.status === 400 ? 'BAD_REQUEST' : 'SMS_UNAVAILABLE',
+  });
+});
+
+const port = process.env.PORT ?? 4000;
+app.listen(port, () => console.log(`Auth backend on http://localhost:${port}`));
+```
+
+Three decisions in that file matter more than the rest.
+
+**The idempotency key is created on the phone.** On mobile the unreliable hop is phone to backend, so the app makes one UUID per OTP and the backend forwards it as `X-Idempotency-Key`. Per the reference, the same key within 24 hours returns the first response again: no SMS, no charge, no count against the per-number limit. A tap on "Resend" is a new OTP and gets a new key.
+
+**`RATE_LIMIT_EXCEEDED` arrives with two statuses.** A `400` means more than 3 OTPs to one number in 5 minutes. A `429` means more than 200 requests in 10 seconds and carries `Retry-After`. So `refuse` checks the status first. The `400` brings no wait time, and 300 seconds is our own upper bound from the 5-minute window.
+
+**The app hears a short list of its own codes.** `SEND_ERRORS` and `VERIFY_ERRORS` turn each documented `error.code` into something a screen can act on, such as `CODE_WRONG` with `attemptsLeft`. Everything else, whether a bad key, unfinished KYC, an empty wallet or a timeout, becomes `SMS_UNAVAILABLE`: yours to fix from the server log, not something to print on a user's phone.
+
+The session is tied to `data.phoneNumber` from the verify response, so the app cannot claim a number it did not verify. The [Node.js OTP tutorial](/blog/send-otp-nodejs) covers the server side at more length.
+
+## Step 2: Build the phone-number screen
+
+The phone screen takes a 10-digit Indian mobile number, sends it as `+91` plus ten digits, and opens the code screen with the `requestId` it gets back. It needs a small client for your backend first, in `src/lib/api.ts`:
+
+```ts
+// src/lib/api.ts
+const API_URL = process.env.EXPO_PUBLIC_API_URL;
+
+export class ApiError extends Error {
+  code: string;
+  retryAfterSeconds?: number;
+  attemptsLeft?: number;
+
+  constructor(code: string, retryAfterSeconds?: number, attemptsLeft?: number) {
+    super(code);
+    this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
+    this.attemptsLeft = attemptsLeft;
+  }
+}
+
+async function request<T>(path: string, init: RequestInit): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  let response: Response;
+  try {
+    response = await fetch(`${API_URL}${path}`, { ...init, signal: controller.signal });
+  } catch {
+    // No answer at all: offline, wrong URL, or the 15 second timeout.
+    throw new ApiError('NETWORK');
+  } finally {
+    clearTimeout(timer);
+  }
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new ApiError(body?.error ?? 'SMS_UNAVAILABLE', body?.retryAfterSeconds, body?.attemptsLeft);
+  }
+  return body as T;
+}
+
+function post<T>(path: string, data: unknown) {
+  return request<T>(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+}
+
+export function sendOtp(phoneNumber: string, idempotencyKey: string) {
+  return post<{ requestId: string; resendAfterSeconds: number }>('/auth/otp/send', {
+    phoneNumber,
+    idempotencyKey,
+  });
+}
+
+export function verifyOtp(requestId: string, otpCode: string) {
+  return post<{ token: string; phoneNumber: string }>('/auth/otp/verify', { requestId, otpCode });
+}
+
+export function fetchMe(token: string) {
+  return request<{ phoneNumber: string }>('/auth/me', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+}
+
+export function messageFor(error: unknown): string {
+  const e = error instanceof ApiError ? error : new ApiError('UNKNOWN');
+  const s = e.retryAfterSeconds;
+  const wait = !s ? 'shortly' : s < 60 ? `in ${s} seconds` : `in ${Math.ceil(s / 60)} minutes`;
+  switch (e.code) {
+    case 'NETWORK':
+      return 'Cannot reach the server. Check your connection and try again.';
+    case 'INVALID_PHONE':
+      return 'Enter a valid 10-digit Indian mobile number.';
+    case 'RESEND_TOO_SOON':
+      return `A code was just sent to this number. Try again ${wait}.`;
+    case 'TOO_MANY_CODES':
+      return `Too many codes requested for this number. Try again ${wait}.`;
+    case 'BUSY':
+    case 'SEND_IN_PROGRESS':
+      return `Still working on it. Try again ${wait}.`;
+    case 'CODE_WRONG':
+      return e.attemptsLeft ? `Wrong code. Tries left: ${e.attemptsLeft}.` : 'Wrong code.';
+    case 'CODE_LOCKED':
+      return 'Too many wrong tries. Request a new code.';
+    case 'CODE_EXPIRED':
+      return 'This code has expired. Request a new code.';
+    case 'CODE_USED':
+    case 'CODE_NOT_FOUND':
+      return 'This code is no longer valid. Request a new code.';
+    default:
+      return 'We could not send or check the code. Try again shortly.';
+  }
+}
+```
+
+Every failure becomes an `ApiError` carrying one of the backend's codes, and no answer at all becomes `NETWORK`. The screen itself is `src/app/sign-in.tsx`:
+
+```tsx
+// src/app/sign-in.tsx
+import { useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import { router } from 'expo-router';
+import * as Crypto from 'expo-crypto';
+
+import { ApiError, messageFor, sendOtp } from '@/lib/api';
+
+// "+91 98765 43210", "919876543210", "09876543210" and "9876543210" become +919876543210,
+// anything else becomes null. Only spaces, dashes, dots and brackets are removed. The + stays.
+function toIndianMobile(typed: string) {
+  const match = typed.replace(/[\s().-]/g, '').match(/^(?:\+91|91|0)?([6-9]\d{9})$/);
+  return match ? `+91${match[1]}` : null;
+}
+
+export default function SignIn() {
+  const [typed, setTyped] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  // One idempotency key per OTP. It survives a failed or unanswered request,
+  // so pressing the button again repeats the same send instead of adding one.
+  const attempt = useRef<{ phoneNumber: string; key: string } | null>(null);
+
+  async function submit() {
+    if (busy) return;
+    const phoneNumber = toIndianMobile(typed);
+    if (!phoneNumber) {
+      setError(messageFor(new ApiError('INVALID_PHONE')));
+      return;
+    }
+    if (attempt.current?.phoneNumber !== phoneNumber) {
+      attempt.current = { phoneNumber, key: Crypto.randomUUID() };
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const sent = await sendOtp(phoneNumber, attempt.current.key);
+      attempt.current = null;
+      router.push({
+        pathname: '/verify',
+        params: {
+          requestId: sent.requestId,
+          phoneNumber,
+          resendAfterSeconds: String(sent.resendAfterSeconds),
+        },
+      });
+    } catch (e) {
+      setError(messageFor(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <ScrollView
+      style={styles.page}
+      contentContainerStyle={styles.screen}
+      contentInsetAdjustmentBehavior="automatic"
+      keyboardShouldPersistTaps="handled">
+      <Text style={styles.label}>Mobile number</Text>
+      <View style={styles.row}>
+        <Text style={styles.prefix}>+91</Text>
+        <TextInput
+          style={styles.input}
+          value={typed}
+          onChangeText={setTyped}
+          keyboardType="phone-pad"
+          autoComplete="tel"
+          placeholder="98765 43210"
+          autoFocus
+        />
+      </View>
+      {error ? <Text style={styles.error}>{error}</Text> : null}
+      <Pressable
+        style={[styles.button, busy && styles.buttonOff]}
+        onPress={submit}
+        disabled={busy}>
+        {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.buttonText}>Send code</Text>}
+      </Pressable>
+    </ScrollView>
+  );
+}
+
+const styles = StyleSheet.create({
+  page: { flex: 1, backgroundColor: '#fff' },
+  screen: { padding: 24, gap: 12 },
+  label: { fontSize: 16, fontWeight: '600' },
+  row: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  prefix: { fontSize: 20 },
+  input: { flex: 1, fontSize: 20, borderBottomWidth: 1, borderColor: '#999', paddingVertical: 8 },
+  error: { color: '#b00020' },
+  button: { backgroundColor: '#1a56db', padding: 14, borderRadius: 8, alignItems: 'center' },
+  buttonOff: { opacity: 0.4 },
+  buttonText: { color: '#fff', fontSize: 16, fontWeight: '600' },
+});
+```
+
+Four details in that screen came from running it, not from planning it.
+
+- **No `maxLength={10}`.** `autoComplete="tel"` lets the keyboard suggest the user's own number, often with the country code. Our first draft capped the field at ten digits, and a typed `+91 98765 43210` became `9198765432`: a valid-looking number that belongs to someone else. The field now keeps what was typed, and `toIndianMobile` reads it.
+- **The `+` is kept.** Strip it and a Singapore number, `+65 8123 4567`, turns into ten digits starting with 6, which passes as an Indian mobile, and a stranger gets the SMS. The server's own check cannot catch that, because it only sees the changed number.
+- **The regex is a convenience.** Ten digits starting 6 to 9 is the usual shape; the API is the judge and answers `VALIDATION_ERROR` otherwise.
+- **The key outlives a failure.** `attempt` keeps one key per number until a send succeeds. With the upstream call forced to time out, two taps reached our backend carrying the same key.
+
+## Step 3: Build the code screen with paste, autofill hints and a resend timer
+
+The code screen is one real `TextInput` laid over six drawn boxes, so typing, a paste and a keyboard suggestion all deliver the whole code to a single field. Save it as `src/app/verify.tsx`.
+
+```tsx
+// src/app/verify.tsx
+import { useEffect, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import { Redirect, router, useLocalSearchParams } from 'expo-router';
+import * as Crypto from 'expo-crypto';
+
+import { ApiError, messageFor, sendOtp, verifyOtp } from '@/lib/api';
+import { useSession } from '@/lib/session';
+
+const LENGTH = 6;
+
+export default function Verify() {
+  const params = useLocalSearchParams<{
+    requestId: string;
+    phoneNumber: string;
+    resendAfterSeconds: string;
+  }>();
+  const { signIn } = useSession();
+  const firstWait = Number(params.resendAfterSeconds) || 30;
+
+  const [requestId, setRequestId] = useState(params.requestId);
+  const [code, setCode] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [timer, setTimer] = useState({ seconds: firstWait }); // a new object restarts the countdown
+  const [secondsLeft, setSecondsLeft] = useState(firstWait);
+  const checking = useRef(false);
+  const resendKey = useRef<string | null>(null);
+
+  // Count down to a deadline, not from a counter: a counter stops while the app is in the background.
+  useEffect(() => {
+    const deadline = Date.now() + timer.seconds * 1000;
+    const id = setInterval(() => {
+      setSecondsLeft(Math.max(0, Math.ceil((deadline - Date.now()) / 1000)));
+    }, 500);
+    return () => clearInterval(id);
+  }, [timer]);
+
+  function restartTimer(seconds: number) {
+    setTimer({ seconds });
+    setSecondsLeft(seconds);
+  }
+
+  async function check(otpCode: string) {
+    if (checking.current) return;
+    checking.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      const { token } = await verifyOtp(requestId, otpCode);
+      await signIn(token); // the guard in _layout.tsx now opens the signed-in screens
+      router.replace('/');
+    } catch (e) {
+      if (!(e instanceof ApiError) || e.code !== 'NETWORK') setCode('');
+      setError(messageFor(e));
+      setBusy(false);
+    } finally {
+      checking.current = false;
+    }
+  }
+
+  // Typing, a paste and a keyboard suggestion all arrive here. Typed digits pass. A pasted SMS
+  // gives up its one six-digit run; a paste with none or two changes nothing and sends nothing.
+  function onChangeCode(text: string) {
+    let next = text;
+    if (!/^\d{0,6}$/.test(text)) {
+      const runs = text.match(/(?<!\d)\d{6}(?!\d)/g) ?? [];
+      if (runs.length !== 1 || runs[0] === code) return;
+      next = runs[0];
+    }
+    setCode(next);
+    if (next.length === LENGTH) check(next);
+  }
+
+  async function resend() {
+    if (secondsLeft > 0 || busy) return;
+    // "Resend" is a new OTP, so it gets a new key. The key is kept until the send succeeds.
+    resendKey.current ??= Crypto.randomUUID();
+    setBusy(true);
+    setError('');
+    try {
+      const sent = await sendOtp(params.phoneNumber, resendKey.current);
+      resendKey.current = null;
+      setRequestId(sent.requestId);
+      setCode('');
+      restartTimer(sent.resendAfterSeconds);
+    } catch (e) {
+      if (e instanceof ApiError && e.retryAfterSeconds) restartTimer(e.retryAfterSeconds);
+      setError(messageFor(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Opened without a request (a stale deep link, say): go back to the phone screen.
+  if (!requestId) return <Redirect href="/sign-in" />;
+
+  return (
+    <ScrollView
+      style={styles.page}
+      contentContainerStyle={styles.screen}
+      contentInsetAdjustmentBehavior="automatic"
+      keyboardShouldPersistTaps="handled">
+      <Text style={styles.label}>Enter the 6-digit code sent to {params.phoneNumber}</Text>
+
+      <View style={styles.boxes}>
+        {Array.from({ length: LENGTH }, (_, i) => (
+          <View key={i} style={[styles.box, i === code.length && styles.boxActive]}>
+            <Text style={styles.digit}>{code[i] ?? ''}</Text>
+          </View>
+        ))}
+        {/* One real field on top of the six boxes. Its text is transparent; the boxes show the digits. */}
+        <TextInput
+          style={styles.field}
+          value={code}
+          onChangeText={onChangeCode}
+          autoComplete="one-time-code"
+          keyboardType="number-pad"
+          autoFocus
+          caretHidden
+          accessibilityLabel="6-digit code"
+        />
+      </View>
+
+      {busy ? <ActivityIndicator /> : null}
+      {error ? <Text style={styles.error}>{error}</Text> : null}
+
+      <Pressable onPress={resend} disabled={secondsLeft > 0 || busy}>
+        <Text style={[styles.resend, (secondsLeft > 0 || busy) && styles.resendOff]}>
+          {secondsLeft > 0 ? `Resend code in ${secondsLeft}s` : 'Resend code'}
+        </Text>
+      </Pressable>
+    </ScrollView>
+  );
+}
+
+const styles = StyleSheet.create({
+  page: { flex: 1, backgroundColor: '#fff' },
+  screen: { padding: 24, gap: 16 },
+  label: { fontSize: 16 },
+  boxes: { flexDirection: 'row', gap: 8 },
+  box: {
+    flex: 1,
+    height: 56,
+    borderWidth: 1,
+    borderColor: '#999',
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  boxActive: { borderColor: '#1a56db', borderWidth: 2 },
+  digit: { fontSize: 24, fontWeight: '600' },
+  field: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, color: 'transparent' },
+  error: { color: '#b00020' },
+  resend: { color: '#1a56db', fontSize: 16 },
+  resendOff: { color: '#999' },
+});
+```
+
+That file makes four choices worth knowing before you restyle it.
+
+**One field, not six.** A paste or a keyboard suggestion delivers all six digits to the focused field, and six one-character inputs would have to catch and spread them. The real field covers the boxes, so a long press on them shows the system Paste menu.
+
+**No `maxLength` here either.** It would cut a pasted SMS before `onChangeCode` sees it. `onChangeCode` takes the one run of exactly six digits, not the first six digits it finds, because those could belong to a date or a phone number, and a wrong code spends a try. In the simulator we pasted the entire SMS text with a date and a phone number in front, and the code filled in and verified.
+
+**The timer belongs to the server.** A send returns `resendAfterSeconds` and a refusal returns `retryAfterSeconds`; both restart one countdown. After the per-number limit the link read "Resend code in 298s".
+
+**The field stays editable during the check.** Our draft set `editable` to false while verifying, and after a wrong code iOS had dropped the keyboard.
+
+### What the autofill hints will and will not do
+
+`autoComplete="one-time-code"` is the one hint to set. The [React Native TextInput reference](https://reactnative.dev/docs/textinput#autocomplete) lists it as working across platforms, React Native 0.88 maps it to `oneTimeCode` on iOS and `sms-otp` on Android, and the same page says to avoid setting `textContentType` and `autoComplete` together.
+
+The hint labels the field. It does not read the SMS. Every StartMessaging OTP is one fixed message, `Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.`, and you cannot add text to it. Google's SMS Retriever needs the message to ["include an 11-character hash string that identifies your app"](https://developers.google.com/identity/sms-retriever/verify), so hash-based autofill is not available with this SMS. Two routes remain:
+
+1. **Keyboard and autofill suggestions.** iOS decides from the message whether to offer the code, and Android leaves it to the phone's autofill service and keyboard. Apple's documentation adds that a custom input view cannot show the AutoFill UI, so keep the system keyboard.
+2. **Android's SMS User Consent API.** It asks the user for one-time permission to read a single message holding a 4 to 10 character code with at least one number, which a 6-digit code satisfies. It needs native code, so a development build and not Expo Go.
+
+We tested neither route with a real SMS, so treat autofill as a bonus and paste as the fallback. Paste was checked in the iOS Simulator only; on Android it is expected to work the same way but was not tested. The [OTP autofill guide for Android and iOS](/blog/otp-autofill-android-ios-sms-retriever) covers both platforms in detail.
+
+## Step 4: Store the session token with expo-secure-store
+
+After a correct code the backend returns a session token, and the app keeps it in `expo-secure-store`, which uses keychain services on iOS and Keystore-encrypted SharedPreferences on Android. The provider that owns the token is `src/lib/session.tsx`:
+
+```tsx
+// src/lib/session.tsx
+import { createContext, use, useCallback, useEffect, useState, type PropsWithChildren } from 'react';
+import * as SecureStore from 'expo-secure-store';
+
+const KEY = 'session_token';
+
+type Session = {
+  token: string | null;
+  isLoading: boolean;
+  signIn: (token: string) => Promise<void>;
+  signOut: () => Promise<void>;
+};
+
+const SessionContext = createContext<Session | null>(null);
+
+export function useSession() {
+  const value = use(SessionContext);
+  if (!value) throw new Error('useSession must be used inside <SessionProvider>');
+  return value;
+}
+
+export function SessionProvider({ children }: PropsWithChildren) {
+  const [token, setToken] = useState<string | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
+
+  // Read the stored token once, when the app starts.
+  useEffect(() => {
+    SecureStore.getItemAsync(KEY)
+      .then((stored) => setToken(stored))
+      .catch(() => setToken(null))
+      .finally(() => setIsLoading(false));
+  }, []);
+
+  const signIn = useCallback(async (newToken: string) => {
+    await SecureStore.setItemAsync(KEY, newToken);
+    setToken(newToken);
+  }, []);
+
+  const signOut = useCallback(async () => {
+    await SecureStore.deleteItemAsync(KEY);
+    setToken(null);
+  }, []);
+
+  return (
+    <SessionContext.Provider value={{ token, isLoading, signIn, signOut }}>
+      {children}
+    </SessionContext.Provider>
   );
 }
 ```
 
+The root layout, `src/app/_layout.tsx`, reads that token and decides which screens exist:
 
-## OTP Service
-      
-```typescript
-// src/otpService.ts
-const BASE = 'https://your-backend.example.com';
+```tsx
+// src/app/_layout.tsx
+import { SplashScreen, Stack } from 'expo-router';
 
-export const otp = {
-  async send(phoneNumber: string) {
-    const r = await fetch(\`\${BASE}/auth/send-otp\`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ phoneNumber }),
-    });
-    return r.json();
-  },
-  async verify(requestId: string, otpCode: string) {
-    const r = await fetch(\`\${BASE}/auth/verify-otp\`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ requestId, otpCode }),
-    });
-    return r.json();
-  },
-};
+import { SessionProvider, useSession } from '@/lib/session';
+
+// Keep the splash screen up until the stored token has been read.
+SplashScreen.preventAutoHideAsync();
+
+export default function RootLayout() {
+  return (
+    <SessionProvider>
+      <RootNavigator />
+    </SessionProvider>
+  );
+}
+
+function RootNavigator() {
+  const { token, isLoading } = useSession();
+
+  if (!isLoading) {
+    SplashScreen.hide();
+  }
+
+  // redirectTo needs SDK 58. Without it, a signed-out cold start opened the verify screen in our run.
+  return (
+    <Stack>
+      <Stack.Protected guard={!!token} redirectTo="sign-in">
+        <Stack.Screen name="(app)" options={{ headerShown: false }} />
+      </Stack.Protected>
+
+      <Stack.Protected guard={!token}>
+        <Stack.Screen name="sign-in" options={{ title: 'Sign in' }} />
+        <Stack.Screen name="verify" options={{ title: 'Enter the code' }} />
+      </Stack.Protected>
+    </Stack>
+  );
+}
 ```
 
+`Stack.Protected` is Expo Router's guard: when `token` appears, the sign-in screens stop existing and the `(app)` group opens. That group needs a layout, `src/app/(app)/_layout.tsx`:
 
-## OTP Auto-Fill
+```tsx
+// src/app/(app)/_layout.tsx
+import { Stack } from 'expo-router';
 
-See [our auto-fill guide](/blog/otp-autofill-android-ios-sms-retriever) for the SMS Retriever API setup. The SMS body
-        must end with a Google-defined hash so the OS can attribute it.
-
-
-## Secure Token Storage
-      
-```typescript
-import * as SecureStore from 'expo-secure-store';
-await SecureStore.setItemAsync('session', token);
+export default function AppLayout() {
+  return <Stack screenOptions={{ title: 'Home' }} />;
+}
 ```
 
+The last file is the signed-in screen, `src/app/(app)/index.tsx`, which proves the stored token works by calling `/auth/me` with it:
 
-## FAQ
+```tsx
+// src/app/(app)/index.tsx
+import { useEffect, useState } from 'react';
+import { Pressable, ScrollView, StyleSheet, Text } from 'react-native';
 
-Flutter equivalent in 
-        [our Flutter guide](/blog/send-otp-flutter-firebase).
+import { ApiError, fetchMe } from '@/lib/api';
+import { useSession } from '@/lib/session';
 
+export default function Home() {
+  const { token, signOut } = useSession();
+  const [phoneNumber, setPhoneNumber] = useState('');
+
+  // Use the stored token. If the backend no longer knows it, sign out.
+  useEffect(() => {
+    if (!token) return;
+    fetchMe(token)
+      .then((me) => setPhoneNumber(me.phoneNumber))
+      .catch((e) => {
+        if (e instanceof ApiError && e.code === 'NOT_SIGNED_IN') signOut();
+      });
+  }, [token, signOut]);
+
+  return (
+    <ScrollView
+      style={styles.page}
+      contentContainerStyle={styles.screen}
+      contentInsetAdjustmentBehavior="automatic">
+      <Text style={styles.title}>Signed in</Text>
+      <Text>{phoneNumber || 'Checking the session...'}</Text>
+      <Pressable onPress={signOut}>
+        <Text style={styles.link}>Sign out</Text>
+      </Pressable>
+    </ScrollView>
+  );
+}
+
+const styles = StyleSheet.create({
+  page: { flex: 1, backgroundColor: '#fff' },
+  screen: { padding: 24, gap: 12 },
+  title: { fontSize: 22, fontWeight: '600' },
+  link: { color: '#1a56db', fontSize: 16 },
+});
+```
+
+Store only the short opaque token. The SecureStore reference warns that the platform can reject large payloads, and that on iOS a stored value can survive an uninstall when the app is reinstalled with the same bundle ID. So the server, not the phone, must be able to end a session.
+
+## Run it on a phone, check for a leaked key and fix what breaks
+
+Start the backend with its `.env` file, start Expo, and walk the flow once with your own number. Use two terminals:
+
+```bash
+# terminal 1, in otp-backend
+node --env-file=.env server.mjs
+
+# terminal 2, in otp-login
+npx expo start
+```
+
+Scan the QR code with Expo Go, then check four things in order:
+
+1. A valid number and "Send code" opens the code screen, and the SMS arrives.
+2. A wrong code shows "Wrong code. Tries left: 2."
+3. The right code opens Home, which shows your number from `/auth/me`.
+4. Closing and reopening the app lands on Home again, because the token was read from secure storage.
+
+Then run the leak check, which exports the production bundle and searches it for the key prefix:
+
+```bash
+npx expo export --platform android
+grep -rla "sm_live_" dist/ || echo "no key in bundle"
+```
+
+On this project it prints `no key in bundle`. With a made-up key planted in an `EXPO_PUBLIC_` variable and used in a header, the same command printed the bundle file, `dist/_expo/static/js/android/entry-….hbc`: Hermes bytecode with the key in it as plain text, which is why `grep` needs `-a`.
+
+**What was checked.** On 25 December 2026 this code passed `node --check`, `tsc --noEmit`, ESLint and the Android export, and ran in the iOS Simulator (iPhone 17, iOS 26.5) in Expo Go against a local stand-in that returns the documented responses. There `+65 8123 4567` got the message and no request, and a pasted `+91 98765 43210` went out as `+919876543210`. Jest tests of the two screens covered 15 phone numbers and 10 pasted texts. It was not run on a physical phone, on Android, or against the live API, so no real SMS was sent.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| The leak check prints a file | The key is in an `EXPO_PUBLIC_` variable or in app code | Remove it, create a new key, delete the old one, ship a new build |
+| "Too many codes requested" on the fourth send | `400 RATE_LIMIT_EXCEEDED`: 3 OTPs to one number in 5 minutes | Wait out the timer, or test with a second number |
+| Android does not offer the code | The hint only labels the field, and the SMS has no app hash | Fall back to paste (checked in the iOS Simulator only; expected, not tested, on Android) and add SMS User Consent in a development build |
+| "Cannot reach the server" on a phone | `localhost` on a phone is the phone | Use the computer's LAN address, the same Wi-Fi, and a full reload |
+| The app opens on the code screen | The router's default fallback when a guard fails | Keep `redirectTo="sign-in"` on the `(app)` guard |
+| Content sits under the header on iOS 26 | The header floats over the screen | `ScrollView` with `contentInsetAdjustmentBehavior="automatic"` |
+
+A release build adds one more network rule: Android has disabled cleartext HTTP by default since Android 9, so point a shipped app at an `https://` address.
+
+## Going to production
+
+Before real users arrive, replace the two in-memory maps, put the backend behind HTTPS and add limits of your own. In order of urgency:
+
+1. **Persist sessions and resend state.** Both `Map` objects vanish on restart, which signs everyone out, and they do not work across two server instances. Store a hash of each token, with an expiry, in your database.
+2. **Limit your own routes.** The platform's limit is per mobile number. Someone rotating numbers against `/auth/otp/send` spends your wallet at ₹0.25 per delivered OTP, so put a per-IP and per-device limit in front of it.
+3. **Lock the key to your servers.** The reference lists `401 UNAUTHORIZED` for a request from an IP outside the key's allow list, so give the key one.
+4. **Watch the wallet and delivery.** `GET /wallet/balance` returns `otpsRemaining`, and `GET /messages/:id` reports `delivered` or `failed`. The SMS API has no delivery webhooks, so poll.
+
+## Frequently Asked Questions
+
+**Q: Can I do React Native OTP verification without Firebase?**
+
+A: Yes. This tutorial uses no Firebase SDK: the app talks to your own backend, and the backend calls `POST /otp/send` and `POST /otp/verify` with a key that never leaves the server. Do not call the OTP API from the app itself, because everything in the bundle is readable.
+
+**Q: Does this OTP login work in Expo Go?**
+
+A: Yes. `expo-secure-store`, `expo-crypto` and Expo Router are included in Expo Go for SDK 58, and the flow above ran there in the iOS Simulator against a local stand-in for the API. A development build is needed only when you add native code such as Android's SMS User Consent API.
+
+**Q: Will the OTP autofill on Android and iOS?**
+
+A: Sometimes, and not through the SMS Retriever API, because the SMS is one fixed message with no app hash. The routes are the keyboard or autofill suggestion on each platform and the SMS User Consent prompt on Android, so build the screen so that pasting always works.
+
+**Q: How much does each OTP login cost?**
+
+A: ₹0.25 per OTP, charged when the operator confirms delivery. A failed message is not charged, verifying is free, and a repeat of the same idempotency key sends nothing and costs nothing.
+
+---
+
+To run this with real messages, [create a StartMessaging account](https://app.startmessaging.com/register), finish KYC and put the key in the backend's `.env`. The same two backend routes can then serve native clients: the [Jetpack Compose](/blog/send-otp-jetpack-compose) tutorial builds the same screens, and [Swift, SwiftUI and Ionic](/blog/send-otp-any-framework#swift-on-ios) have shorter samples.

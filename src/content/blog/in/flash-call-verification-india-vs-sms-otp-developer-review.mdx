@@ -1,8 +1,8 @@
 ---
-title: "Flash Call Verification in India vs SMS OTP: Honest Review"
-description: "Flash call verification in India explained honestly. Compare flash call vs SMS OTP for cost, compliance, Android SDK, TRAI rules, and learn when each fits."
+title: "Flash Call Verification in India vs SMS OTP: 2027 Review"
+description: "Flash call verification in India vs SMS OTP for 2027: Google Play's call log change on 27 January 2027, iPhone limits, TRAI rules, prices and break-even maths."
 publishedAt: "2026-06-24"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
@@ -23,262 +23,230 @@ relatedSlugs:
   - "sms-otp-vs-whatsapp-otp"
   - "voice-otp-vs-sms-otp-india"
 featured: false
-image: "/blog/images/flash-call-verification-india-vs-sms-otp-developer-review.webp"
+summary: "Flash call verification fits one case in India in 2027: a high-volume Android app holding a written quote well under ₹0.25 a login. For iPhone, web and smaller apps, SMS OTP is the working choice. Google Play ends call-log reading for verification on 27 January 2027, and the one printed India price we found is about ₹2.09 an attempt."
 ---
 
-Rajan's ride-sharing startup was burning ₹3.75 lakh per month on SMS OTP — 15 lakh verifications, ₹0.25 each. His growth team flagged flash call verification as a way to cut that bill by 60%. "We can verify users for ₹0.05 instead of ₹0.25," the pitch went. Rajan's CTO instinct said: run the numbers properly. What he found over the next two weeks of testing was more complicated — and more honest — than any vendor's sales deck. Flash call genuinely saves money under the right conditions, but it also has regulatory grey areas that enterprise risk teams need to evaluate, hard platform limitations on iOS and BSNL that mean SMS OTP fallback is not optional, and Android SDK requirements that add engineering overhead most vendors do not mention upfront. This is that honest review.
+Pick flash call verification in India only if you run a high-volume Android app and hold a written quote well below ₹0.25 a login; pick SMS OTP for iPhone, web and everything else. The one India price we found printed is about ₹2.09 an attempt, and Google Play ends call-log reading for verification on 27 January 2027.
 
-## Flash Call vs Missed Call vs Voice OTP: Getting the Terminology Right
+StartMessaging does not sell flash call, voice OTP or a voice fallback. Our [OTP API](/otp-api) sends SMS OTP at ₹0.25 per delivered OTP. This flash call verification India review has one job: compare the two methods for an Indian app on platform support, price and rules, with the break-even arithmetic. The definition is in [what flash call authentication is](/blog/what-is-flash-call-auth). Calls that read a code aloud are a different method, defined in [what voice OTP is](/blog/what-is-voice-otp) and compared in [voice OTP vs SMS OTP](/blog/voice-otp-vs-sms-otp-india).
 
-Indian developers regularly confuse three distinct call-based verification methods. They use different mechanisms, have different cost structures, and face different regulatory treatment. Getting the terminology wrong leads to bad architecture decisions.
+## Flash Call vs SMS OTP at a Glance
 
-### Voice OTP
+Flash call wins on effort for the user and loses on reach; SMS OTP is the reverse. The SMS column describes our API, because that is the one we can state exactly.
 
-Voice OTP is the simplest to understand: the system calls the user, the call connects, and an automated voice reads out the verification code. The user listens to the code and types it into the app. This is an IVR-based flow — the call must be answered, the user must listen, and the experience is manual. Voice OTP is already [covered in a separate post](/blog/voice-otp-vs-sms-otp-india) and is a different product entirely from flash call.
-
-### Missed Call Verification
-
-Missed call verification flips the direction. The user calls a designated phone number (often a toll-free or local number). The system detects the incoming call, identifies the caller's number from the CLI, and confirms that the number is real and active. No code is exchanged — the call itself is the verification. This method is popular for lead generation and number confirmation flows where you need to verify that a phone number exists, not that the user possesses a secret.
-
-### Flash Call / CLI Verification
-
-Flash call is the most technically sophisticated of the three. The system places a call to the user's mobile number and disconnects it before the phone fully rings. The verification "code" is embedded in the Caller Line Identification (CLI) — specifically, the last 4–6 digits of the incoming number. For Android users, an SDK reads the call log, extracts those digits, and auto-submits them to your backend. The user sees nothing — the entire verification completes in 3–5 seconds without any interaction.
-
-### Why the Distinction Matters
-
-Each method has a different cost structure: voice OTP costs ₹0.30–₹0.80 per call (full IVR connection). Missed call verification costs ₹0.01–₹0.05 per call (toll-free incoming). Flash call costs ₹0.03–₹0.08 per attempt (brief outgoing call). Each has different regulatory treatment under TRAI. And each requires different SDK capabilities on the client side. Confusing them leads to wrong cost projections and wrong compliance assumptions.
-
-## How Flash Call Verification Works Technically
-
-The technical flow involves five components: your app, your backend, the flash call provider, the telephony network, and the Android call log.
-
-### The Verification Flow
-
-1. **User enters their phone number** in your app's signup or login screen.
-2. **Your backend sends a verification request** to the flash call provider, passing the phone number.
-3. **The provider allocates a temporary outbound number** whose last 4–6 digits are the verification code. The provider tells your backend what these digits are.
-4. **The provider places a call** from that temporary number to the user's mobile. The call is designed to drop within 1–3 seconds — before the user can answer, and in many cases before the phone rings audibly.
-5. **The Android SDK on the user's device** detects the incoming call via `CallLog.Calls`, extracts the last digits of the caller ID, and submits them to your backend automatically.
-6. **Your backend compares** the submitted digits against what the provider communicated in step 3. If they match, the number is verified.
-
-The total elapsed time is 3–5 seconds. The user did not type anything, did not switch apps, and may not have noticed the call at all. When it works, the experience is genuinely seamless.
-
-### Android SDK Integration
-
-The SDK needs access to the device's call log. On Android, this requires the `READ_CALL_LOG` permission, which is one of Google Play's most tightly controlled permissions.
-
-```java
-// AndroidManifest.xml
-<uses-permission android:name="android.permission.READ_CALL_LOG" />
-
-// Detecting the flash call in your verification receiver
-ContentResolver resolver = getContentResolver();
-Cursor cursor = resolver.query(
-    CallLog.Calls.CONTENT_URI,
-    new String[]{CallLog.Calls.NUMBER, CallLog.Calls.DATE, CallLog.Calls.TYPE},
-    CallLog.Calls.TYPE + " = ? AND " + CallLog.Calls.DATE + " > ?",
-    new String[]{String.valueOf(CallLog.Calls.MISSED_TYPE), String.valueOf(verificationStartTime)},
-    CallLog.Calls.DATE + " DESC"
-);
-
-if (cursor != null && cursor.moveToFirst()) {
-    String incomingNumber = cursor.getString(cursor.getColumnIndex(CallLog.Calls.NUMBER));
-    // Extract last 4-6 digits as the verification code
-    String verificationCode = incomingNumber.substring(incomingNumber.length() - 6);
-    // Submit to your backend for verification
-    verifyWithBackend(verificationCode);
-    cursor.close();
-}
-```
-
-**Google Play policy (2026):** Google restricts `READ_CALL_LOG` to apps where call log access is a core feature. You must submit a declaration explaining why your app needs this permission, and Google reviews it. Phone verification is an accepted use case, but expect the review cycle to add 1–2 weeks to your Play Store approval process. Some developers have reported rejections on first submission, requiring resubmission with a more detailed justification.
-
-### iOS Reality
-
-Flash call autofill does not work on iOS. Apple does not allow apps to read the call log under any circumstances. There is no iOS equivalent of `READ_CALL_LOG`, and no SDK workaround exists. When a flash call reaches an iPhone, the user sees a brief missed call notification but has no way to extract the verification digits automatically.
-
-Your options for iOS users are limited:
-
-- **Display the incoming number** and ask the user to manually enter the last 4–6 digits. This defeats the "zero-touch" advantage.
-- **Fall back to SMS OTP** automatically for all iOS users. This is the practical choice.
-
-Calculate what percentage of your Indian users are on iOS. Nationally, iOS is roughly 4–5% of the smartphone market. In metro cities and among higher-income demographics, it can be 15–25%. Your SMS fallback volume scales directly with your iOS user share.
-
-### BSNL Reality
-
-CLI delivery on BSNL is inconsistent. BSNL's network infrastructure does not always propagate the full caller ID for brief calls, particularly calls that disconnect before the first ring completes. In testing, flash call verification on BSNL subscribers shows a 60–70% success rate compared to 90%+ on Jio and Airtel. Plan for 100% SMS fallback for BSNL users.
-
-## Cost Comparison: Flash Call vs SMS OTP in India
-
-Cost is the primary driver of flash call adoption — and it is exactly what drew Rajan's attention. The per-attempt savings are real, but the true cost picture is more complex than the headline number suggests. Here is what Rajan found when his team ran the actual numbers.
-
-### Per-Message Pricing
-
-| Method | Cost per attempt | Notes |
+| | Flash call | SMS OTP on the StartMessaging API |
 |---|---|---|
-| SMS OTP (market range) | ₹0.12–₹0.25 | DLT-compliant, universal reach |
-| SMS OTP (StartMessaging) | ₹0.25 | [No DLT registration required](/dlt-free-otp), rate limiting included |
-| Flash call verification | ₹0.03–₹0.08 | Operator-dependent, Android-only auto-verify |
-| Voice OTP (IVR) | ₹0.30–₹0.80 | Full call connection required |
+| What the user does | Nothing if the app captures the call; otherwise reads digits off a missed call | Types a 6-digit code, or taps once on Android with the SMS User Consent API |
+| Android | Google's Incoming Call Retriever (Android 10 and later, access on request), or the `READ_CALL_LOG` permission until 27 January 2027 on Google Play | Any Android phone |
+| iPhone | No automatic capture: apps cannot read the caller's number | Any iPhone |
+| Web and feature phones | Not possible without an app | Works |
+| Price in India | One printed price found: $0.02255 per attempt at Dexatel, about ₹2.09 | ₹0.25 per delivered OTP, flat |
+| What is billed | Per attempt at Dexatel; per successful verification plus a flash rate at Telnyx | Delivered OTPs only; a failed message is not charged |
+| Registration | An automated call must be declared to the operator in advance, as we read TCCCPR regulation 4 | None by you: one fixed message on our registered header, after a one-time KYC |
+| What the user sees | A missed call from a number they do not know | A text from our sender with no app or brand name in it |
+| Checking the result | The flash call vendor's API | `POST /otp/verify`: 5 minutes, 3 tries, single use, free |
+| Does StartMessaging offer it | No | Yes, to Indian mobile numbers |
 
-### True Cost-Per-Verified-User
+## How This Comparison Was Done
 
-The per-attempt cost does not tell the full story. Flash call has a lower unit price, but you must account for the volume that falls back to SMS:
+Every platform rule, price and regulation here comes from the owner's own page or document, opened on 24 or 25 December 2026. The sources are Google's Play Console Help and Google Play services reference, Apple's CallKit documentation, the flash call pages of Sinch, Telnyx and Dexatel, the price pages of 2Factor and Twilio, TRAI's consolidated regulations and DoT's caller name circular. Dexatel's price loads in a calculator, so that page was read in a browser. Our own facts come from our API documentation.
 
-- **iOS users (4–5% nationally, up to 25% in metro fintech apps):** These must receive SMS OTP. Every iOS verification adds an SMS cost on top of your flash call infrastructure.
-- **BSNL users (approximately 8–10% of mobile subscribers):** Low flash call success rate means most BSNL verifications become SMS fallbacks.
-- **Failed flash calls (network congestion, DND settings, Android skin variations):** Roughly 5–10% of flash call attempts on supported networks fail and fall back to SMS.
+Two things are not in this post because we could not source them: a success rate for flash calls on any Indian operator, and any statement by TRAI that names flash calls. The only India flash call price here is the one Dexatel prints. We did not run flash call traffic ourselves, so nothing here is a measurement.
 
-A realistic cost model for 1,00,000 monthly verifications:
+## Flash Call Verification: How It Works and What Changes in 2027
 
-| Scenario | Flash call + SMS fallback | SMS OTP only (StartMessaging) |
+A flash call proves a phone number by calling it and hanging up: the verification code is the last digits of the number that called, and an app on the phone reads those digits. The [one-time password](/blog/what-is-otp) is still there, but it travels as a caller ID in place of a text.
+
+1. The user enters a phone number in your app.
+2. Your backend asks the flash call vendor to verify it.
+3. The vendor picks a calling number whose last digits are the code and places a call that ends before anyone answers.
+4. The app learns the calling number and sends its last digits to your backend.
+5. Your backend, or the vendor's API, compares the digits with the code that was issued.
+
+Everything depends on step 4, and that step is changing.
+
+### On Android, the call-log route closes on 27 January 2027
+
+Until now an app read the missed call through the `READ_CALL_LOG` permission, which Google Play allows as a reviewed exception named "Account verification via phone call". Google's [Use of SMS or Call Log permission groups](https://support.google.com/googleplay/android-developer/answer/10208820) page, read on 24 December 2026, now carries this notice: "Our SMS and Call Log Permissions policy will no longer permit account verification via phone call as a use case for the READ_CALL_LOG permission", marked "effective January 27, 2027".
+
+The same page names four replacements:
+
+- **Digital Credentials API.** Google's recommended route. Android's documentation says the API "retrieves an encrypted TS.43 token from the user's carrier by authenticating the SIM card", which your server exchanges with an aggregator or operator for the verified number. No call and no SMS is involved. The overview page lists no countries or operators, so coverage in India is a question for the aggregator. Our [silent authentication explainer](/blog/what-is-silent-authentication) covers the idea.
+- **SMS Retriever API.** An SMS OTP that the app reads without an SMS permission.
+- **SMS User Consent API.** One tap lets the app read a single SMS. The page calls it "the recommended choice when the SMS format cannot be modified to include a specific app hash", which is the case for a fixed message such as ours.
+- **Incoming Call Retriever API.** A flash call without the call log. Google's reference says it works "by intercepting an incoming call matching a specific phone number range without the need for broad READ_CALL_LOG permissions". The method is marked for API level 29, which is Android 10, it "rejects the first incoming call within the phone range" you supply, it shows a consent screen, and access is requested through a form.
+
+So flash call survives on Android only through an API that Google gates, and only on Android 10 and later.
+
+### On iPhone and on the web, there is nothing to capture
+
+Apple's CallKit documentation for `CXCall` (`developer.apple.com/documentation/callkit/cxcall`, read on 25 December 2026) lists five attributes of a call: `uuid`, `isOutgoing`, `hasConnected`, `hasEnded` and `isOnHold`. None is the caller's number. An iPhone app can learn that a call happened, not who called, so a flash call on iOS ends with the user opening the recents list and typing digits. A web page has no access to calls at all. For both, send an SMS OTP from the start.
+
+### Who sells it, and at what price
+
+Three vendors' pages list flash call verification, and one of them prints a price for India.
+
+| Vendor | What its page says | Page and date read |
 |---|---|---|
-| Flash call attempts (75% of volume) | 75,000 × ₹0.05 = ₹3,750 | — |
-| SMS fallback (25% of volume) | 25,000 × ₹0.25 = ₹6,250 | — |
-| SMS OTP (100% of volume) | — | 1,00,000 × ₹0.25 = ₹25,000 |
-| **Total monthly cost** | **₹10,000** | **₹25,000** |
-| **Monthly savings** | **₹15,000** | — |
+| Sinch | A product page that lists flash call verification as "The faster, more cost-efficient alternative to traditional SMS verification"; no prices | `https://sinch.com/verification-api/`, where `sinch.com/pricing/verification/` redirects; 25 December 2026 |
+| Telnyx | $0.03 "per successful verification, on SMS, voice, flash call or WhatsApp", plus a flash rate by destination that the page does not list for India | `https://telnyx.com/pricing/verify-api`; 24 December 2026 |
+| Dexatel | With India selected: "Flash Call $0.02255 per attempt". "Busy, rejected and unanswered calls all count, so a retry is a second attempt." "Prices go down as your volume grows." | `https://dexatel.com/pricing/flash-call/`, read in a browser; 25 December 2026 |
 
-At 1 lakh messages per month, flash call saves roughly ₹15,000/month (₹1.8 lakh annually). At 10 lakh messages per month, the savings scale to ₹1.5 lakh/month (₹18 lakh annually). These are real savings that justify the integration effort for high-volume consumer apps. Rajan's 15 lakh monthly verifications put him squarely in the "worth it" zone — his projected annual saving was ₹27 lakh. But the hidden costs changed that calculation.
+2Factor's price page lists voice OTP and no flash call, and Twilio's Verify price page does not mention flash call. At ₹92.8311 per US dollar, the FBIL reference rate shown on rbi.org.in for 24 December 2026, Dexatel's India rate is $0.02255 × 92.8311 = ₹2.0933 per attempt, about 8.4 times a ₹0.25 SMS OTP (2.0933 ÷ 0.25 = 8.4). Telnyx's fee alone is $0.03 × 92.8311 = ₹2.78 per successful verification, about eleven times, before its flash rate is added.
 
-### Hidden Costs
+### What TRAI's and DoT's rules say
 
-The cost model above does not include:
+> This is informational content, not legal advice. Consult a lawyer for your specific situation.
 
-- **Android SDK maintenance:** Google's Play Store policies around `READ_CALL_LOG` change. Each policy update requires review, potential code changes, and resubmission.
-- **Play Store permission review cycles:** Initial review adds 1–2 weeks. Policy changes can require re-review.
-- **Fallback logic engineering:** Building and maintaining the flash call → SMS fallback pipeline is a non-trivial engineering investment. Testing across Jio, Airtel, Vi, and BSNL with different Android versions and OEM skins is an ongoing cost.
-- **Provider integration:** Flash call providers charge setup fees or minimum monthly commitments that do not apply to pay-as-you-go SMS APIs.
+No TRAI text we read names flash calls. We searched TRAI's [consolidated regulations](https://www.trai.gov.in/sites/default/files/2026-11/CR_10112026.pdf), a file dated 10 November 2026 and read on 25 December 2026, and the Third Amendment of 18 September 2026 for "flash" and "missed call" and found neither. Four provisions still bear on the method, as we read them.
 
-### Break-Even Calculation
+- **It is an automated call.** Regulation 2(ea) defines an A2P call as a voice call "initiated by an application, software system, or automated platform without direct human dialling". Regulation 4 has the sender declare A2P calls to the originating operator in advance, with the calling-number ranges, and a call made without the declaration "shall be treated as Unsolicited commercial communication". A flash call needs a whole range of calling numbers, so that declaration matters.
+- **It is not a "silent call" by definition, but it looks like one.** Regulation 2(bj) defines a silent call as a very short unsolicited call "wherein the intention of caller is to get call back". A flash call is requested by the user and wants no call back. Schedule IV, though, has operators watch senders for calls to many distinct recipients, for an "average call duration" below a prescribed figure and for a low ratio of incoming to outgoing calls. Flash call traffic from ordinary numbers shows all three.
+- **A flagged number has consequences.** Under regulation 21A a number flagged as suspected spam is shared with the originating operator within two hours. The [Third Amendment guide](/blog/tcccpr-third-amendment-sms-developer-guide) lists what follows.
+- **A call from abroad is labelled.** DoT's [circular of 13 October 2026](https://eservices.dot.gov.in/sites/default/files/circular-notifications/circular-no-01-reg-cnap.pdf) on caller name display, read on 24 December 2026, says an international call from a number not in the user's contacts shows the words "International Call". The [CNAP post](/blog/cnap-caller-name-display-voice-otp-india) has the rest.
 
-At what monthly volume does the flash call integration effort pay off? Assume the integration takes a senior developer 2–3 weeks (cost: ₹1.5–₹3 lakh including testing). Ongoing maintenance is approximately 2–3 days per quarter.
+The amended regulation 2(k) adds that nothing in TCCCPR exempts a sender from the Digital Personal Data Protection Act, 2023; our [DPDP guide for OTP data](/blog/dpdp-act-otp-compliance-india) covers consent and retention. Whether a flash call can stand in for an OTP in a payment flow is a question for your compliance team.
 
-| Monthly volume | Monthly savings | Months to break even (₹2 lakh integration cost) |
-|---|---|---|
-| 10,000 verifications | ₹1,500 | 133 months (not worth it) |
-| 50,000 verifications | ₹7,500 | 27 months |
-| 1,00,000 verifications | ₹15,000 | 13 months |
-| 5,00,000 verifications | ₹75,000 | 3 months |
+## SMS OTP: What It Costs and Where It Works
 
-The break-even is clear: below 50,000 monthly verifications, the integration cost does not justify the savings. Above 1,00,000, the payback period is under a year. Above 5,00,000, flash call pays for itself in a single quarter.
+An SMS OTP works on every phone that can receive a text, which is why it stays the fallback for every other method. On our API it costs ₹0.25 per OTP, charged when the operator confirms delivery, with no DLT registration on your side. The only thing added is Razorpay's gateway fee when you top up: 2% plus GST on that fee.
 
-## TRAI and RBI Compliance: The Questions Nobody Is Answering
+- **Best for:** iPhone, web and feature phone users; apps below the volume where a second integration pays; any flow that needs one method for every user.
+- **How it is sent:** `POST /otp/send` with the phone number. Leave out `variables` and the API generates a 6-digit code; `POST /otp/verify` checks it.
+- **What the user receives:** one fixed approved message, "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." You cannot change the text or the sender name.
+- **Limits:** Indian mobile numbers only; 3 OTPs to one number in 5 minutes; a one-time KYC before live sending.
 
-Flash call verification occupies a regulatory grey area in India. This is the section that most vendor documentation conveniently omits — and the section that made Rajan pause before committing to a production rollout.
+Other SMS routes cost less per message and ask more of you. 2Factor's price page (`https://2factor.in/v4/pricing.html`, read on 24 December 2026) lists OTP SMS at ₹0.17, ₹0.14 or ₹0.12 by monthly volume, before 18% GST, and on that route the DLT registration is yours (the page says 2Factor assists with it).
 
-### Does Flash Call Require DLT Registration?
+## When a Flash Call Is Cheaper Than a ₹0.25 SMS
 
-Honest answer: no. TRAI's DLT framework governs commercial SMS — specifically, messages sent through telecom operators' SMS infrastructure. Flash calls are telephone calls, not SMS messages. They fall under a different regulatory domain (telephony, not commercial communications). There is no DLT registration requirement for placing a phone call and disconnecting it.
+A flash call is cheaper only when its price per attempt is below the SMS price multiplied by the share of attempts that succeed. Every failed flash call is followed by an SMS, so you pay for both.
 
-This is genuinely an advantage for developers who find [DLT registration](/blog/what-is-dlt-registration-india) burdensome. But it is also the reason regulators have been wary — flash call sidesteps the compliance framework that TRAI built specifically to control commercial messaging.
+Take `p` as the flash call price per attempt, `s` as the share of attempts that verify the user, and ₹0.25 as the SMS price. A login that tries flash call first costs `p + (1 − s) × 0.25`. Against a plain SMS at ₹0.25, the saving per login is `s × 0.25 − p`.
 
-### Does Flash Call Satisfy RBI's Authentication Requirements?
+| Share of flash calls that succeed | Flash call must cost less than |
+|---|---|
+| 90% | 0.90 × ₹0.25 = ₹0.225 per attempt |
+| 80% | 0.80 × ₹0.25 = ₹0.20 per attempt |
+| 70% | 0.70 × ₹0.25 = ₹0.175 per attempt |
 
-The [RBI Authentication Mechanisms Directions, 2025](/blog/rbi-authentication-directions-2025-developer-guide) require two-factor authentication for digital payments, with at least one dynamic factor. A flash call verification code is dynamic (different for each attempt) and transaction-specific. It proves possession of the registered mobile device (the SIM receives the call).
+Now the one published figure. Dexatel's India list price is ₹2.0933 per attempt, which is above every threshold in that table: at list price a flash call cannot beat a ₹0.25 SMS at any success rate. To see the size of the gap, take two assumptions, neither of them a measurement: 85% of attempts succeed, and 70% of logins are eligible for flash call (an Android app, a device the API supports, consent given). An eligible login then costs 2.0933 + 0.15 × 0.25 = ₹2.1308, and every other login ₹0.25.
 
-On paper, flash call satisfies the "something you have" requirement. In practice, the regulatory acceptance is less clear than SMS OTP, which has years of precedent as an accepted payment authentication factor. If you are building payment authentication for a regulated entity (bank, NBFC, PPI issuer), your compliance team should evaluate whether flash call has sufficient regulatory precedent before replacing SMS OTP in payment flows.
+| Logins a month | SMS only, at ₹0.25 | Flash call first, at Dexatel's list price | Extra cost |
+|---|---|---|---|
+| 10,000 | ₹2,500 | 7,000 × ₹2.1308 + 3,000 × ₹0.25 = ₹15,666 | ₹13,166 |
+| 1,00,000 | ₹25,000 | 70,000 × ₹2.1308 + 30,000 × ₹0.25 = ₹1,56,656 | ₹1,31,656 |
+| 10,00,000 | ₹2,50,000 | 7,00,000 × ₹2.1308 + 3,00,000 × ₹0.25 = ₹15,66,560 | ₹13,16,560 |
 
-For non-payment verification (app signup, login, account recovery), flash call faces no RBI-related compliance concerns. The RBI directive applies specifically to digital payment transactions.
+For flash call to save money at 85% success, a quote has to come in under 0.85 × ₹0.25 = ₹0.2125 per attempt, about a tenth of that list price (0.2125 ÷ 2.0933 = 10.2%). Dexatel's page says prices go down with volume and prints no volume tiers, so only a written quote shows how far. Put your own quote and your own measured success rate into the two formulas before you commit. And check the billing unit: a vendor that counts busy and unanswered calls as attempts charges you for the failures too.
 
-*Disclaimer: This is informational content, not legal advice. Consult a compliance officer for your specific regulatory situation.*
+## Where SMS OTP on Our API Loses
 
-### DPDP Act 2023: Call Logs Are Personal Data
+SMS OTP on our API loses to a working flash call on effort, on branding and, at high volume, on price.
 
-This is the compliance issue that developers overlook. The [DPDP Act, 2023](/blog/dpdp-act-otp-compliance-india) classifies call logs as personal data. When your SDK reads the user's call log to extract the flash call verification code, you are processing personal data. This requires:
+- **The user has to act.** A captured flash call needs no typing. Our fixed message carries no app hash, so the zero-tap SMS Retriever cannot read it; the best Android result is one tap through the SMS User Consent API, as the [OTP autofill guide](/blog/otp-autofill-android-ios-sms-retriever) explains.
+- **No brand in the message.** Every OTP is the same approved text from our sender. If the text must carry your app's name, that needs your own DLT header and templates, which our terms of use say are available on request.
+- **Flat price, no slabs.** ₹0.25 is the price at 1,000 OTPs and at ten lakh. DLT-route vendors print lower SMS prices at volume, and a flash call quote under the thresholds above would beat us on eligible logins.
+- **One channel family.** We do not offer flash call, voice OTP or automatic fallback between channels. A second channel is yours to wire: a flash call vendor, a voice vendor as in the [voice OTP build guide](/blog/voice-otp-india-developer-guide-when-to-use-build-2026), or an authentication template through our [WhatsApp API](/whatsapp) on your own WhatsApp Business Account.
+- **India only.** The SMS API accepts Indian mobile numbers in `+91` format.
 
-- **Explicit consent:** Your app must inform the user that you will access their call log for verification purposes and obtain consent before doing so.
-- **Purpose limitation:** You may only use the call log data for verification. Reading other call entries, storing call history, or using the data for analytics violates purpose limitation.
-- **Data minimisation:** Extract only the verification digits and discard the call log query results immediately. Do not persist any call log data beyond the verification session.
+## How to Add Flash Call and Keep SMS Behind It
 
-Non-compliance carries penalties under the DPDP Act. Implement consent screens and data handling policies before deploying flash call in production.
+Add flash call as an optional first attempt for eligible Android users, with SMS OTP as the path for everyone else and for every failure. The order of work:
 
-### The Current Grey Area
+1. **Check your Play permissions.** If your app declares `READ_CALL_LOG` for verification, plan its removal before 27 January 2027 and request access to the Incoming Call Retriever, or evaluate the Digital Credentials API that Google recommends first.
+2. **Get an India quote in writing.** Ask for the price, the billing unit, and what a busy or unanswered call costs.
+3. **Ask where the calls originate.** Indian number ranges need the A2P declaration, as we read regulation 4; a call from a number abroad that the user has not saved shows as "International Call".
+4. **Run the break-even** with the quote and a success rate from a pilot on your own users.
+5. **Wire the fallback** so a failed or ineligible flash call becomes an SMS OTP without the user asking.
+6. **Measure capture by operator and device** every week, and switch flash call off where it loses to SMS.
 
-TRAI has not formally classified flash call under any existing regulatory framework. It is not SMS (so DLT does not apply). It is not a commercial communication in the traditional sense (the call carries no voice content). It is not spam (the call is initiated by the user's own verification request). But telecom operators have publicly objected to flash call traffic because it uses network signalling resources without generating call revenue. Jio and Airtel have been known to rate-limit or filter flash call patterns during peak hours.
-
-What this means for enterprise risk tolerance: if your company operates in a regulated industry (banking, insurance, lending), the regulatory uncertainty around flash call is a risk factor. SMS OTP has clear regulatory standing. Flash call does not — yet. Startups and consumer apps with higher risk tolerance can adopt flash call today; regulated enterprises should monitor regulatory developments before committing. Rajan's ride-sharing app sits in the middle: not regulated like a bank, but handling payments via UPI Autopay. His compliance team flagged it as "acceptable for login, but keep SMS for payment authentication."
-
-## Who Should Use Flash Call in India (and Who Should Not)
-
-### Good Fit
-
-- **High-volume consumer Android apps** where the majority of users are on Jio or Airtel in urban metro areas. Ride-sharing, food delivery, social media, and gaming apps with 1,00,000+ monthly verifications see the most compelling cost savings.
-- **Apps where user friction is the primary drop-off cause.** If your funnel analytics show significant abandonment at the OTP entry screen, flash call's zero-touch experience directly addresses that problem.
-- **Startups with cost-sensitive unit economics.** When you are verifying lakhs of users monthly and SMS costs are a meaningful line item in your P&L, the 50–70% per-verification cost reduction matters.
-
-### Poor Fit
-
-- **Apps serving rural or tier-3 users.** BSNL dominance, feature phone usage, and inconsistent call log delivery make flash call unreliable. SMS OTP is the only universal channel.
-- **Regulated BFSI apps.** Banks, NBFCs, insurance companies, and payment apps where RBI compliance clarity is a hard requirement. The regulatory grey area around flash call creates audit risk that most compliance teams will not accept.
-- **B2B SaaS** where the SMS audit trail is valued. Enterprise buyers expect SMS delivery receipts, DLT compliance records, and a clear regulatory paper trail. Flash call does not provide this.
-- **Web-only flows.** Flash call requires a mobile app with call log permissions. If your verification happens on a website, flash call is not an option.
-
-### The Smart Architecture
-
-The most cost-effective verification stack for Indian consumer apps in 2026 combines multiple channels with automatic fallback:
+The server side of step 5 is below. The flash call request is a placeholder for your vendor's API; the SMS calls are ours.
 
 ```javascript
-async function verifyUser(phoneNumber, platform) {
-  // Step 1: Determine primary channel based on platform and carrier
-  if (platform === 'android' && !isBsnlNumber(phoneNumber)) {
-    // Attempt flash call for eligible Android users
-    const flashResult = await attemptFlashCall(phoneNumber);
+import { randomUUID } from 'node:crypto';
 
-    if (flashResult.verified) {
-      return { channel: 'flash_call', status: 'verified', cost: 0.05 };
-    }
+const SMS_API = 'https://api.startmessaging.com';
+const smsHeaders = {
+  'Content-Type': 'application/json',
+  'X-API-Key': process.env.STARTMESSAGING_API_KEY,
+};
+
+// Decide the channel on your server, never in the app.
+export async function startVerification({ phoneNumber, platform, flashEligible }) {
+  if (platform === 'android' && flashEligible) {
+    const flash = await startFlashCall(phoneNumber);
+    if (flash.started) return { channel: 'flash_call', reference: flash.id };
   }
+  return sendSmsOtp(phoneNumber);
+}
 
-  // Step 2: Fallback to SMS OTP via StartMessaging
-  const smsResult = await fetch('https://api.startmessaging.com/otp/send', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-API-Key': process.env.STARTMESSAGING_API_KEY,
-    },
-    body: JSON.stringify({
-      phoneNumber: phoneNumber,
-      templateId: process.env.STARTMESSAGING_TEMPLATE_ID,
-      variables: {
-        otp: generateOtp(), // your 6-digit code
-        appName: 'YourApp',
+// Placeholder: map this request to your flash call vendor's API.
+async function startFlashCall(phoneNumber) {
+  try {
+    const response = await fetch(process.env.FLASH_VENDOR_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${process.env.FLASH_VENDOR_KEY}`,
       },
-    }),
-  });
-
-  if (smsResult.ok) {
-    return { channel: 'sms', status: 'otp_sent', cost: 0.25 };
+      body: JSON.stringify({ to: phoneNumber }),
+    });
+    if (!response.ok) return { started: false };
+    const result = await response.json();
+    return { started: true, id: result.id };
+  } catch {
+    return { started: false }; // network error or unreadable reply: send the SMS
   }
+}
 
-  // Step 3: Second fallback to WhatsApp OTP for non-deliveries
-  const waResult = await sendWhatsAppOtp(phoneNumber);
-  return { channel: 'whatsapp', status: waResult.status, cost: null }; // Meta's authentication rate, billed by Meta to your WABA
+// Also call this when the app reports that no flash call was captured in time.
+export async function sendSmsOtp(phoneNumber) {
+  const response = await fetch(`${SMS_API}/otp/send`, {
+    method: 'POST',
+    headers: { ...smsHeaders, 'X-Idempotency-Key': randomUUID() },
+    body: JSON.stringify({ phoneNumber }),
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error.code);
+  return { channel: 'sms', requestId: result.data.requestId };
+}
+
+export async function verifySmsOtp(requestId, otpCode) {
+  const response = await fetch(`${SMS_API}/otp/verify`, {
+    method: 'POST',
+    headers: smsHeaders,
+    body: JSON.stringify({ requestId, otpCode }),
+  });
+  const result = await response.json();
+  return response.ok && result.data.verified === true;
 }
 ```
 
-The fallback order — Flash Call → SMS OTP → WhatsApp OTP — optimises for cost on the happy path and reach on the fallback paths. Flash call handles the cheapest verifications for eligible users. SMS OTP via [StartMessaging](/otp-api) catches everyone else with universal reach at ₹0.25 per message. WhatsApp OTP serves as the last resort for edge cases where both flash call and SMS fail.
+`sendSmsOtp` returns `data.requestId` from the send response, which is the id `verifySmsOtp` needs. A wrong code answers `400 OTP_INVALID`, and a code older than 5 minutes answers `410 OTP_EXPIRED`, so the function returns `false` for both.
 
 ## Frequently Asked Questions
 
-**Q: Is flash call verification legal in India under TRAI rules?**
+**Q: Is flash call verification legal in India?**
 
-A: Flash call is not explicitly regulated or banned by TRAI. It falls outside the DLT framework because it is a phone call, not an SMS. TRAI has not issued a specific directive on flash call verification. Telecom operators have expressed concerns about flash call traffic using signalling resources without revenue, and some operators may rate-limit or filter the traffic. There is no legal prohibition, but there is regulatory uncertainty that your compliance team should evaluate.
+A: No TRAI regulation we read names or bans it. A flash call placed by software fits the A2P call definition in TCCCPR regulation 2(ea), so as we read regulation 4 it must be declared to the operator in advance with its calling-number ranges. Operators also watch for very short calls to many recipients. This is informational content, not legal advice.
 
-**Q: Can flash call autofill work on iPhones in India?**
+**Q: Can an Android app still read the call log for flash call verification?**
 
-A: No. Apple does not allow apps to access the call log under any circumstances. Flash call verification on iOS requires the user to manually read the incoming number and type the digits, which defeats the zero-touch advantage. The practical approach is to detect iOS devices and send SMS OTP directly, skipping the flash call attempt entirely.
+A: On Google Play, only until 27 January 2027. Google's SMS and Call Log permissions page, read on 24 December 2026, says account verification via phone call will no longer be a permitted use of `READ_CALL_LOG` from that date. Google names the Digital Credentials API, the SMS Retriever API, the SMS User Consent API and the Incoming Call Retriever API as alternatives.
 
-**Q: Does flash call verification count as 2FA under RBI guidelines?**
+**Q: Does flash call verification work on iPhone?**
 
-A: Flash call proves possession of the SIM that received the call, which satisfies the "something you have" category in RBI's authentication framework. A flash call verification code is dynamic and transaction-specific. On paper, it qualifies. In practice, SMS OTP has explicit regulatory precedent as an accepted payment authentication factor. Flash call does not have the same precedent. For payment flows in regulated entities, consult your compliance officer before replacing SMS OTP with flash call.
+A: Not automatically. Apple's CallKit documentation lists no attribute of a call that carries the caller's number, so an iPhone app cannot read the digits. The user would have to open the recents list and type them, which is slower than an SMS OTP. Send iPhone users an SMS OTP directly.
 
-**Q: What happens if the flash call does not drop in time — does the user's phone ring?**
+**Q: Is a flash call cheaper than an SMS OTP in India?**
 
-A: Flash call providers configure the call to disconnect within 1–3 seconds, typically before the phone rings audibly. On most devices, the user sees a brief missed call notification but does not hear a ring. On some Android skins and with certain carrier configurations, the phone may ring once before the call drops. This is a UX concern, not a functional failure — the verification still works as long as the call appears in the call log. However, repeated calls that ring audibly can annoy users, particularly if the first attempt fails and you retry.
+A: Not at the one list price we found. Dexatel prints $0.02255 per attempt for India, about ₹2.09 and charged for unanswered attempts too, against ₹0.25 for a delivered SMS OTP on our API. A flash call is cheaper only if a negotiated price per attempt falls below the SMS price multiplied by the flash call success rate: under ₹0.20 at 80% success.
 
-**Q: Which providers offer flash call APIs in India?**
+**Q: Does StartMessaging offer flash call or missed call verification?**
 
-A: Several global CPaaS providers offer flash call APIs that work with Indian carriers, including Sinch, Vonage, and Infobip. Indian aggregators are also beginning to offer flash call. Evaluate providers based on Jio and Airtel success rates specifically — global success rate claims may not reflect Indian carrier behaviour. For your SMS OTP fallback, [StartMessaging](/otp-api) provides ₹0.25-per-message delivery with [no DLT registration required](/dlt-free-otp), making it the simplest fallback to integrate alongside any flash call provider.
+A: No. StartMessaging sends SMS OTP in India at ₹0.25 per delivered OTP through its OTP API, and WhatsApp authentication templates through its WhatsApp API. It has no flash call, missed call or voice OTP product and no automatic fallback between channels.
 
-Rajan ended up deploying flash call for Android login verifications and keeping SMS OTP for payment authentication and iOS users. His monthly OTP spend dropped from ₹3.75 lakh to ₹1.6 lakh — a 57% reduction, not the 60% the sales deck promised, but real money on a startup budget. The integration took his backend team 10 days, including testing across Jio, Airtel, Vi, and BSNL. The SMS fallback layer that catches iOS users, BSNL subscribers, and failed flash calls? That runs on [StartMessaging's OTP API](/otp-api) at ₹0.25 per message — [no DLT registration required](/dlt-free-otp), rate limiting and fraud detection built in. If you are evaluating flash call for your own stack, start with the fallback layer first. [Sign up for free](https://app.startmessaging.com/register) and get the SMS safety net in place — then add flash call on top for the users where it genuinely saves money.
+---
+
+High-volume Android app with a written quote under the break-even: pilot flash call on eligible users and keep SMS behind it. Everyone else: send SMS OTP, with [no DLT registration](/dlt-free-otp) and ₹0.25 per delivered OTP. [Create an account](https://app.startmessaging.com/register) to set up the SMS side first.

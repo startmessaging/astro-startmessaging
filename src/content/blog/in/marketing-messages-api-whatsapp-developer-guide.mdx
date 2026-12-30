@@ -1,8 +1,8 @@
 ---
 title: "Marketing Messages API for WhatsApp: Developer Guide (2027)"
-description: "How the Marketing Messages API for WhatsApp differs from Cloud API, handling error 131063, the 2027 cutover dates, and a test plan with curl and Node examples."
+description: "Marketing Messages API for WhatsApp, checked against Meta's docs: the /marketing_messages call, routing by category, error 131063 and the 2027 cut-off dates."
 publishedAt: "2026-11-06"
-updatedAt: "2026-11-06"
+updatedAt: "2026-12-25"
 category: "tutorials"
 country: "in"
 author: "StartMessaging Team"
@@ -20,200 +20,389 @@ relatedSlugs:
   - "whatsapp-business-api-messaging-limits-india"
   - "top-whatsapp-message-template-tips"
   - "whatsapp-template-rejected-reasons-fix"
-image: "/blog/images/marketing-messages-api-whatsapp-developer-guide.webp"
 featured: false
+summary: "Meta's Marketing Messages API sends marketing templates through /marketing_messages on the phone number ID, with the same payload and token as a Cloud API send. Cloud API drops marketing on 13 October 2027, and for Messaging accounts created from 13 April 2027. Route by each template's current category and treat error 131063 as a routing signal."
 ---
 
-Nikhil maintains the notifications service at a Bengaluru lending app. It sends about forty thousand WhatsApp templates a day through Meta's Cloud API: EMI reminders, KYC nudges, a monthly offer to customers who opted in. On a Tuesday in November 2026 a product manager forwarded him Meta's notice about the WhatsApp Cloud API marketing sunset with one line: "does this break us?" Nikhil's honest answer was that he did not know which of his templates Meta counted as marketing, which endpoint they should go through, or what the error would look like when the old one stopped. This guide is the answer he built over the following two days.
+The Marketing Messages API for WhatsApp is Meta's endpoint for marketing templates: the same Graph API call as a Cloud API send, posted to `/marketing_messages` in place of `/messages`. Meta's documentation says Cloud API stops supporting marketing messages on 13 October 2027, and Messaging accounts created from 13 April 2027 cannot send them there.
 
-It covers what the Marketing Messages API for WhatsApp is, how it differs from the Cloud API `/messages` endpoint you already call, the two dates that matter in 2027, the account flag that lets you rehearse the cut-off, how to handle error 131063, how to catch templates Meta reclassifies, and a test plan. If you send through a platform such as the [StartMessaging WhatsApp API](/whatsapp/developer), the last section shows what changes for you and what does not. The business-level view, including who has to do what, is in the companion post on the [Cloud API marketing sunset](/blog/whatsapp-cloud-api-marketing-messages-sunset).
+By the end of this guide a Node backend (version 20 or later) routes every template by its current category, with a wrong route failing in staging and not in October 2027. Meta's overview says most integrations may take about two weeks. Every endpoint, parameter and date below was checked against Meta's documentation on 24 and 25 December 2026. They are calls to Meta's Graph API, not StartMessaging endpoints; the last section covers what the [StartMessaging WhatsApp API](/whatsapp/developer) offers for campaigns.
 
-## What the Marketing Messages API Is
+You need:
 
-If your client is still pinned to Graph API v21, fix that first; it is removed on 21 January 2027, as the [v21 upgrade guide](/blog/whatsapp-graph-api-v21-deprecation) explains.
+- a Messaging account (formerly the WABA) with a phone number registered on Cloud API;
+- an approved marketing template;
+- an access token with the `whatsapp_business_messaging` permission;
+- the `messages` and `template_category_update` webhook fields subscribed.
 
-The Marketing Messages API for WhatsApp is Meta's endpoint for business-initiated marketing templates. It began as a limited release called "MM Lite", reached general availability on 19 November 2025, and from 13 October 2027 it becomes the only way to send marketing messages, because the Cloud API stops accepting them on that date. Meta's overview is at [developers.facebook.com](https://developers.facebook.com/documentation/business-messaging/whatsapp/marketing-messages/overview) and is the reference for everything that follows.
+## What does the Marketing Messages API change, and when?
 
-Three things stay the same between the two endpoints. The WhatsApp Business Account, phone number and access token are the same. The template object in the request body is the same: name, language, components, parameters. Billing is the same per-message model at the same market rate; Meta states the billing model does not change.
+It changes the path for one message category, marketing, and leaves the rest of your integration where it is. Meta's [Marketing Messages API overview](https://developers.facebook.com/documentation/business-messaging/whatsapp/marketing-messages/overview), updated on 11 December 2026, describes it as "an API for sending marketing messages on WhatsApp that optimizes delivery", with "a similar technical schema and the same billing model as Cloud API", and says "you can use existing phone numbers and MM templates". It reached general availability on 19 November 2025 after an open beta; its earlier name, Marketing Messages Lite, survives in field names such as `marketing_lite`.
 
-Three things differ. The path is different. The new endpoint accepts delivery controls the Cloud API never had: a time-to-live after which an undelivered message is dropped, delivery optimisation that lets Meta pick the send moment within that window, and marketing creative such as GIFs. And the new endpoint carries the max-price mechanism, in open beta since 1 October 2026, which lets you cap the per-message price you are willing to pay. Delivery optimisation is not offered in every market; Meta's exclusion list includes the EEA, the UK, Japan, South Korea, Nigeria, South Africa and Thailand. India is not excluded.
-
-## The Two Dates That Decide Your Timeline
-
-| Date | Rule | Practical meaning |
+| | Cloud API | Marketing Messages API |
 |---|---|---|
-| 13 April 2027 | Messaging accounts created on or after this date cannot send marketing templates through the Cloud API | Any new number or new WABA you onboard from May 2027 must use the new endpoint from day one |
-| 13 October 2027 | The Cloud API stops supporting marketing messages for every account | Existing integrations must have moved by then or marketing sends fail with error 131063 |
+| Path | `/PHONE_NUMBER_ID/messages` | `/PHONE_NUMBER_ID/marketing_messages` |
+| Categories | Authentication, utility, service, and marketing until the sunset | Marketing templates only |
+| Incoming messages | Yes | No: Meta calls it "a send-only API" |
+| Payload and permission | Template object, `whatsapp_business_messaging` | The same |
+| Time-to-live on marketing templates | No | Yes, from 12 hours to 30 days, set on the template |
+| GIF header, Android app deep links | No | Yes |
+| Benchmarks, recommendations, conversion metrics | No | Yes |
+| Delivery optimisation by message quality | No | Yes, except in the markets below |
 
-Utility, authentication and service messages are unaffected on both dates. If Nikhil's EMI reminder is an approved utility template, it stays on `/messages`. If Meta has reclassified it as marketing, it does not. That is the catch the rest of this guide is about.
+Two limits on that last row come from Meta's get-started page. Messages sent from or to the European Economic Area, the United Kingdom, Japan, South Korea, Nigeria, South Africa and Thailand get no delivery optimisation and no click or conversion metrics. Marketing messages to users in the United States are not delivered on any of Meta's messaging APIs. India is in neither list.
 
-## Cloud API vs Marketing Messages API: the Request Side by Side
+The dates that set your timeline:
 
-Here is a marketing template send the way most Indian backends do it today, against the Cloud API. Replace the version, phone number ID and token with your own.
+| Date | What Meta's pages say | What it means for you |
+|---|---|---|
+| 21 January 2027 | Graph API v21.0 expires | Upgrade first; the [v21 upgrade guide](/blog/whatsapp-graph-api-v21-deprecation) has the steps |
+| March 2027 | "131066 will be returned instead of 131049 when marketing messages are not delivered to a user due to template quality or, for max price templates, price" | Add 131066 to your failure handling |
+| 13 April 2027 | "Any new Messaging account created on or after this date will not be able to send marketing messages via Cloud API." | A Messaging account you create from that day uses `/marketing_messages` from its first campaign |
+| 20 May 2027 | Graph API v22.0 expires | Do not pin samples or clients to v22.0 |
+| 8 October 2027 | Graph API v23.0 expires | Five days before the sunset; do not be on v23.0 either |
+| 13 October 2027 | "After this date, sending marketing messages on Cloud API will produce an error." | Every account must have moved. Meta names no error code for this case |
+
+Meta adds: "Service, authentication, and utility messages will continue to be supported on the Cloud API." The business view of the same change is in our guide to the [Cloud API marketing sunset](/blog/whatsapp-cloud-api-marketing-messages-sunset), and the other dated changes are in the [WhatsApp Business API in India hub for 2027](/blog/whatsapp-business-api-india-what-changes).
+
+The samples below use `v27.0`. Meta's Graph API changelog (`developers.facebook.com/docs/graph-api/changelog`, read on 25 December 2026) names it the latest version, introduced on 4 November 2026 with no end date set; v26.0, from 29 July 2026, has no end date either. Meta's separate versions page still stops at v26.0, so read the changelog before you pin a version.
+
+## Step 1: Check eligibility and accept Meta's terms
+
+Your Messaging account must be eligible and must have accepted the Marketing Messages API terms before a send is optimised. Meta's onboarding page lists the requirements: the business follows the WhatsApp Business Messaging Policies, the WhatsApp account is "active and not restricted from messaging due to any violations", and neither the Messaging account's tax country nor the owner business's country is in a sanctioned region.
+
+Read the status from the Messaging account. Replace the ID and token with your own.
 
 ```bash
-curl -X POST "https://graph.facebook.com/v22.0/PHONE_NUMBER_ID/messages" \
+curl "https://graph.facebook.com/v27.0/WHATSAPP_BUSINESS_ACCOUNT_ID?fields=marketing_messages_onboarding_status" \
+  -H "Authorization: Bearer META_ACCESS_TOKEN"
+```
+
+Meta's example response for an account that can onboard:
+
+```json
+{
+  "marketing_messages_onboarding_status": "ELIGIBLE",
+  "id": "25002526842541"
+}
+```
+
+`ELIGIBLE` means you can onboard, and `ONBOARDED` means it is done. To accept the terms:
+
+1. **Direct integration:** in the App Dashboard, open WhatsApp, then Quickstart, find the Marketing Messages API card, click **Get started**, then **Continue to integration guide**, and accept the Terms of Service.
+2. **Through a partner:** someone with full control of the business portfolio opens WhatsApp Manager, then Overview, and clicks **Accept terms** in the Alerts section.
+
+When the terms are signed, Meta sends an `account_update` webhook with the event `MM_LITE_TERMS_SIGNED` for each Messaging account in the portfolio. No phone number has to be registered again and no template has to be recreated: Meta says onboarding "requires no new phone-number registration or template re-creation".
+
+One timing rule: a new marketing template takes up to 10 minutes to sync, and so does a template unused for more than 7 days. Meta says to wait 10 minutes before sending marketing traffic on it.
+
+## Step 2: Send a marketing template through /marketing_messages
+
+The request body is the one you already send; only the path changes. Meta's page on [sending marketing messages](https://developers.facebook.com/documentation/business-messaging/whatsapp/marketing-messages/send-marketing-messages), updated on 11 December 2026, says sending "follows the same API payload syntax as Sending Messages on Cloud API, and requires the same permissions".
+
+This is a marketing template send on the Cloud API today. The template name and parameter are made-up sample data.
+
+```bash
+curl -X POST "https://graph.facebook.com/v27.0/PHONE_NUMBER_ID/messages" \
   -H "Authorization: Bearer META_ACCESS_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "messaging_product": "whatsapp",
+    "recipient_type": "individual",
     "to": "919876543210",
     "type": "template",
     "template": {
-      "name": "diwali_offer_2027",
+      "name": "festive_offer",
       "language": { "code": "en" },
       "components": [
-        { "type": "body", "parameters": [ { "type": "text", "text": "Nikhil" } ] }
+        { "type": "body", "parameters": [ { "type": "text", "text": "FESTIVE20" } ] }
       ]
     }
   }'
 ```
 
-The same send on the Marketing Messages API changes the path and nothing in the template object. Meta's documentation names the endpoint as the phone number's `marketing_messages` edge; confirm the exact path and any optional delivery fields against the overview linked above, because Meta revises field names between Graph API versions.
+The same send on the Marketing Messages API:
 
 ```bash
-curl -X POST "https://graph.facebook.com/v22.0/PHONE_NUMBER_ID/marketing_messages" \
+curl -X POST "https://graph.facebook.com/v27.0/PHONE_NUMBER_ID/marketing_messages" \
   -H "Authorization: Bearer META_ACCESS_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "messaging_product": "whatsapp",
+    "recipient_type": "individual",
     "to": "919876543210",
     "type": "template",
     "template": {
-      "name": "diwali_offer_2027",
+      "name": "festive_offer",
       "language": { "code": "en" },
       "components": [
-        { "type": "body", "parameters": [ { "type": "text", "text": "Nikhil" } ] }
+        { "type": "body", "parameters": [ { "type": "text", "text": "FESTIVE20" } ] }
       ]
     }
   }'
 ```
 
-The response shape is the same on success: a `messages` array with a message ID you can match against the delivery webhook. That is the key design decision for the migration: route by template category, keep the payload builder shared.
+A success returns a `messages` array with the message ID, as on Cloud API. This is Meta's documented example:
 
-In Node, the cleanest shape is a single send function that picks the path from the template's category and leaves everything else untouched.
+```json
+{
+  "messaging_product": "whatsapp",
+  "contacts": [
+    { "input": "+16505551234", "wa_id": "16505551234" }
+  ],
+  "messages": [
+    { "id": "wamid.HBgLMTY0NjcwNDM1OTUVAgARGBI1RjQyNUE3NEYxMzAzMzQ5MkEA" }
+  ]
+}
+```
+
+The endpoint takes two optional fields that `/messages` does not, `product_policy` and `message_activity_sharing`. A third, `recipient`, is accepted on `/messages` as well, but has limits of its own here.
+
+| Field | Values | What Meta's page says |
+|---|---|---|
+| `product_policy` | `CLOUD_API_FALLBACK` (default) or `STRICT` | With the default, a message is sent through Cloud API when onboarding requirements have not been met. `STRICT` stops that fallback |
+| `message_activity_sharing` | `true` or `false` | Shares activity on this message, such as a read, with Meta for optimisation. Left out, the account's default applies |
+| `recipient` (also on `/messages`) | A business-scoped user ID | Used only when `to` is omitted. On this endpoint delivery optimisation is not applied, and a max price template fails with 131062 |
+
+Time-to-live is not a send field: it is set on the template. The status webhook tells you which route a message took. Meta's page says a message sent through the Marketing Messages API has `pricing.category` set to `marketing_lite`, and one routed through Cloud API has `marketing`. Log the edge you used beside each message ID, as Meta recommends.
+
+## Step 3: Route every template by its current category
+
+Route by the category Meta holds for the template today, not the one you submitted. Meta's page on [routing template messages by category](https://developers.facebook.com/documentation/business-messaging/whatsapp/marketing-messages/route-template-messages), read on 24 December 2026, says: "A template's category can change after approval if WhatsApp determines that its content does not match the template category guidelines." A template with the latest category `MARKETING` goes to `/marketing_messages`; every other category goes to `/messages`.
+
+Meta recommends a stored mapping of template ID, name, language and latest category, filled from the Message Templates API and kept current by the `template_category_update` webhook. Two details from Meta's references decide the shape of the code.
+
+- The webhook fires twice. An impending notice carries `correct_category` and a `category_update_timestamp`, and its `new_category` is still the current category. The completed notice carries `previous_category` and `new_category`. Meta says to update the mapping "only after the completed notification" and not to route on `correct_category`.
+- Meta's webhook example gives the language as `en-US` while the template list returns `en_US`, so match the webhook to your mapping by `message_template_id`.
+
+The module below does that with native `fetch`. It uses `export`, so save it as `send-template.mjs`, or keep a `.js` name and set `"type": "module"` in `package.json`. It reads the token, phone number ID and Messaging account ID from the environment.
 
 ```js
-// send-template.js (Node 20+, native fetch)
-const GRAPH = 'https://graph.facebook.com/v22.0';
+// send-template.mjs (ES module, Node 20+, native fetch). Every call here goes to Meta's Graph API.
+const GRAPH = 'https://graph.facebook.com/v27.0';
 const PHONE_NUMBER_ID = process.env.META_PHONE_NUMBER_ID;
+const WABA_ID = process.env.META_WABA_ID; // the Messaging account ID
 const TOKEN = process.env.META_ACCESS_TOKEN;
 
-// Category comes from your template cache, refreshed from Meta's template
-// status and category webhooks (see below). Never hardcode it.
-function endpointFor(category) {
-  return category === 'MARKETING' ? 'marketing_messages' : 'messages';
+const categoryByKey = new Map(); // "name:language" -> MARKETING | UTILITY | AUTHENTICATION
+const keyById = new Map(); // template id -> "name:language"
+
+async function graph(path, init = {}) {
+  const res = await fetch(`${GRAPH}/${path}`, {
+    ...init,
+    headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+  });
+  return { ok: res.ok, body: await res.json() };
 }
 
-export async function sendTemplate({ to, name, language, components, category }) {
-  const res = await fetch(`${GRAPH}/${PHONE_NUMBER_ID}/${endpointFor(category)}`, {
+// Pull every template's current category from Meta. Run it at start-up, once a
+// day, and whenever a send is refused for its category.
+export async function refreshCategories() {
+  const limit = 100;
+  let after = '';
+  for (;;) {
+    const page = `${WABA_ID}/message_templates?fields=name,language,category&limit=${limit}`;
+    const { ok, body } = await graph(after ? `${page}&after=${after}` : page);
+    if (!ok) throw new Error(`META_${body?.error?.code}: ${body?.error?.message}`);
+    for (const t of body.data) {
+      const key = `${t.name}:${t.language}`;
+      categoryByKey.set(key, t.category);
+      keyById.set(String(t.id), key);
+    }
+    after = body.paging?.cursors?.after ?? '';
+    if (!after || body.data.length < limit) return;
+  }
+}
+
+// Handler for the value object of Meta's template_category_update webhook.
+export async function onTemplateCategoryUpdate(value) {
+  if (value.correct_category) return; // impending change: Meta says not to route on it
+  const key = keyById.get(String(value.message_template_id));
+  if (key) categoryByKey.set(key, value.new_category);
+  else await refreshCategories();
+}
+
+const edgeFor = (category) => (category === 'MARKETING' ? 'marketing_messages' : 'messages');
+
+// Meta's codes for "this category does not belong on this endpoint".
+const WRONG_ENDPOINT = new Set([131063, 131055, 134100]);
+
+function post(edge, { to, name, language, components }) {
+  return graph(`${PHONE_NUMBER_ID}/${edge}`, {
     method: 'POST',
-    headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({
       messaging_product: 'whatsapp',
+      recipient_type: 'individual',
       to,
       type: 'template',
       template: { name, language: { code: language }, components },
     }),
   });
+}
 
-  const data = await res.json();
-  if (!res.ok) {
-    const code = data?.error?.code;
-    if (code === 131063) {
-      // Marketing template sent through the Cloud API after the cut-off or on a
-      // flagged account. Do not retry: fix the route for this template.
-      throw new Error(`ROUTE_BUG: template ${name} must use marketing_messages`);
+export async function sendTemplate(message) {
+  const key = `${message.name}:${message.language}`;
+  if (!categoryByKey.has(key)) await refreshCategories();
+  if (!categoryByKey.has(key)) throw new Error(`UNKNOWN_TEMPLATE: ${key}`);
+
+  let edge = edgeFor(categoryByKey.get(key));
+  let { ok, body } = await post(edge, message);
+
+  if (!ok && WRONG_ENDPOINT.has(body?.error?.code)) {
+    // The category changed after we cached it. Refresh once and retry only if
+    // the route really changed. The first call was refused, so nothing was sent.
+    await refreshCategories();
+    const retryEdge = edgeFor(categoryByKey.get(key));
+    if (retryEdge !== edge) {
+      edge = retryEdge;
+      ({ ok, body } = await post(edge, message));
     }
-    throw new Error(`META_${code ?? res.status}: ${data?.error?.message ?? 'unknown'}`);
   }
-  return data.messages[0].id;
+
+  if (!ok) {
+    throw new Error(`META_${body?.error?.code ?? 'UNKNOWN'} on /${edge}: ${body?.error?.message ?? 'no message'}`);
+  }
+  return { id: body.messages[0].id, edge };
 }
 ```
 
-The important line is the one that refuses to retry on 131063. A retry loop that treats every non-200 as transient will hammer a refused send until a human reads the logs.
+We checked this module with `node --check` and ran it on Node 26.4.0 against a stubbed `fetch` that returns Meta's documented error codes, to test the routing and the single retry. We did not send through Meta's API for this post, so treat the response shapes as Meta's documentation states them.
 
-## Error 131063 and the disable_marketing_messages_on_cloud_api Flag
+The retry is the part to copy with care. Meta's guidance for a category change in flight is to refresh the category and retry through the other endpoint, and to "retry only after a confirmed failure". A refused request is a confirmed failure. A timeout is not: you do not know whether Meta accepted the message, so do not resend it on the other edge.
 
-Error 131063 is Meta's signal that a marketing message was sent to the Cloud API from an account that may no longer do that. Two conditions produce it: the date is past 13 October 2027, or the Messaging account has the flag `disable_marketing_messages_on_cloud_api` set.
+Say an "EMI due in 3 days" reminder is approved as utility. If someone later adds a cashback line and Meta moves it to marketing, the next send on `/messages` is refused once the flag in step 4 is on, the cache refreshes, and the retry goes out on `/marketing_messages`. The [template approval tips](/blog/top-whatsapp-message-template-tips) post covers what tips a template into marketing.
 
-The flag is your rehearsal switch. It is set at the Messaging account level, and once it is on, every marketing template sent through `/messages` on that account fails with 131063 while the same template through `marketing_messages` succeeds. Set it on a staging number as soon as your routing change is deployed. If any marketing send on staging returns 131063, you have found a template whose category your code got wrong, or a code path that bypasses the shared send function. Leave the flag on in staging permanently; it costs nothing and turns the October 2027 cut-off into a condition you have already been running under for months.
+## Step 4: Switch off marketing on Cloud API and test
 
-Treat the error as a bug, not an outage. Log it at error level with the template name, mark the template for review, and do not re-queue. The customer never sees a half-delivered state because the message was never accepted.
+Set `disable_marketing_messages_on_cloud_api` to `true` on the Messaging account, and `/messages` refuses marketing templates from today, which is the condition your code has to survive after the sunset. Meta's routing page recommends this once the account is fully onboarded.
 
-## Catching Templates Meta Reclassifies
+```bash
+curl -X POST "https://graph.facebook.com/v27.0/WHATSAPP_BUSINESS_ACCOUNT_ID" \
+  -H "Authorization: Bearer META_ACCESS_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "disable_marketing_messages_on_cloud_api": true }'
+```
 
-The silent failure mode in this migration is reclassification. Meta reviews template content against its category rules, and a template submitted as utility can be moved to marketing at approval time or later, when its classifier decides the body promotes rather than informs. After 13 October 2027, a reclassified template is a marketing message and must go through the new endpoint. If your routing table still says utility, the send fails with 131063 on a template you believed was safe.
+Meta's example response is the account ID, and a `GET` on the same ID with `?fields=disable_marketing_messages_on_cloud_api` reads the value back. A marketing template sent to `/messages` then returns this error, copied from Meta's page:
 
-Three ways to stay current, and you should use all three:
+```json
+{
+  "error": {
+    "message": "(#131063) Marketing templates disabled for Cloud API",
+    "type": "OAuthException",
+    "code": 131063,
+    "error_data": {
+      "messaging_product": "whatsapp",
+      "details": "Your template is categorized as Marketing, but marketing templates are currently disabled for your Cloud API configuration. To send this template, use the Marketing Messages API for WhatsApp or enable marketing templates on Cloud API by turning off disable_marketing_messages_on_cloud_api."
+    },
+    "fbtrace_id": "ABzNMWIqsLJ7hbj8xd5ytay"
+  }
+}
+```
 
-1. **Subscribe to the template webhooks on the WhatsApp Business Account.** Meta sends a template status update when a template is approved, rejected, paused or disabled, and a separate category update when it moves a template between categories. Write both into the template cache your send function reads from. Never cache a category at deploy time and forget it.
-2. **Re-pull the template list on a schedule.** Once a day, fetch the account's templates from Meta and diff the categories against your cache. The webhook is the fast path; the daily pull catches anything a webhook outage lost.
-3. **Write utility templates that stay utility.** The [template approval tips](/blog/top-whatsapp-message-template-tips) post lists what tips a template into marketing: offers, urgency, promotional language, anything not tied to a specific transaction. Nikhil's monthly offer was always marketing; his "EMI due in 3 days, pay to avoid charges" is utility, and it stays utility only as long as nobody adds "plus get 2% cashback" to the body.
+Three rules about the flag come from the same page.
 
-Platforms expose the same information. StartMessaging's templates page shows the current category on every template and a notice when Meta changes it; if you consume templates through the platform rather than from Meta directly, that notice is the trigger to check your routing.
+- It "only takes effect on Messaging accounts that have fully onboarded". On an account that never started onboarding it does nothing.
+- An account that started onboarding but has not signed the terms "may experience blocked marketing messages", because the fallback from `/marketing_messages` to Cloud API is then refused with 131063 too. Finish step 1 first.
+- Setting it back to `false` restores marketing templates on `/messages`.
 
-## Test Plan Before the Cut-off
+Meta ties error 131063 to this flag only. Its error codes page gives the cause as the business having set the flag to `true`, and the overview does not say which error a marketing send on Cloud API returns after 13 October 2027. Handling the three codes in the module by "refresh and re-route" covers the flag case, and any other code is thrown for a person to read.
 
-Run this on a staging WhatsApp Business Account with a real phone number and the flag set. Each step has a pass condition.
+Run this plan on a staging Messaging account with a real phone number.
 
 | Step | Action | Pass when |
 |---|---|---|
-| 1 | Deploy the category-based routing to staging | Build passes, send function has one entry point |
-| 2 | Set `disable_marketing_messages_on_cloud_api` on the staging Messaging account | Meta confirms the flag |
-| 3 | Send every marketing template once through the shared function | Every send returns a message ID; zero 131063 |
-| 4 | Force one marketing template through `/messages` deliberately | 131063 is returned and logged as `ROUTE_BUG`, not retried |
-| 5 | Send every utility and authentication template | All succeed on `/messages` |
-| 6 | Change a staging template's category in your cache to MARKETING and resend | It routes to `marketing_messages` without a code change |
-| 7 | Simulate a category update webhook | Cache updates; next send routes correctly |
-| 8 | Check delivery webhooks for the new endpoint | `sent`, `delivered`, `read` statuses arrive with the same message IDs |
-| 9 | Review per-user limits | Marketing sends to a test user hit the same limit behaviour; see the [messaging limits guide](/blog/whatsapp-business-api-messaging-limits-india) |
-| 10 | Run one real campaign in September 2027 through the new path | Delivery rate matches the previous campaign within normal variance |
+| 1 | Read `marketing_messages_onboarding_status` | It returns `ONBOARDED` |
+| 2 | Set the flag to `true` and read it back | The `GET` returns `true` |
+| 3 | Send every marketing template through `sendTemplate` | Each returns a message ID on `marketing_messages` |
+| 4 | Post one marketing template to `/messages` by hand | Meta returns 131063 |
+| 5 | Send every utility and authentication template | Each succeeds on `messages` |
+| 6 | Change a cached category to `UTILITY` for a marketing template and send | One refusal, one refresh, then success on `marketing_messages` |
+| 7 | Replay Meta's two example webhooks into `onTemplateCategoryUpdate` | The impending notice changes nothing; the completed one updates the cache |
+| 8 | Check the status webhooks | `sent`, `delivered` and `read` arrive, with `pricing.category` of `marketing_lite` |
+| 9 | Feed a `failed` status with code 131049, then one with 131066, into your status handler | Both are logged and neither is retried in a loop; the [messaging limits guide](/blog/whatsapp-business-api-messaging-limits-india) covers the limits behind them |
 
-Step 4 is the one teams skip. Proving the error path works is as important as proving the success path, because 131063 is what production will throw at you if anything is missed.
+Step 4 is the one teams skip. Proving the refusal path matters as much as proving the success path.
 
-## If You Send Through the StartMessaging API
+## Problems you will hit
 
-If your backend sends WhatsApp messages through StartMessaging rather than calling Meta directly, the request you make is not expected to change. You call the documented messages endpoint with your bearer token and the template object, and the platform sends it through Meta on your behalf using your own WhatsApp Business Account. If anything in that contract has to move, it will be published in the API reference well before the 13 April 2027 cut-off.
+Most failures in this migration are a template on the wrong endpoint or an account that is only half onboarded. The codes and messages are Meta's, from its error codes page and the send page, read on 24 December 2026.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| 131063 on `/messages` | The template's category is marketing and the flag is on | Refresh the category and send on `/marketing_messages` |
+| 131063 on `/marketing_messages` | The flag is on, the terms are not signed, and the fallback to Cloud API was refused | Accept the terms, then send again |
+| 131055 "Method not allowed", or 134100 "Only marketing messages supported" (Graph v23.0 and later) | A utility or authentication template, or a non-template message, was posted to `/marketing_messages` | Send it on `/messages`; if an appeal changed the category, refresh first |
+| 131009 "Parameter value is not valid" on a new template | Meta lists "Ad syncing may be incomplete" among the reasons | Wait 10 minutes and try again |
+| Status webhook shows `marketing`, not `marketing_lite` | Onboarding is incomplete, so the message fell back to Cloud API | Finish onboarding; set `product_policy` to `STRICT` if you want a failure in place of a fallback |
+| 131049 in a `failed` status, and 131066 from March 2027 | Meta did not deliver the marketing message to that user: engagement limits today, template quality or max price under the new code | Do not loop. Meta says to wait at least 24 hours before resending after 131049, and that "Retrying does not guarantee delivery." |
+| 131062 | A max price template was sent to a business-scoped user ID | Send to the phone number |
+
+One more feature will show up in your logs and invoices: max price. Meta's max price page (updated 24 November 2026) says the feature entered open beta on 1 October 2026 and lists general availability as "Q2 2027 (tentative)", adding that "Fixed, published rates for marketing messages will remain also available on the MM API." You set it on the template as `optimization_spec.bid_amount`, per 1,000 deliveries in the smallest unit of the account's currency, with `bid_strategy` set to `LOWEST_COST_WITH_BID_CAP`. Meta's own example: ₹0.87 per delivery is 87 paise, and 87 × 1,000 = 87,000. A cap equal to the India list rate of ₹0.8631 in our [pricing guide](/blog/whatsapp-business-api-pricing-india) would be 86.31 × 1,000 = 86,310.
+
+## What does the StartMessaging API offer for campaigns?
+
+Our API does not expose Meta's two endpoints, so there is no route for you to pick: you send a template with one request, and campaigns are built in the dashboard. Everything in this section is from our own docs.
+
+**Campaigns are a dashboard feature, and the API reads them.** The [campaigns page](/docs/whatsapp/campaigns) says campaigns are built, scheduled and launched in the dashboard, on Team, Business and Enterprise and in the free trial. With the `campaigns:read` scope the API lists them and their delivery totals with `GET /api/v1/campaigns` and `GET /api/v1/campaigns/{id}`, and the `campaign.completed` webhook fires when one finishes sending.
 
 ```bash
-curl -X POST "https://waba-api.startmessaging.com/api/v1/messages" \
-  -H "Authorization: Bearer sm_live_YOUR_KEY" \
+curl "https://waba-api.startmessaging.com/api/v1/campaigns?status=COMPLETED" \
+  -H "Authorization: Bearer sm_live_your_api_key"
+```
+
+**To send to a list from your own system, call the messages endpoint once per recipient.** That is the docs' own answer, within your plan's send limits. The base URL is `https://waba-api.startmessaging.com/api/v1`, the key goes in an `Authorization: Bearer` header, and an `Idempotency-Key` header makes a retry safe.
+
+```bash
+curl -X POST https://waba-api.startmessaging.com/api/v1/messages \
+  -H "Authorization: Bearer sm_live_your_api_key" \
   -H "Content-Type: application/json" \
-  -H "Idempotency-Key: 7c1e4b9a-diwali-60012" \
+  -H "Idempotency-Key: festive-offer-919876543210" \
   -d '{
-    "to": "919876543210",
+    "to": "+919876543210",
     "type": "template",
     "template": {
-      "name": "diwali_offer_2027",
+      "name": "festive_offer",
       "language": "en",
-      "components": [
-        { "type": "body", "parameters": [ { "type": "text", "text": "Nikhil" } ] }
-      ]
-    }
+      "parameters": [{ "text": "FESTIVE20" }]
+    },
+    "clientReference": "festive-offer-2027"
   }'
 ```
 
-The platform-side change between the Cloud API and the Marketing Messages API is scheduled on the platform side ahead of the 13 April 2027 cut-off. What stays with you is the same list as for a direct integration minus the endpoint: keep template categories current (the templates page and the template webhooks show them), keep opt-ins clean, and keep any direct Meta calls you make outside the platform on the migration plan above. The [API reference](/docs/whatsapp/api-reference) and the [webhooks guide](/docs/whatsapp/webhooks) document the request shape, the error envelope and the delivery events; the error-and-limits page lists how Meta errors, including a refused marketing send, are surfaced to you.
+Note the differences from Meta's payload: `language` is a string, body variables go in `template.parameters`, and there is no `messaging_product` or `components`. A `201` means WhatsApp accepted the message and returns `data.id` with `data.status` of `sent`. The [send messages page](/docs/whatsapp/send-message) has every field.
+
+What stays with you on a platform is short.
+
+- **Template categories.** `GET /api/v1/templates` returns Meta's current category for each template, and the dashboard flags a template Meta has recategorised.
+- **Refusals.** The docs map 131049 to `422 MESSAGE_UNDELIVERABLE`, and say any other refusal Meta marks final answers `422 MESSAGE_REJECTED` with Meta's number in `details.metaCode`. They list no mapping of their own for 131063 or 131066.
+- **Meta's terms.** If WhatsApp Manager shows an alert to accept the Marketing Messages API terms, someone with full control of your business portfolio accepts it there.
+- **Your own direct calls.** Any code of yours that posts marketing templates straight to Meta follows steps 1 to 4.
+
+Meta's send page says a business that sends through a partner's portal or API "can continue to do so", and that the partner "will take care of integrating with MM API for WhatsApp's message sending functions on your behalf". Our docs do not say which of Meta's two endpoints a marketing template goes through today, so this post does not either. Ask support for the switch date in writing before 13 April 2027. The [webhooks guide](/docs/whatsapp/webhooks) and the [API reference](/docs/whatsapp/api-reference) document the delivery events and the error envelope.
 
 ## Frequently Asked Questions
 
 **Q: Do I need a new access token or a new WhatsApp Business Account for the Marketing Messages API?**
 
-A: No. The Marketing Messages API uses the same WhatsApp Business Account, phone number ID and access token as the Cloud API. It is a different endpoint on the same Graph API, not a different product. Templates do not need to be resubmitted either.
+A: No. Meta's overview says you can use existing phone numbers and marketing templates, and the send page says it needs the same permissions as Cloud API. What you do need is to accept the Marketing Messages API terms, and the phone number must already be registered on Cloud API.
 
 **Q: Which messages have to move and which can stay on the Cloud API?**
 
-A: Only marketing templates move. Utility templates, authentication templates and free-form service messages inside the 24-hour window stay on the Cloud API. The trap is reclassification: a utility template that Meta moves to the marketing category must go through the Marketing Messages API from that moment on.
+A: Only marketing templates move. Meta says service, authentication and utility messages will continue to be supported on the Cloud API. The trap is recategorisation: Meta's overview says utility messages reclassified as marketing must route to the Marketing Messages API.
 
 **Q: What does error 131063 mean and should I retry it?**
 
-A: It means a marketing template was sent through the Cloud API from an account that no longer accepts that, either after 13 October 2027 or because `disable_marketing_messages_on_cloud_api` is set. Do not retry. Log it, mark the template for review, and fix the route; the send was refused, not delayed.
+A: Meta's error codes page ties it to one cause: `disable_marketing_messages_on_cloud_api` is set to `true` and a marketing template was sent to `/messages`. Do not retry on the same endpoint. Meta's routing page says to refresh the template's category and retry through `/marketing_messages`. Meta names no error code for sends after 13 October 2027.
 
 **Q: Will the Marketing Messages API change what I pay per message?**
 
-A: Meta states the billing model is the same per-message rate as the Cloud API. The new endpoint adds max-price bidding, in open beta since 1 October 2026, which lets you cap the price per message; several vendors report it becomes generally available and required in eligible markets in the second quarter of 2027, which Meta has not dated.
+A: Meta says it has the same billing model as Cloud API. The optional max price feature, in open beta since 1 October 2026, lets you cap what you pay per 1,000 deliveries. Meta lists general availability as Q2 2027, tentative, and says fixed published rates will remain available.
+
+**Q: Can I create or launch a campaign through the StartMessaging API?**
+
+A: No. Campaigns are created, scheduled and launched in the dashboard, and the API reads them. To send to a list from your own system, call `POST /api/v1/messages` once per recipient with an `Idempotency-Key` header, within your plan's send limits.
 
 ---
 
-Nikhil's answer to the product manager, two days later, was one Slack message: routing is by category, staging runs with the flag on, 131063 is a logged bug and not a retry, and the EMI reminder stays utility as long as nobody adds a cashback line. If you send through a platform, your version of that message is shorter still, and if you want one where you own the WhatsApp Business Account and pay Meta directly on top of a [flat subscription](/pricing), connect a number to [StartMessaging](https://waba.startmessaging.com), open the templates page, and read the category column before October 2027 reads it for you.
+Set the flag on a staging account this quarter and make step 4 of the test plan pass; after that, 13 April and 13 October 2027 are dates your code already meets. If you send through [StartMessaging](https://waba.startmessaging.com), your code calls `POST /api/v1/messages` on your own WhatsApp Business Account, Meta bills the messages to that account directly, and the only other cost is a [flat plan](/pricing).

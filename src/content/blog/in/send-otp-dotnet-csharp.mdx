@@ -1,336 +1,779 @@
 ---
-title: "How to Send OTP in .NET / C# (2026 Developer Guide)"
-description: "Step-by-step tutorial for sending and verifying SMS OTPs in .NET 8 and C# with HttpClient, IHttpClientFactory and the StartMessaging API, plus rate limiting."
+title: "Send OTP SMS in C#: ASP.NET Core OTP Verification on .NET 10"
+description: "Send OTP SMS in C# on .NET 10 with ASP.NET Core minimal APIs: a typed HttpClient, send and verify endpoints, cookie sign-in, rate limiting and a stubbed test."
 publishedAt: "2026-02-10"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: "tutorials"
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "send otp dotnet csharp"
-  - "csharp sms otp api"
-  - "dotnet 8 send otp sms"
-  - "startmessaging dotnet sdk"
+  - "send otp in c#"
+  - "send otp c#"
   - "asp.net core otp verification"
-  - "ihttpclientfactory sms api csharp"
-  - "otp verification csharp dotnet"
+  - "send otp sms .net"
+  - "otp login asp.net core"
+  - "c# sms otp api india"
+  - "dotnet 10 minimal api otp"
+  - "ihttpclientfactory typed client otp"
+  - "asp.net core rate limiting otp"
 relatedSlugs:
   - "send-otp-nodejs"
-  - "send-otp-python"
   - "send-otp-java-spring-boot"
-  - "otp-verification-flow"
+  - "send-otp-go-golang"
+  - "send-otp-any-framework"
 image: "/blog/images/send-otp-dotnet-csharp.webp"
 featured: false
+summary: "Sending an OTP from C# takes two HTTPS calls: one to send the SMS, one to check the code the user typed. On ASP.NET Core 10 that fits in four short files: a typed HttpClient, two minimal API endpoints with cookie sign-in, and a Program.cs with rate limits. The platform creates, stores and checks the code."
 ---
 
-When Rahul, a senior backend engineer at a Mumbai enterprise logistics SaaS company, was tasked with integrating SMS OTP verification into their ASP.NET Core web API, he needed an implementation pattern that followed enterprise .NET best practices. While building high-concurrency microservices in .NET 8, instantiating raw `HttpClient` instances inside API controllers can lead to socket exhaustion under heavy traffic. Furthermore, navigating Indian [DLT template](/blog/dlt-template-variables-rules-india) approvals and carrier scrubbing rules can delay product rollouts by weeks. Searching for a reliable **send otp dotnet csharp** implementation, Rahul needed an idiomatic C# pattern using `IHttpClientFactory`, strongly-typed DTOs, dependency injection, and clean error handling paired with a low-latency [SMS API](/blog/what-is-sms-api).
+To send OTP in C#, call `POST /otp/send` through a typed `HttpClient`, keep the returned `requestId` in the server session, then pass the 6-digit code your user types to `POST /otp/verify`, which accepts it for 5 minutes and 3 tries. On `verified: true` you sign the user in.
 
-This tutorial provides a complete, step-by-step developer guide for sending and verifying SMS OTPs in .NET 8 / C# using ASP.NET Core and the [StartMessaging API](/otp-api). We cover environment configuration, strongly-typed request envelopes, dependency injection registration, controller implementation, and production error handling.
+This tutorial builds that on ASP.NET Core 10 minimal APIs: two endpoints, cookie sign-in, rate limits per IP and per phone, and a test that runs in CI without sending an SMS. StartMessaging's [OTP API](/otp-api) generates and checks the code, so there is no OTP table to maintain and no SDK to install. Allow about 45 minutes.
 
----
+You need:
 
-## Prerequisites for .NET 8 / C# Integration
+- The .NET 10 SDK. Everything here was built with SDK 10.0.301.
+- A [StartMessaging account](https://app.startmessaging.com/register) with KYC approved, and an API key that starts with `sm_live_`.
+- Wallet balance (₹0.25 per delivered OTP) and an Indian mobile number to test with.
 
-Before writing code, ensure you have the following prerequisites ready:
+## Set up the project and keep the key out of the code
 
-* **.NET 8.0 SDK** (or .NET 7 / .NET 6 LTS) installed on your machine.
-* **A StartMessaging account** — [sign up for free](https://app.startmessaging.com/register) to get API credentials.
-* **An API Key** — generated from the [API Keys section](https://app.startmessaging.com/api-keys) in your dashboard (starts with `sm_live_`).
+Create an empty ASP.NET Core project and put the API key in user secrets, so it never reaches `appsettings.json` or git.
 
----
+```bash
+dotnet new web -n OtpLogin
+cd OtpLogin
+dotnet user-secrets init
+dotnet user-secrets set "StartMessaging:ApiKey" "sm_live_your_api_key_here"
+```
 
-## Step 1: Configure App Settings & Environment Variables
+`WebApplication.CreateBuilder` loads user secrets only in the Development environment, and Microsoft is plain that the store is unencrypted and meant for a developer machine (Microsoft Learn's article on safe storage of app secrets, read on 24 December 2026). In production, set an environment variable named `StartMessaging__ApiKey`. The double underscore stands for the colon on every platform.
 
-In ASP.NET Core applications, store your API credentials in `appsettings.json` or `appsettings.Development.json` using the `Options` pattern:
+The code targets `net10.0` and was built with SDK 10.0.301 on runtime 10.0.9, with xunit 2.9.3 and Microsoft.AspNetCore.Mvc.Testing 10.0.16 for the test. .NET 10 is the long-term support release, supported until 14 November 2028, while .NET 8 and .NET 9 left support on 10 November 2026 ([Microsoft's .NET support policy](https://dotnet.microsoft.com/en-us/platform/support/policy/dotnet-core), read on 24 December 2026). We did not build it on .NET 11.
+
+The app is four files, one per step: `OtpClient.cs`, `SendOtp.cs`, `VerifyOtp.cs`, and a `Program.cs` that replaces the template's.
+
+## Step 1: A typed HttpClient that throws the API's error code
+
+`OtpClient` owns everything about talking to the API: the base address, the `X-API-Key` header, the JSON, the retry, a 10-second timeout in place of the 100-second `HttpClient` default (Microsoft Learn, read on 24 December 2026), and one exception type whose `Code` is the API's `error.code`. Every error has this shape, and the API reference says to branch on `error.code` because the wording of `message` can change.
 
 ```json
 {
-  "Logging": {
-    "LogLevel": {
-      "Default": "Information",
-      "Microsoft.AspNetCore": "Warning"
-    }
-  },
-  "StartMessaging": {
-    "ApiKey": "sm_live_xxxxxxxxxxxxxxxxxxxx",
-    "BaseUrl": "https://api.startmessaging.com"
-  },
-  "AllowedHosts": "*"
+  "success": false,
+  "statusCode": 400,
+  "requestId": "62d583b1-20dc-4ed7-a313-c618abb4ebea",
+  "timestamp": "2026-12-22T10:56:59.943Z",
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Phone number must be a valid Indian mobile in +91 format"
+  }
 }
 ```
 
----
-
-## Step 2: Define Strongly-Typed Request & Response DTOs
-
-Create `StartMessagingDtos.cs` to map request payloads and JSON envelopes:
+Save the client as `OtpClient.cs`.
 
 ```csharp
-using System.Text.Json.Serialization;
-
-namespace StartMessagingOtp.Models
-{
-    // --- Send OTP Models ---
-    public record SendOtpRequest(
-        [property: JsonPropertyName("phoneNumber")] string PhoneNumber,
-        // Must contain "otp" (the 4-6 digit code your backend generates)
-        [property: JsonPropertyName("variables")] Dictionary<string, string> Variables
-    );
-
-    public record SendOtpData(
-        [property: JsonPropertyName("otpRequestId")] string OtpRequestId,
-        [property: JsonPropertyName("messageId")] string MessageId,
-        [property: JsonPropertyName("status")] string Status
-    );
-
-    public record SendOtpResponse(
-        [property: JsonPropertyName("success")] bool Success,
-        [property: JsonPropertyName("statusCode")] int StatusCode,
-        [property: JsonPropertyName("requestId")] string ApiRequestId,
-        [property: JsonPropertyName("timestamp")] string Timestamp,
-        [property: JsonPropertyName("data")] SendOtpData Data,
-        [property: JsonPropertyName("message")] string? Message
-    );
-
-    // --- Verify OTP Models ---
-    public record VerifyOtpRequest(
-        [property: JsonPropertyName("requestId")] string RequestId,
-        [property: JsonPropertyName("otpCode")] string OtpCode
-    );
-
-    public record VerifyOtpData(
-        [property: JsonPropertyName("verified")] bool Verified
-    );
-
-    public record VerifyOtpResponse(
-        [property: JsonPropertyName("success")] bool Success,
-        [property: JsonPropertyName("statusCode")] int StatusCode,
-        [property: JsonPropertyName("data")] VerifyOtpData Data,
-        [property: JsonPropertyName("message")] string? Message
-    );
-}
-```
-
----
-
-## Step 3: Implement Typed Service with IHttpClientFactory
-
-Create `StartMessagingService.cs` utilizing `IHttpClientFactory` to prevent socket exhaustion and manage API headers:
-
-```csharp
-using System.Net.Http.Json;
-using System.Security.Cryptography;
+using System.ComponentModel.DataAnnotations;
+using System.Net;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
 using Microsoft.Extensions.Options;
-using StartMessagingOtp.Models;
 
-namespace StartMessagingOtp.Services
+namespace OtpLogin;
+
+public sealed class StartMessagingOptions
 {
-    public class StartMessagingOptions
+    [Required]
+    public string ApiKey { get; set; } = "";
+
+    public string BaseUrl { get; set; } = "https://api.startmessaging.com/";
+}
+
+public sealed record OtpSent(
+    string RequestId, DateTimeOffset ExpiresAt, int AttemptsLeft, string MessageId, string Status);
+
+public sealed record OtpVerified(bool Verified, string RequestId, string PhoneNumber, DateTimeOffset VerifiedAt);
+
+// Code is the API's error.code, or NO_RESPONSE / UNEXPECTED_RESPONSE when there was no JSON error to read.
+public sealed class OtpApiException(
+    HttpStatusCode? status, string code, string message, int? attemptsLeft = null, TimeSpan? retryAfter = null)
+    : Exception($"{code}: {message}")
+{
+    public HttpStatusCode? Status { get; } = status;
+    public string Code { get; } = code;
+    public int? AttemptsLeft { get; } = attemptsLeft;
+    public TimeSpan? RetryAfter { get; } = retryAfter;
+}
+
+public sealed class OtpClient
+{
+    private readonly HttpClient _http;
+
+    public OtpClient(HttpClient http, IOptions<StartMessagingOptions> options)
     {
-        public string ApiKey { get; set; } = string.Empty;
-        public string BaseUrl { get; set; } = "https://api.startmessaging.com";
+        http.BaseAddress = new Uri(options.Value.BaseUrl);
+        http.DefaultRequestHeaders.Add("X-API-Key", options.Value.ApiKey);
+        http.Timeout = TimeSpan.FromSeconds(10); // the default is 100 seconds
+        _http = http;
     }
 
-    public interface IStartMessagingService
+    // Web defaults read camelCase. The relaxed encoder writes "+91..." as typed, not "\u002B91...".
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
-        Task<SendOtpResponse> SendOtpAsync(string phoneNumber);
-        Task<bool> VerifyOtpAsync(string requestId, string otpCode);
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
+
+    public Task<OtpSent> SendAsync(string phoneNumber, string idempotencyKey, CancellationToken ct = default) =>
+        PostAsync<OtpSent>("otp/send", new { phoneNumber }, idempotencyKey, ct);
+
+    public Task<OtpVerified> VerifyAsync(string requestId, string otpCode, CancellationToken ct = default) =>
+        PostAsync<OtpVerified>("otp/verify", new { requestId, otpCode }, idempotencyKey: null, ct);
+
+    private async Task<T> PostAsync<T>(string path, object payload, string? idempotencyKey, CancellationToken ct)
+        where T : class
+    {
+        // Only a request that carries an idempotency key is safe to repeat.
+        var attempts = idempotencyKey is null ? 1 : 3;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                var json = JsonSerializer.Serialize(payload, Json);
+                using var request = new HttpRequestMessage(HttpMethod.Post, path)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json"),
+                };
+                if (idempotencyKey is not null)
+                {
+                    request.Headers.Add("X-Idempotency-Key", idempotencyKey);
+                }
+
+                using var response = await _http.SendAsync(request, ct);
+                return await ReadAsync<T>(response, ct);
+            }
+            catch (Exception e) when (attempt < attempts && IsWorthRetrying(e, ct))
+            {
+                await Task.Delay(TimeSpan.FromSeconds(attempt), ct);
+            }
+            catch (Exception e) when (e is HttpRequestException
+                || (e is TaskCanceledException && !ct.IsCancellationRequested))
+            {
+                throw new OtpApiException(null, "NO_RESPONSE", e.Message);
+            }
+        }
     }
 
-    public class StartMessagingService : IStartMessagingService
+    private static bool IsWorthRetrying(Exception e, CancellationToken ct) => e switch
     {
-        private readonly HttpClient _httpClient;
+        HttpRequestException => true,                         // the connection failed
+        TaskCanceledException => !ct.IsCancellationRequested, // HttpClient.Timeout, not our caller hanging up
+        OtpApiException api => (int?)api.Status >= 500 || api.Code == "IDEMPOTENCY_IN_PROGRESS",
+        _ => false,
+    };
 
-        public StartMessagingService(HttpClient httpClient, IOptions<StartMessagingOptions> options)
+    private static async Task<T> ReadAsync<T>(HttpResponseMessage response, CancellationToken ct)
+        where T : class
+    {
+        var text = await response.Content.ReadAsStringAsync(ct);
+        Envelope<T>? body = null;
+        try
         {
-            _httpClient = httpClient;
-            _httpClient.BaseAddress = new Uri(options.Value.BaseUrl);
-            _httpClient.DefaultRequestHeaders.Add("X-API-Key", options.Value.ApiKey);
+            body = JsonSerializer.Deserialize<Envelope<T>>(text, Json);
+        }
+        catch (JsonException)
+        {
+            // A proxy's HTML error page. Falls through to UNEXPECTED_RESPONSE.
         }
 
-        /// <summary>
-        /// Dispatches an OTP via StartMessaging pre-approved DLT-free route
-        /// </summary>
-        public async Task<SendOtpResponse> SendOtpAsync(string phoneNumber)
+        if (response.IsSuccessStatusCode && body?.Data is { } data)
         {
-            // Generate the code on your server with a CSPRNG
-            var otp = RandomNumberGenerator.GetInt32(100000, 1000000).ToString();
-            var payload = new SendOtpRequest(phoneNumber, new Dictionary<string, string> { ["otp"] = otp });
-            var response = await _httpClient.PostAsJsonAsync("/otp/send", payload);
-
-            if (!response.IsSuccessStatusCode)
-            {
-                var errorPayload = await response.Content.ReadFromJsonAsync<SendOtpResponse>();
-                throw new HttpRequestException(errorPayload?.Message ?? $"Failed to send OTP. HTTP Status: {response.StatusCode}");
-            }
-
-            var result = await response.Content.ReadFromJsonAsync<SendOtpResponse>();
-            return result ?? throw new InvalidOperationException("Empty response received from StartMessaging API.");
+            return data;
         }
 
-        /// <summary>
-        /// Verifies a user-submitted OTP code against the otpRequestId returned by SendOtpAsync
-        /// </summary>
-        public async Task<bool> VerifyOtpAsync(string requestId, string otpCode)
-        {
-            var payload = new VerifyOtpRequest(requestId, otpCode);
-            var response = await _httpClient.PostAsJsonAsync("/otp/verify", payload);
+        int? attemptsLeft = body?.Error?.Details is { ValueKind: JsonValueKind.Object } details
+            && details.TryGetProperty("attemptsLeft", out var left) && left.TryGetInt32(out var n) ? n : null;
 
-            if (!response.IsSuccessStatusCode)
+        throw new OtpApiException(
+            response.StatusCode,
+            body?.Error?.Code ?? "UNEXPECTED_RESPONSE",
+            body?.Error?.Message ?? $"HTTP {(int)response.StatusCode}",
+            attemptsLeft,
+            response.Headers.RetryAfter?.Delta);
+    }
+
+    private sealed record Envelope<T>(bool Success, T? Data, ApiError? Error)
+        where T : class;
+
+    private sealed record ApiError(string Code, string Message, JsonElement? Details);
+}
+```
+
+Three choices in that file are deliberate.
+
+**It serialises to a string.** Our first version used `JsonContent` with the default encoder. In a local run the number went out as `\u002B919876543210`, because System.Text.Json escapes `+`, and the body was streamed with no `Content-Length`. Both are legal, but neither matches the curl in the API reference. The relaxed encoder and a `StringContent` send `{"phoneNumber":"+919876543210"}` with a length. Microsoft allows that encoder when the receiver reads the payload as UTF-8 JSON, and warns never to write its output into an HTML page (Microsoft Learn, read on 24 December 2026).
+
+**Only the send is retried.** A send carries an idempotency key, and the API reference says the same key within 24 hours returns the first response again, with no second SMS and no second charge. The client tries up to 3 times: on a connection failure, a timeout, a 5xx, or `IDEMPOTENCY_IN_PROGRESS`. The worst case is 3 timeouts of 10 seconds plus waits of 1 and 2 seconds, 33 seconds in all. A verify is never repeated, because a retry after a lost success would come back as `OTP_ALREADY_VERIFIED`. Our post on [idempotency keys](/blog/idempotency-keys-otp) covers the conflict cases.
+
+**Two codes are ours.** `NO_RESPONSE` means nothing came back after the last attempt, and `UNEXPECTED_RESPONSE` means the body was not the API's JSON, such as a proxy's HTML error page.
+
+The records read `data.requestId`, the OTP request you verify with. The top-level `requestId` only identifies the HTTP call for support. Step 4 registers the class with `AddHttpClient`, so the factory pools the underlying handlers and recycles them every 2 minutes by default, which avoids socket exhaustion and stale DNS ([Microsoft's IHttpClientFactory guide](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/http-requests?view=aspnetcore-10.0)).
+
+## Step 2: The send endpoint validates, limits and keeps the request id
+
+The send handler checks the number, spends one per-phone permit, sends with one idempotency key per OTP, and stores `data.requestId` in the session instead of handing it to the browser. Save it as `SendOtp.cs`.
+
+```csharp
+using System.Globalization;
+using System.Text.RegularExpressions;
+using System.Threading.RateLimiting;
+
+namespace OtpLogin;
+
+public sealed record SendOtpRequest(string? PhoneNumber, Guid? Attempt);
+
+public static class SendOtp
+{
+    // [0-9], not \d: in .NET \d also matches Devanagari and every other Unicode digit.
+    private static readonly Regex IndianMobile = new(@"^\+91[6-9][0-9]{9}$");
+
+    public static async Task<IResult> Handle(
+        SendOtpRequest body, HttpContext context, OtpClient otp,
+        PartitionedRateLimiter<string> perPhone, ILogger<Program> log, CancellationToken ct)
+    {
+        var phone = body.PhoneNumber?.Trim() ?? "";
+        if (!IndianMobile.IsMatch(phone))
+        {
+            return Reply.Fail(400, "invalid_phone");
+        }
+
+        using var lease = perPhone.AttemptAcquire(phone);
+        if (!lease.IsAcquired)
+        {
+            return Reply.Fail(429, "too_many_requests");
+        }
+
+        // One key per OTP. The client's retries reuse it, and so does a press after a reload.
+        var idempotencyKey = $"{body.Attempt ?? Guid.NewGuid()}:{phone}";
+        try
+        {
+            var sent = await otp.SendAsync(phone, idempotencyKey, ct);
+            context.Session.SetString(Reply.PendingOtp, sent.RequestId);
+            return Results.Ok(new { sent = true, expiresAt = sent.ExpiresAt });
+        }
+        catch (OtpApiException e)
+        {
+            log.LogWarning("OTP send failed: {Status} {Code}", (int?)e.Status, e.Code);
+            if (e.RetryAfter is { } wait)
             {
-                var errorPayload = await response.Content.ReadFromJsonAsync<VerifyOtpResponse>();
-                throw new HttpRequestException(errorPayload?.Message ?? $"Verification failed. HTTP Status: {response.StatusCode}");
+                context.Response.Headers.RetryAfter = Reply.Seconds(wait);
             }
 
-            var result = await response.Content.ReadFromJsonAsync<VerifyOtpResponse>();
-            return result?.Data?.Verified ?? false;
+            return e.Code switch
+            {
+                "VALIDATION_ERROR" => Reply.Fail(400, "invalid_phone"),
+                "RATE_LIMIT_EXCEEDED" => Reply.Fail(429, "too_many_requests"),
+                _ => Reply.Fail(503, "otp_unavailable"), // balance, key, KYC, operator, network: ours to fix
+            };
+        }
+    }
+}
+
+public static class Reply
+{
+    public const string PendingOtp = "otp.requestId"; // the session key both endpoints share
+
+    public static IResult Fail(int status, string error, int? attemptsLeft = null, bool startAgain = false) =>
+        Results.Json(new { error, attemptsLeft, startAgain }, statusCode: status);
+
+    public static string Seconds(TimeSpan wait) =>
+        ((int)Math.Ceiling(wait.TotalSeconds)).ToString(CultureInfo.InvariantCulture);
+}
+```
+
+The browser makes `attempt` with `crypto.randomUUID()`, keeps it in `sessionStorage` until a send works or 5 minutes have passed, then makes a new one. With a key made in the handler, a page reloaded during a slow send texted a second code on the next press, and so did a press after every answer was lost. With `attempt` the API returns the first send again. The number is in the key because the API refuses one key for two numbers.
+
+The body that goes to the API is only `phoneNumber`. Leaving out `variables` makes the platform generate the 6-digit code, and the API never returns it, so there is no code in your process to leak into a log.
+
+The pattern spells out `[0-9]` because in .NET `\d` matches every Unicode decimal digit. When we tried the `\d` version, it accepted a number typed in Devanagari digits.
+
+ASP.NET Core session keeps its data in a server-side cache and gives the browser a cookie holding only a session id (Microsoft Learn, read on 24 December 2026). That one string is your whole OTP storage, and it expires with the session.
+
+The user can fix two things: the number and the wait. Every other failure (`INSUFFICIENT_BALANCE`, `UNAUTHORIZED`, `FORBIDDEN`, `OTP_SEND_FAILED`, `NO_RESPONSE`) is yours, so the handler answers a flat 503 and logs the real code.
+
+## Step 3: The verify endpoint maps each error code to one result
+
+The verify handler sends the session's `requestId` with the typed code, signs the user in on `verified: true`, and converts each `error.code` into a status, a short error and a `startAgain` flag. This table is the contract between the API and your login screen.
+
+| `error.code` from the API | What it means | Our response | `startAgain` |
+|---|---|---|---|
+| `OTP_INVALID` (400) | Wrong code; `error.details.attemptsLeft` tries remain | 400 `wrong_code` with `attemptsLeft` | false |
+| `OTP_ATTEMPTS_EXCEEDED` (400) | All 3 tries were used | 400 `too_many_attempts` | true |
+| `OTP_EXPIRED` (410) | More than 5 minutes since it was sent | 410 `expired` | true |
+| `OTP_ALREADY_VERIFIED` (409) | This code was already used | 409 `already_used` | true |
+| `NOT_FOUND` (404) | No such request on your account | 400 `no_pending_otp` | true |
+| `VALIDATION_ERROR` (400) | Not a UUID, or not 4 to 6 digits | 400 `invalid_code` | false |
+| Anything else | Key, rate limit, network | 503 `otp_unavailable`, logged | false |
+
+When `startAgain` is true the UI goes back to "Send a new code", and the handler has already dropped the dead `requestId`. Save this as `VerifyOtp.cs`.
+
+```csharp
+using System.Security.Claims;
+using System.Text.RegularExpressions;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
+
+namespace OtpLogin;
+
+public sealed record VerifyOtpRequest(string? Code);
+
+public static class VerifyOtp
+{
+    private static readonly Regex SixDigits = new("^[0-9]{6}$");
+
+    // error.code from POST /otp/verify -> our status, our error, and whether the user needs a new OTP.
+    public static (int Status, string Error, bool StartAgain) Map(string code) => code switch
+    {
+        "OTP_INVALID" => (400, "wrong_code", false),
+        "OTP_ATTEMPTS_EXCEEDED" => (400, "too_many_attempts", true),
+        "OTP_EXPIRED" => (410, "expired", true),
+        "OTP_ALREADY_VERIFIED" => (409, "already_used", true),
+        "NOT_FOUND" => (400, "no_pending_otp", true),
+        "VALIDATION_ERROR" => (400, "invalid_code", false),
+        _ => (503, "otp_unavailable", false),
+    };
+
+    public static async Task<IResult> Handle(
+        VerifyOtpRequest body, HttpContext context, OtpClient otp, ILogger<Program> log, CancellationToken ct)
+    {
+        var code = body.Code?.Trim() ?? "";
+        if (!SixDigits.IsMatch(code))
+        {
+            return Reply.Fail(400, "invalid_code");
+        }
+
+        var requestId = context.Session.GetString(Reply.PendingOtp);
+        if (requestId is null)
+        {
+            return Reply.Fail(400, "no_pending_otp", startAgain: true);
+        }
+
+        try
+        {
+            var result = await otp.VerifyAsync(requestId, code, ct);
+            if (!result.Verified)
+            {
+                return Reply.Fail(400, "wrong_code"); // sign in on verified: true and nothing else
+            }
+
+            context.Session.Remove(Reply.PendingOtp);
+
+            // Look up or create your user by result.PhoneNumber here and add its id as a claim.
+            var identity = new ClaimsIdentity(
+                [new Claim(ClaimTypes.MobilePhone, result.PhoneNumber)],
+                CookieAuthenticationDefaults.AuthenticationScheme);
+            await context.SignInAsync(
+                CookieAuthenticationDefaults.AuthenticationScheme, new ClaimsPrincipal(identity));
+            return Results.Ok(new { verified = true, phoneNumber = result.PhoneNumber });
+        }
+        catch (OtpApiException e)
+        {
+            var (status, error, startAgain) = Map(e.Code);
+            if (startAgain)
+            {
+                context.Session.Remove(Reply.PendingOtp);
+            }
+
+            if (status >= 500)
+            {
+                log.LogError("OTP verify failed: {Status} {Code}", (int?)e.Status, e.Code);
+            }
+
+            return Reply.Fail(status, error, e.AttemptsLeft, startAgain);
         }
     }
 }
 ```
 
----
+The phone number in the claim comes from `result.PhoneNumber`, the API's record of where the code went, not from anything the browser posted. `SignInAsync` writes an encrypted authentication cookie; a mobile app that wants a JWT would issue its token on that line instead. `OTP_ALREADY_VERIFIED` never signs anyone in, because this request cannot prove it was this browser that used the code.
 
-## Step 4: Register Services in Program.cs
+.NET 10 helps in one place. Cookie authentication used to redirect an anonymous API call to a login page. From ASP.NET Core 10, minimal API endpoints that read or write JSON get a 401 (Microsoft Learn's breaking-change note, read on 24 December 2026). In our run, `/me` without a cookie returned `401 Unauthorized`.
 
-Configure Dependency Injection in `Program.cs`:
+## Step 4: Program.cs wires it up and rate limits per IP and per phone
+
+`Program.cs` registers the client, the session, cookie authentication and two layers of rate limiting: the built-in middleware per IP address, and the same limiter type per phone number inside the send handler. Replace the template's file with this.
 
 ```csharp
-using StartMessagingOtp.Services;
+using System.Security.Claims;
+using System.Text.Json.Serialization;
+using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.Authentication.Cookies;
+using OtpLogin;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Bind StartMessaging options from appsettings.json
-builder.Services.Configure<StartMessagingOptions>(
-    builder.Configuration.GetSection("StartMessaging"));
+// The key comes from user secrets or the environment, and the app refuses to start without it.
+builder.Services.AddOptions<StartMessagingOptions>()
+    .BindConfiguration("StartMessaging")
+    .ValidateDataAnnotations()
+    .ValidateOnStart();
 
-// Register Typed HttpClient for StartMessagingService
-builder.Services.AddHttpClient<IStartMessagingService, StartMessagingService>();
+builder.Services.AddHttpClient<OtpClient>();
 
-builder.Services.AddControllers();
-builder.Services.AddEndpointsApiExplorer();
-builder.Services.AddSwaggerGen();
+// The session keeps the pending requestId on the server. The auth cookie is the login.
+builder.Services.AddDistributedMemoryCache();
+builder.Services.AddSession(options =>
+{
+    options.IdleTimeout = TimeSpan.FromMinutes(10);
+    options.Cookie.HttpOnly = true;
+    options.Cookie.IsEssential = true;
+});
+builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme).AddCookie();
+builder.Services.AddAuthorization();
+builder.Services.ConfigureHttpJsonOptions(options =>
+    options.SerializerOptions.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull);
+
+// Per IP, in the middleware: it runs before the handler and sees only the connection.
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.OnRejected = (rejected, _) =>
+    {
+        if (rejected.Lease.TryGetMetadata(MetadataName.RetryAfter, out var wait))
+        {
+            rejected.HttpContext.Response.Headers.RetryAfter = Reply.Seconds(wait);
+        }
+
+        return ValueTask.CompletedTask;
+    };
+    options.AddPolicy("otp-send", context => RateLimitPartition.GetFixedWindowLimiter(
+        ClientIp(context),
+        _ => new FixedWindowRateLimiterOptions { PermitLimit = 5, Window = TimeSpan.FromMinutes(10) }));
+    options.AddPolicy("otp-verify", context => RateLimitPartition.GetFixedWindowLimiter(
+        ClientIp(context),
+        _ => new FixedWindowRateLimiterOptions { PermitLimit = 20, Window = TimeSpan.FromMinutes(10) }));
+});
+
+// Per phone, in the handler: the number is in the JSON body, which the middleware cannot read.
+builder.Services.AddSingleton(PartitionedRateLimiter.Create<string, string>(phone =>
+    RateLimitPartition.GetFixedWindowLimiter(
+        phone,
+        _ => new FixedWindowRateLimiterOptions { PermitLimit = 3, Window = TimeSpan.FromMinutes(5) })));
 
 var app = builder.Build();
 
-if (app.Environment.IsDevelopment())
-{
-    app.UseSwagger();
-    app.UseSwaggerUI();
-}
-
+app.UseRateLimiter();
+app.UseSession();
+app.UseAuthentication();
 app.UseAuthorization();
-app.MapControllers();
+
+app.MapPost("/auth/otp/send", SendOtp.Handle).RequireRateLimiting("otp-send");
+app.MapPost("/auth/otp/verify", VerifyOtp.Handle).RequireRateLimiting("otp-verify");
+app.MapGet("/me", (ClaimsPrincipal user) => new { phoneNumber = user.FindFirstValue(ClaimTypes.MobilePhone) })
+    .RequireAuthorization();
 
 app.Run();
+
+static string ClientIp(HttpContext context) => context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
 ```
 
----
+The split is forced by where the data is. A middleware policy picks its partition from `HttpContext` before the endpoint has bound the JSON body, so it can see the IP address but not the phone number. The per-phone limiter is a `PartitionedRateLimiter<string>` from the same library, registered as a singleton and asked directly by the handler in step 2.
 
-## Step 5: Create ASP.NET Core API Controller
+| Limit | Enforced by | Value | When it trips |
+|---|---|---|---|
+| Sends per IP | Middleware policy `otp-send` | 5 in 10 minutes | 429 with `Retry-After` |
+| Verifies per IP | Middleware policy `otp-verify` | 20 in 10 minutes | 429 with `Retry-After` |
+| Sends per phone | The send handler | 3 in 5 minutes | 429 `too_many_requests` |
+| OTPs to one number | The API | 3 in 5 minutes | `400 RATE_LIMIT_EXCEEDED` |
+| Requests per endpoint | The API | 200 in 10 seconds | `429` with `Retry-After` |
 
-Create `AuthController.cs` exposing clean REST endpoints:
+The first three values are starting points. Mobile carriers commonly put many subscribers behind one public address, so keep the IP limit loose and let the per-phone limit do the fine work. Both per-phone limits count by number alone, so a stranger's three sends to a number make its owner wait up to 5 minutes; if you see that, ask for a CAPTCHA before the send. Our guide to [rate limiting OTP requests](/blog/otp-rate-limiting-guide) covers the trade-offs.
+
+Three details from [Microsoft's rate limiting documentation](https://learn.microsoft.com/en-us/aspnet/core/performance/rate-limit?view=aspnetcore-10.0) and from running this code:
+
+1. The middleware rejects with 503 unless you set `RejectionStatusCode`.
+2. Every distinct partition key gets its own cached limiter, so partition only on validated values. Here the phone has passed the pattern, and the IP policy has already capped the caller at 5 sends per window.
+3. On .NET 10 the fixed window limiter reports the whole window as its retry time: our sixth send came back with `Retry-After: 600`. Treat it as an upper bound. A note shown only in the article's ASP.NET Core 11.0 view (switch the version selector) says that from .NET 11 the value follows the next window boundary.
+
+`ValidateOnStart` makes the app refuse to start without a key, instead of failing on the first login.
+
+## Step 5: Test it with a stubbed handler, then check with curl
+
+Replace the client's primary `HttpMessageHandler` with a stub and the whole flow runs inside `dotnet test` with no network call, so CI cannot send an SMS or spend balance. Create the test project next to the app.
+
+```bash
+cd ..
+dotnet new xunit -n OtpLogin.Tests
+cd OtpLogin.Tests
+dotnet add package Microsoft.AspNetCore.Mvc.Testing --version "10.0.*"
+dotnet add reference ../OtpLogin/OtpLogin.csproj
+```
+
+Delete the template's `UnitTest1.cs` and save this as `OtpFlowTests.cs`.
 
 ```csharp
-using Microsoft.AspNetCore.Mvc;
-using StartMessagingOtp.Services;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
 
-namespace StartMessagingOtp.Controllers
+namespace OtpLogin.Tests;
+
+public sealed class StubHandler : HttpMessageHandler
 {
-    [ApiController]
-    [Route("api/[controller]")]
-    public class AuthController : ControllerBase
+    private readonly Queue<Func<HttpResponseMessage>> _replies = new();
+
+    public List<(string Path, string? IdempotencyKey, string Body)> Calls { get; } = [];
+
+    public void Reply(HttpStatusCode status, string json) => _replies.Enqueue(() =>
+        new HttpResponseMessage(status) { Content = new StringContent(json, Encoding.UTF8, "application/json") });
+
+    public void Throw(Exception e) => _replies.Enqueue(() => throw e);
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
-        private readonly IStartMessagingService _smsService;
-        private readonly ILogger<AuthController> _logger;
+        var body = request.Content is null ? "" : await request.Content.ReadAsStringAsync(ct);
+        request.Headers.TryGetValues("X-Idempotency-Key", out var keys);
+        Calls.Add((request.RequestUri!.AbsolutePath, keys?.Single(), body));
+        return _replies.Dequeue()(); // nothing queued means an unplanned call, and the test fails
+    }
+}
 
-        public AuthController(IStartMessagingService smsService, ILogger<AuthController> logger)
+public sealed class OtpFlowTests : IDisposable
+{
+    // Copied from the API reference: the 201 from /otp/send and the 200 from /otp/verify.
+    private const string Sent = """
         {
-            _smsService = smsService;
-            _logger = logger;
+          "success": true,
+          "statusCode": 201,
+          "requestId": "req_fe3d7ab51f4a40be",
+          "timestamp": "2026-12-22T10:56:59.898Z",
+          "data": {
+            "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+            "expiresAt": "2026-12-22T11:01:59.894Z",
+            "attemptsLeft": 3,
+            "messageId": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+            "status": "sent",
+            "phoneNumber": "+919876543210",
+            "createdAt": "2026-12-22T10:56:59.894Z"
+          }
         }
+        """;
 
-        /// <summary>
-        /// POST: api/auth/send-otp
-        /// </summary>
-        [HttpPost("send-otp")]
-        public async Task<IActionResult> SendOtp([FromBody] SendOtpDto dto)
+    private const string Verified = """
         {
-            if (string.IsNullOrWhiteSpace(dto.PhoneNumber))
-            {
-                return BadRequest(new { error = "Phone number is required." });
-            }
-
-            try
-            {
-                var response = await _smsService.SendOtpAsync(dto.PhoneNumber);
-                return Ok(new
-                {
-                    success = true,
-                    // Pass otpRequestId back to the client; it is sent to /otp/verify as requestId
-                    requestId = response.Data.OtpRequestId,
-                    message = "OTP sent successfully."
-                });
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Error sending OTP to {PhoneNumber}", dto.PhoneNumber);
-                return StatusCode(500, new { error = ex.Message });
-            }
+          "success": true,
+          "statusCode": 200,
+          "requestId": "req_2f0f6b0c1d2e4a55",
+          "timestamp": "2026-12-22T10:58:31.204Z",
+          "data": {
+            "verified": true,
+            "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+            "phoneNumber": "+919876543210",
+            "verifiedAt": "2026-12-22T10:58:31.201Z"
+          }
         }
+        """;
 
-        /// <summary>
-        /// POST: api/auth/verify-otp
-        /// </summary>
-        [HttpPost("verify-otp")]
-        public async Task<IActionResult> VerifyOtp([FromBody] VerifyOtpDto dto)
+    private readonly StubHandler _api = new();
+    private readonly WebApplicationFactory<Program> _factory;
+    private readonly HttpClient _browser;
+
+    public OtpFlowTests()
+    {
+        _factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host =>
         {
-            if (string.IsNullOrWhiteSpace(dto.RequestId) || string.IsNullOrWhiteSpace(dto.OtpCode))
-            {
-                return BadRequest(new { error = "RequestId and OtpCode are required." });
-            }
-
-            try
-            {
-                var isVerified = await _smsService.VerifyOtpAsync(dto.RequestId, dto.OtpCode);
-                if (isVerified)
-                {
-                    return Ok(new { success = true, verified = true, message = "Authentication successful." });
-                }
-
-                return BadRequest(new { success = false, verified = false, error = "Invalid or expired OTP." });
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Error verifying OTP for RequestId {RequestId}", dto.RequestId);
-                return StatusCode(400, new { error = ex.Message });
-            }
-        }
+            host.UseSetting("StartMessaging:ApiKey", "test-key");
+            host.ConfigureTestServices(services =>
+                services.AddHttpClient<OtpClient>().ConfigurePrimaryHttpMessageHandler(() => _api));
+        });
+        _browser = _factory.CreateClient(); // keeps cookies between calls, like a browser
     }
 
-    public record SendOtpDto(string PhoneNumber);
-    public record VerifyOtpDto(string RequestId, string OtpCode);
+    public void Dispose() => _factory.Dispose();
+
+    // The documented error shape. The message text is a placeholder: the code never reads it.
+    private static string Error(int status, string code) => JsonSerializer.Serialize(new
+    {
+        success = false,
+        statusCode = status,
+        error = new { code, message = "stub", details = code == "OTP_INVALID" ? new { attemptsLeft = 2 } : null },
+    });
+
+    private Task<HttpResponseMessage> Send(Guid? attempt = null) =>
+        _browser.PostAsJsonAsync("/auth/otp/send", new { phoneNumber = "+919876543210", attempt });
+
+    private Task<HttpResponseMessage> Verify(string code) =>
+        _browser.PostAsJsonAsync("/auth/otp/verify", new { code });
+
+    [Fact]
+    public async Task Send_then_verify_signs_the_user_in()
+    {
+        _api.Reply(HttpStatusCode.Created, Sent);
+        _api.Reply(HttpStatusCode.OK, Verified);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await _browser.GetAsync("/me")).StatusCode);
+
+        Assert.Equal(HttpStatusCode.OK, (await Send()).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await Verify("482913")).StatusCode);
+
+        Assert.Equal("/otp/send", _api.Calls[0].Path);
+        Assert.Equal("""{"phoneNumber":"+919876543210"}""", _api.Calls[0].Body);
+        Assert.EndsWith(":+919876543210", _api.Calls[0].IdempotencyKey);
+        Assert.Equal("/otp/verify", _api.Calls[1].Path);
+        Assert.Equal(
+            """{"requestId":"98ed10e6-4314-4802-b64a-c63d06db6bef","otpCode":"482913"}""", _api.Calls[1].Body);
+
+        var me = await _browser.GetFromJsonAsync<JsonElement>("/me");
+        Assert.Equal("+919876543210", me.GetProperty("phoneNumber").GetString());
+    }
+
+    [Theory]
+    [InlineData(400, "OTP_INVALID", 400, "wrong_code", false)]
+    [InlineData(400, "OTP_ATTEMPTS_EXCEEDED", 400, "too_many_attempts", true)]
+    [InlineData(410, "OTP_EXPIRED", 410, "expired", true)]
+    [InlineData(409, "OTP_ALREADY_VERIFIED", 409, "already_used", true)]
+    public async Task A_verify_error_code_becomes_one_result(
+        int apiStatus, string apiCode, int ourStatus, string ourError, bool startAgain)
+    {
+        _api.Reply(HttpStatusCode.Created, Sent);
+        _api.Reply((HttpStatusCode)apiStatus, Error(apiStatus, apiCode));
+        await Send();
+
+        var response = await Verify("000000");
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+
+        Assert.Equal(ourStatus, (int)response.StatusCode);
+        Assert.Equal(ourError, body.GetProperty("error").GetString());
+        Assert.Equal(startAgain, body.GetProperty("startAgain").GetBoolean());
+        var hasAttemptsLeft = body.TryGetProperty("attemptsLeft", out var left) && left.GetInt32() == 2;
+        Assert.Equal(apiCode == "OTP_INVALID", hasAttemptsLeft);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await _browser.GetAsync("/me")).StatusCode);
+    }
+
+    [Fact]
+    public async Task A_timeout_is_retried_with_the_same_idempotency_key()
+    {
+        _api.Throw(new TaskCanceledException("simulated timeout"));
+        _api.Reply(HttpStatusCode.Created, Sent);
+
+        Assert.Equal(HttpStatusCode.OK, (await Send()).StatusCode);
+
+        Assert.Equal(2, _api.Calls.Count);
+        Assert.Equal(_api.Calls[0].IdempotencyKey, _api.Calls[1].IdempotencyKey);
+    }
+
+    [Fact]
+    public async Task A_second_press_with_the_same_attempt_repeats_the_same_send()
+    {
+        var attempt = Guid.NewGuid();
+        _api.Reply(HttpStatusCode.BadRequest, Error(400, "OTP_SEND_FAILED"));
+        _api.Reply(HttpStatusCode.Created, Sent);
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await Send(attempt)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await Send(attempt)).StatusCode);
+
+        Assert.Equal(_api.Calls[0].IdempotencyKey, _api.Calls[1].IdempotencyKey);
+    }
+
+    [Fact]
+    public async Task The_fourth_send_to_one_number_never_reaches_the_api()
+    {
+        for (var i = 0; i < 3; i++)
+        {
+            _api.Reply(HttpStatusCode.Created, Sent);
+            Assert.Equal(HttpStatusCode.OK, (await Send()).StatusCode);
+        }
+
+        Assert.Equal(HttpStatusCode.TooManyRequests, (await Send()).StatusCode);
+        Assert.Equal(3, _api.Calls.Count);
+    }
 }
 ```
 
----
+`ConfigurePrimaryHttpMessageHandler` swaps only the socket: the headers, the JSON, the retry loop and both handlers are the real code. The stub answers from a queue, so an unplanned call throws and fails the test instead of reaching the network. The two success bodies are copied from the [SMS OTP API reference](/docs/sms/send-sms), and the error bodies follow its documented shape with a placeholder message. On .NET 10 the test project sees `Program` without the old `public partial class Program` line.
+
+```text
+$ dotnet test
+Passed!  - Failed:     0, Passed:     8, Skipped:     0, Total:     8, Duration: 2 s - OtpLogin.Tests.dll (net10.0)
+```
+
+That was our run on 25 December 2026: one flow test, four error-code rows, the timeout retry with the same key, a second press that repeats the same send, and the fourth send stopped before the API.
+
+### Run it and check with curl
+
+Start the app on a fixed port, then walk the flow from a second terminal with a cookie jar.
+
+```bash
+cd ../OtpLogin
+dotnet run --urls http://localhost:5080
+```
+
+```bash
+curl -i http://localhost:5080/me
+# HTTP/1.1 401 Unauthorized
+
+curl -c otp.cookies -b otp.cookies -X POST http://localhost:5080/auth/otp/send \
+  -H "Content-Type: application/json" -d '{"phoneNumber":"+919876543210"}'
+# {"sent":true,"expiresAt":"2026-12-22T11:01:59.894+00:00"}
+
+curl -c otp.cookies -b otp.cookies -X POST http://localhost:5080/auth/otp/verify \
+  -H "Content-Type: application/json" -d '{"code":"111111"}'
+# {"error":"wrong_code","attemptsLeft":2,"startAgain":false}
+
+curl -c otp.cookies -b otp.cookies -X POST http://localhost:5080/auth/otp/verify \
+  -H "Content-Type: application/json" -d '{"code":"482913"}'
+# {"verified":true,"phoneNumber":"+919876543210"}
+
+curl -b otp.cookies http://localhost:5080/me
+# {"phoneNumber":"+919876543210"}
+```
+
+The commented responses are what our endpoints returned with `StartMessaging__BaseUrl` pointed at a local stub serving the API reference's sample JSON. Against a fuller local stand-in we also reloaded during a slow send, pressed again after every answer was lost, and sent twice at once: one SMS each time. We did not run this build against the live API. With your real key, use your own number and the code from the SMS, and expect `expiresAt` five minutes after your call.
+
+## Problems you will hit, and what changes in production
+
+Most first-run failures are configuration, and each has a recognisable symptom. The third row comes from the API reference; we hit the others while building this.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| The app exits at startup with `OptionsValidationException`: `The ApiKey field is required.` | No `StartMessaging:ApiKey` in configuration. User secrets load only when the environment is Development | Set the user secret locally and the environment variable in production |
+| `error: NU1202: Package Microsoft.AspNetCore.Mvc.Testing 11.0.1 is not compatible with net10.0` | `dotnet add package` with no version picks the newest release, which targets .NET 11 | Add `--version "10.0.*"` |
+| Send answers 503 `otp_unavailable` | The log names the code: `FORBIDDEN` (KYC or mobile verification not finished), `INSUFFICIENT_BALANCE` (wallet below one OTP) or `UNAUTHORIZED` (wrong key, or server IP outside the key's allow list) | Finish KYC, top up, or fix the key |
+| Verify answers `no_pending_otp` right after a good send | The session cookie did not come back: curl without `-c` and `-b`, or a cross-origin `fetch` without credentials | Send the cookie |
+| The fourth "Resend" in 5 minutes is refused | 3 OTPs per number in 5 minutes, ours and the API's | Add a resend timer of 30 to 60 seconds, as the API reference advises |
+
+### Going to production
+
+The code above runs on one machine. A real deployment changes five things.
+
+1. **Shared session and keys.** Swap `AddDistributedMemoryCache` for a Redis or SQL distributed cache and share the Data Protection key ring, so any instance can read both cookies and find the pending `requestId`.
+2. **Shared rate limits.** The middleware counts in memory per instance, so three instances allow three times the limit. Enforce the IP limit at your gateway; the API's 3 in 5 minutes per number is the backstop.
+3. **Real client IP.** Behind nginx or a load balancer the remote address is the proxy's, and every user lands in one partition. Run Forwarded Headers Middleware first and list your proxy in `KnownProxies`.
+4. **HTTPS only.** Set `Cookie.SecurePolicy` to `CookieSecurePolicy.Always` on both cookies.
+5. **Delivery and balance.** `sent` means the SMS was handed to the operator. Poll `GET /messages/:id` for `delivered` or `failed`, since the SMS API has no delivery webhooks, and watch `otpsRemaining` from `GET /wallet/balance`.
 
 ## Frequently Asked Questions
 
-**Q: How do I handle HttpClient socket exhaustion in .NET 8 when sending high-volume SMS OTPs?**
+**Q: How do I send an OTP in C# without an SDK?**
 
-A: Avoid instantiating `new HttpClient()` inside controller methods. Use ASP.NET Core’s built-in `IHttpClientFactory` paired with a Typed Client (e.g., `builder.Services.AddHttpClient<IStartMessagingService, StartMessagingService>()`). This manages underlying `HttpMessageHandler` lifetimes automatically, recycling sockets while avoiding DNS refresh issues.
+A: Post JSON to `https://api.startmessaging.com/otp/send` with an `X-API-Key` header and a `phoneNumber` in `+91` format, using `HttpClient`. Leave out `variables` and the platform generates a 6-digit code. Send `data.requestId` and the user's code to `POST /otp/verify` to check it.
 
-**Q: Do I need DLT registration to send OTPs from C# in India?**
+**Q: Do I need ASP.NET Core Identity for OTP login?**
 
-A: Not when using StartMessaging. StartMessaging routes messages through pre-approved enterprise DLT headers, allowing your C# application to send OTPs immediately at ₹0.25/OTP without registering a Principal Entity ID (PE-ID) or submitting DLT content templates.
+A: No. Identity's two-factor flow adds a second step to password accounts, and Microsoft's SMS two-factor tutorial is archived under previous versions for ASP.NET Core 1.x (read on 24 December 2026). For phone-number login, cookie authentication and one `SignInAsync` call after a successful verify are enough.
 
-**Q: What error codes does the StartMessaging API return during HTTP failures?**
+**Q: Do I need a database table for OTP codes in .NET?**
 
-A: The StartMessaging API returns standard HTTP status codes: `400 Bad Request` for invalid E.164 phone formatting, `401 Unauthorized` for missing/invalid `X-API-Key` headers, `429 Too Many Requests` when rate limits are breached, and `402 Payment Required` when wallet balance is exhausted.
+A: Not with this API. The platform generates the code, keeps it for 5 minutes, counts the 3 tries and refuses a second use. Your app holds only the `requestId`, which the session does here.
+
+**Q: Do I need DLT registration to send OTP SMS from C# in India?**
+
+A: Not your own. Every OTP goes out as one approved message, `Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.`, and you cannot change the text or the sender name. A one-time KYC is required, and the price is ₹0.25 per delivered OTP.
 
 ---
 
-After integrating `StartMessagingService` into his ASP.NET Core microservice cluster, Rahul launched phone verification for his logistics SaaS platform. His C# application achieved sub-3-second OTP delivery at ₹0.25/OTP, while `IHttpClientFactory` handled socket pooling cleanly during peak traffic spikes.
-
-Ready to add high-speed OTP verification to your .NET app? [Sign up for StartMessaging](https://app.startmessaging.com/register) to send DLT-free OTPs at ₹0.25/OTP, or explore our [SMS API documentation](/docs/sms/getting-started) to test your C# integration in under 5 minutes.
+Next, connect the two endpoints to your login screen and add the resend timer. The same flow is written up for [Node.js](/blog/send-otp-nodejs), [Java and Spring Boot](/blog/send-otp-java-spring-boot), [Go](/blog/send-otp-go-golang) and [Rust with Axum](/blog/send-otp-any-framework#rust-with-axum), and you can [create a StartMessaging account](https://app.startmessaging.com/register) to get a key.

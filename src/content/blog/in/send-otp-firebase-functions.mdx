@@ -1,113 +1,523 @@
 ---
-title: "How to Send OTP with Firebase Functions (2026)"
-description: "Firebase Functions OTP tutorial using StartMessaging. Callable functions, Firestore for rate-limit, Firebase Auth custom-token issuance after OTP verification."
+title: "How to Send OTP with Firebase Functions (2nd Gen, TypeScript)"
+description: "Send OTP with Firebase Functions: two 2nd gen callables in TypeScript hold the API key as a secret, send and verify the SMS code, and return a custom token."
 publishedAt: "2026-05-11"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
+  - "send otp with firebase functions"
   - "send otp firebase functions"
+  - "cloud functions 2nd gen otp"
   - "firebase otp india"
   - "firebase phone auth alternative"
   - "firebase callable otp"
+  - "firebase functions sms otp typescript"
+  - "firebase custom token otp login"
 relatedSlugs:
   - "firebase-auth-vs-custom-otp"
-  - "send-otp-google-cloud-run"
+  - "send-otp-any-framework"
   - "send-otp-nodejs"
   - "send-otp-react-native-expo"
 featured: false
+summary: "Two 2nd gen Cloud Functions do the job. sendOtp calls the OTP API with a key from Secret Manager and an idempotency key, and stores the request id in Firestore. verifyOtp checks the code against that stored record, never a number from the app, and can return a Firebase custom token. App Check and two Firestore counters guard the send."
 ---
 
+To send OTP with Firebase Functions, deploy two 2nd gen callables written in TypeScript: `sendOtp` asks an OTP API for a 6-digit code using a key held in Secret Manager, and `verifyOtp` checks it against a request id stored in Firestore. Our estimate for the build is about an hour, and each delivered OTP costs ₹0.25.
 
-Firebase is convenient for app backends, but Firebase Phone Auth is
-        not always the right pick for India. This tutorial replaces it with
-        custom OTP via StartMessaging while keeping Firebase Auth for
-        session management.
+This is for a team already on Firebase that wants the SMS step on a domestic [OTP API](/otp-api) without running a server. Whether to leave Firebase phone auth at all is a separate question, answered in [Firebase Auth vs custom OTP](/blog/firebase-auth-vs-custom-otp).
 
+You need:
 
-## Why Not Firebase Phone Auth?
+- Node.js 22 or newer and the Firebase CLI (16.0.1 here)
+- A Firebase project on the Blaze plan, with a Firestore database
+- A StartMessaging account with KYC approved (usually 1 to 2 business days), wallet balance and an API key
+- A phone with an Indian SIM to receive the SMS
 
-See our deep dive on 
-        [Firebase Auth vs custom OTP](/blog/firebase-auth-vs-custom-otp)
-        .
+## Set up the functions folder, Firestore and the secret
 
+Setup is a functions folder in TypeScript, a Firestore database for two small collections, and one command that puts the API key into Google's Secret Manager. Create the database first in the Firebase console; Mumbai is `asia-south1`, the region the functions below run in. Then run these from your project root.
 
-## Setup
-      
 ```bash
-firebase init functions
-cd functions
-npm install firebase-admin firebase-functions
+firebase init functions      # choose TypeScript, and no to ESLint
+firebase init emulators      # choose Functions, Authentication and Firestore
+firebase functions:secrets:set STARTMESSAGING_API_KEY
+echo "STARTMESSAGING_API_KEY=sm_live_your_api_key_here" > functions/.secret.local
 ```
 
+Say no to ESLint: the template's style rules reject this file's formatting. The third command stores the key for deployed functions. The fourth gives the emulator its own copy; Firebase's page on [configuring your environment](https://firebase.google.com/docs/functions/config-env) describes `.secret.local`, and the CLI template's `.gitignore` already excludes `*.local`. The key never goes into an app, a `.env` file in git or a function's source.
 
-## Callable Functions
-      
+| Part | Version used here |
+|---|---|
+| Node.js runtime for the functions | 24, which Firebase CLI 16.0.1 writes as `engines.node` in `functions/package.json`; its runtime list also has 22 as generally available |
+| `firebase-functions` | 7.4.1 |
+| `firebase-admin` | 13.10.0, which the CLI template's `^13.6.0` installs; 14.7.0 also compiles |
+| TypeScript | 6.0.3, the template's `^6.0.0`; 7.1.2 also compiles |
+| `firebase` (web client in step 4) | 13.5.1 |
+
+Versions were read from npm on 24 and 25 December 2026, and the runtime from the CLI's own source on 25 December. Firebase's get-started page says deploying functions needs the Blaze plan, and its locations page lists Mumbai as 2nd gen only, which is what these functions are.
+
+**How this code was checked.** The five TypeScript blocks in steps 1 to 4, joined in the order shown, were compiled with `tsc` under the CLI template's `tsconfig.json` (strict mode) against the versions in the table. Both handlers were then run on a laptop through the callable's `run()` method, with in-memory stand-ins for Firestore, Firebase Admin Auth and `fetch`: 16 checks covering validation, the headers and body of both API calls, error mapping, the stored session, both counters and both sign-in outcomes. That run used Node.js 26, not the 24 runtime. The hour in the opening is our estimate, not a timed build. Nothing was deployed, nothing ran on the Firebase emulators, and no request went to the live API or to Firebase, so App Check enforcement, real Firestore and the real `X-Forwarded-For` header were not exercised. The shell commands were not run. The web snippet in step 4 passed `node --check`, and a typed copy of it compiled against `firebase` 13.5.1.
+
+## Step 1: sendOtp sends a platform-generated code and keeps the request id
+
+`sendOtp` validates the number, asks the API to generate and send a code, and writes the API's request id to Firestore, so the app only ever holds an opaque session id. Start `functions/src/index.ts` with the shared half: imports, the secret, the types and one helper that makes both API calls.
+
 ```typescript
 // functions/src/index.ts
-import { initializeApp } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
-import { onCall, HttpsError } from 'firebase-functions/v2/https';
-import { defineSecret } from 'firebase-functions/params';
-import { randomUUID, randomInt } from 'node:crypto';
+import { createHash, randomUUID } from "node:crypto";
+import { initializeApp } from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
+import { getFirestore, Timestamp } from "firebase-admin/firestore";
+import { setGlobalOptions } from "firebase-functions";
+import { HttpsError, onCall } from "firebase-functions/https";
+import type { CallableRequest, FunctionsErrorCode } from "firebase-functions/https";
+import * as logger from "firebase-functions/logger";
+import { defineSecret } from "firebase-functions/params";
 
 initializeApp();
-const SM_KEY = defineSecret('SM_API_KEY');
+const db = getFirestore();
 
-export const sendOtp = onCall({ secrets: [SM_KEY] }, async (req) => {
-  const { phoneNumber } = req.data;
-  const r = await fetch('https://api.startmessaging.com/otp/send', {
-    method: 'POST',
-    headers: { 'X-API-Key': SM_KEY.value(), 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      phoneNumber,
-      // The function generates the code; StartMessaging delivers it
-      variables: { otp: String(randomInt(100000, 1000000)) },
-      idempotencyKey: randomUUID(),
-    }),
-  });
-  if (!r.ok) throw new HttpsError('unavailable', 'OTP send failed');
-  const { data } = await r.json(); // { otpRequestId, messageId, status }
-  return { requestId: data.otpRequestId };
-});
+// Mumbai. maxInstances caps how far a flood of calls can scale the functions.
+setGlobalOptions({ region: "asia-south1", maxInstances: 5 });
 
-export const verifyOtp = onCall({ secrets: [SM_KEY] }, async (req) => {
-  const { requestId, otpCode, phoneNumber } = req.data;
-  const r = await fetch('https://api.startmessaging.com/otp/verify', {
-    method: 'POST',
-    headers: { 'X-API-Key': SM_KEY.value(), 'Content-Type': 'application/json' },
-    body: JSON.stringify({ requestId, otpCode }),
-  });
-  if (!r.ok) throw new HttpsError('unauthenticated', 'invalid OTP');
+// Bound to the two functions below; read with .value() inside a handler only.
+const smsApiKey = defineSecret("STARTMESSAGING_API_KEY");
 
-  // mint Firebase Auth custom token
-  const uid = \`phone:\${phoneNumber}\`;
-  const token = await getAuth().createCustomToken(uid, { phoneNumber });
-  return { token };
+// On everywhere except the local emulator, which sets FUNCTIONS_EMULATOR.
+const enforceAppCheck = process.env.FUNCTIONS_EMULATOR !== "true";
+
+const API_BASE = "https://api.startmessaging.com";
+const RESEND_AFTER_SECONDS = 30;
+const IP_SENDS_PER_HOUR = 20;
+const NUMBER_SENDS_PER_HOUR = 5;
+const HOUR_MS = 60 * 60 * 1000;
+
+const INDIAN_MOBILE = /^\+91[6-9]\d{9}$/;
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const ATTEMPT_ID = /^[0-9a-f-]{32,36}$/i; // a UUID, with or without hyphens
+const OTP_CODE = /^\d{6}$/;
+
+// One document per OTP that was sent. The app is given the document id only.
+interface OtpSession {
+  requestId: string; // data.requestId from /otp/send. It never leaves the server.
+  phoneNumber: string; // the number the code went to
+  uid: string | null; // the signed-in caller, if there was one
+  expireAt: Timestamp; // when the code dies; also the Firestore TTL field
+}
+
+interface ApiReply<T> {
+  data?: T;
+  error?: { code: string; message: string; details?: { attemptsLeft?: number } };
+}
+interface SendData {
+  requestId: string;
+  expiresAt: string;
+  messageId: string;
+}
+interface VerifyData {
+  verified: boolean;
+  phoneNumber: string;
+}
+
+// API error code -> what the app is told. A code that is not listed here is
+// ours to fix (bad key, KYC pending, empty wallet): it is logged, not shown.
+const USER_ERRORS: Record<string, [FunctionsErrorCode, string]> = {
+  RATE_LIMIT_EXCEEDED: ["resource-exhausted", "Too many codes requested. Try again in a few minutes."],
+  TOO_MANY_REQUESTS: ["unavailable", "Busy right now. Try again in a few seconds."],
+  OTP_SEND_FAILED: ["unavailable", "The SMS could not be sent. Try again."],
+  IDEMPOTENCY_IN_PROGRESS: ["unavailable", "Still sending. Try again in a few seconds."],
+  OTP_INVALID: ["invalid-argument", "That code is not right."],
+  OTP_ATTEMPTS_EXCEEDED: ["failed-precondition", "Too many wrong tries. Request a new code."],
+  OTP_EXPIRED: ["failed-precondition", "That code has expired. Request a new one."],
+  OTP_ALREADY_VERIFIED: ["failed-precondition", "That code was already used. Request a new one."],
+  NOT_FOUND: ["failed-precondition", "Request a new code."],
+};
+
+// After any of these the code is dead, so its session is deleted.
+const DEAD_CODE = new Set(["OTP_ATTEMPTS_EXCEEDED", "OTP_EXPIRED", "OTP_ALREADY_VERIFIED", "NOT_FOUND"]);
+
+// Every error this file throws carries a reason, so the app can tell our
+// messages (safe to show) from a crash (show a fallback).
+function fail(code: FunctionsErrorCode, message: string, reason: string, extra: object = {}): never {
+  throw new HttpsError(code, message, { reason, ...extra });
+}
+
+function reasonOf(err: unknown): string {
+  if (!(err instanceof HttpsError)) return "";
+  return (err.details as { reason?: string } | undefined)?.reason ?? "";
+}
+
+async function callApi<T>(path: string, body: object, idempotencyKey?: string): Promise<T> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "X-API-Key": smsApiKey.value(),
+  };
+  if (idempotencyKey) headers["X-Idempotency-Key"] = idempotencyKey;
+
+  // Only a request with an idempotency key is safe to repeat after a timeout.
+  const tries = idempotencyKey ? 2 : 1;
+  let response: Response | undefined;
+  for (let i = 1; i <= tries && !response; i++) {
+    try {
+      response = await fetch(API_BASE + path, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(10_000),
+      });
+    } catch (err) {
+      logger.warn("OTP API did not answer", { path, try: i, err: String(err) });
+    }
+  }
+  if (!response) return fail("unavailable", "Could not reach the SMS service. Try again.", "UNREACHABLE");
+
+  const reply = (await response.json().catch(() => ({}))) as ApiReply<T>;
+  if (response.ok && reply.data) return reply.data;
+
+  const attemptsLeft = reply.error?.details?.attemptsLeft ?? null;
+  let apiCode = reply.error?.code ?? "HTTP_" + response.status;
+  // 429 is the request-rate limit; the same code with 400 is the per-number one.
+  if (response.status === 429) apiCode = "TOO_MANY_REQUESTS";
+  // A wrong code with no tries left is as dead as OTP_ATTEMPTS_EXCEEDED.
+  if (apiCode === "OTP_INVALID" && attemptsLeft === 0) apiCode = "OTP_ATTEMPTS_EXCEEDED";
+  const known = USER_ERRORS[apiCode];
+  if (!known || response.status === 429) {
+    logger.error("OTP API refused the request", {
+      path,
+      status: response.status,
+      apiCode,
+      apiMessage: reply.error?.message,
+    });
+  }
+  if (!known) return fail("internal", "Something went wrong on our side. Try again later.", "INTERNAL");
+  return fail(known[0], known[1], apiCode, { attemptsLeft });
+}
+```
+
+Below it goes the first function.
+
+```typescript
+export const sendOtp = onCall({ secrets: [smsApiKey], enforceAppCheck }, async (request) => {
+  const { phoneNumber, attemptId } = (request.data ?? {}) as Record<string, unknown>;
+  if (typeof phoneNumber !== "string" || !INDIAN_MOBILE.test(phoneNumber)) {
+    return fail("invalid-argument", "Enter a valid Indian mobile number.", "VALIDATION_ERROR");
+  }
+  if (typeof attemptId !== "string" || !ATTEMPT_ID.test(attemptId)) {
+    return fail("invalid-argument", "Update the app and try again.", "VALIDATION_ERROR");
+  }
+
+  const ip = callerIp(request);
+  await takeSendSlots(ip, phoneNumber);
+
+  // No `variables`: the platform generates the 6-digit code and never returns it.
+  // The app's attempt id is the idempotency key, so a repeat of this call cannot send twice.
+  const sent = await callApi<SendData>("/otp/send", { phoneNumber }, attemptId);
+
+  const sessionId = randomUUID();
+  const session: OtpSession = {
+    requestId: sent.requestId,
+    phoneNumber,
+    uid: request.auth?.uid ?? null,
+    expireAt: Timestamp.fromDate(new Date(sent.expiresAt)),
+  };
+  await db.collection("otpSessions").doc(sessionId).set(session);
+  logger.info("OTP sent", { messageId: sent.messageId, ip });
+
+  return { sessionId, expiresAt: sent.expiresAt, resendAfterSeconds: RESEND_AFTER_SECONDS };
 });
 ```
 
+Three decisions here are worth knowing before you change them.
 
-## Rate Limiting via Firestore
+1. **The key is bound, not global.** `secrets: [smsApiKey]` gives only these functions access, and `.value()` is read inside the handler, because Firebase's page says a secret's value is hidden until the function executes.
+2. **The body has no `variables`.** The [API reference](/docs/sms/send-sms) says the platform then generates a 6-digit code. The function never sees it, so it cannot log it or leak it.
+3. **The app's attempt id becomes `X-Idempotency-Key`.** The same key within 24 hours returns the first response with no second SMS and no charge. `callApi` retries once after a timeout, and the app can repeat a call that got no answer, without sending twice. A press on Resend is a new OTP and needs a new id; [idempotency keys in OTP APIs](/blog/idempotency-keys-otp) explains the cases.
 
-Use a Firestore document per phone with TTL field for hourly limits.
-        Increment with `FieldValue.increment(1)`.
+An accepted send answers `201 Created` with this body, copied from the API reference.
 
+```json
+{
+  "success": true,
+  "statusCode": 201,
+  "requestId": "req_fe3d7ab51f4a40be",
+  "timestamp": "2026-12-22T10:56:59.898Z",
+  "data": {
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "expiresAt": "2026-12-22T11:01:59.894Z",
+    "attemptsLeft": 3,
+    "messageId": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+    "status": "sent",
+    "phoneNumber": "+919876543210",
+    "createdAt": "2026-12-22T10:56:59.894Z"
+  }
+}
+```
 
-## Firebase Auth Custom Token
+`data.requestId` is the id to verify with; the top-level `requestId` only identifies the HTTP call for support. The function stores the first one in `otpSessions` and returns a session id of its own, the expiry time and a 30-second resend delay.
 
-After successful verify, mint a custom token. Client signs in with 
-        `signInWithCustomToken` — and you have a Firebase Auth
-        identity backed by your own OTP flow.
+## Step 2: verifyOtp checks the code against the stored session
 
+`verifyOtp` takes a session id and a code, and nothing else. The request id and the phone number come from the Firestore document that `sendOtp` wrote. Add this below `sendOtp`.
 
-## FAQ
+```typescript
+export const verifyOtp = onCall({ secrets: [smsApiKey], enforceAppCheck }, async (request) => {
+  const { sessionId, otpCode } = (request.data ?? {}) as Record<string, unknown>;
+  if (typeof sessionId !== "string" || !UUID.test(sessionId)) {
+    return fail("failed-precondition", "Request a new code.", "NOT_FOUND");
+  }
+  if (typeof otpCode !== "string" || !OTP_CODE.test(otpCode)) {
+    return fail("invalid-argument", "Enter the 6-digit code.", "VALIDATION_ERROR");
+  }
 
-Same idea on Cloud Run? See 
-        [our Cloud Run guide](/blog/send-otp-google-cloud-run).
+  // The request id and the number come from our own record of the send.
+  // Nothing in this call can name a different number.
+  const ref = db.collection("otpSessions").doc(sessionId);
+  const session = (await ref.get()).data() as OtpSession | undefined;
+  if (!session || session.expireAt.toMillis() <= Date.now()) {
+    return fail("failed-precondition", "That code has expired. Request a new one.", "OTP_EXPIRED");
+  }
+  // A code requested by a signed-in user can only be confirmed by that user.
+  if (session.uid !== (request.auth?.uid ?? null)) {
+    return fail("permission-denied", "Request a new code.", "WRONG_CALLER");
+  }
 
-## Related reading
+  let checked: VerifyData;
+  try {
+    checked = await callApi<VerifyData>("/otp/verify", { requestId: session.requestId, otpCode });
+  } catch (err) {
+    if (DEAD_CODE.has(reasonOf(err))) await ref.delete();
+    throw err;
+  }
+  if (!checked.verified || checked.phoneNumber !== session.phoneNumber) {
+    return fail("invalid-argument", "That code is not right.", "OTP_INVALID");
+  }
+  await ref.delete();
 
-- [How to Send and Verify OTP in Node.js: India Guide (2026)](/blog/send-otp-nodejs)
-- [How to Send OTP in React Native (Expo) — 2026](/blog/send-otp-react-native-expo)
+  if (request.auth) {
+    // Already signed in (email, Google): attach the verified number to that account.
+    try {
+      await getAuth().updateUser(request.auth.uid, { phoneNumber: session.phoneNumber });
+    } catch (err) {
+      if ((err as { code?: string }).code !== "auth/phone-number-already-exists") throw err;
+      return fail("already-exists", "That number belongs to another account.", "PHONE_IN_USE");
+    }
+    return { verified: true, token: null };
+  }
+
+  // Optional: turn the verified number into a Firebase Auth session.
+  const uid = await uidForPhone(session.phoneNumber);
+  const token = await getAuth().createCustomToken(uid);
+  return { verified: true, token };
+});
+```
+
+Do not read `phoneNumber` from the app in this function and build the user id from it. A caller could verify a code sent to their own phone, put someone else's number in the same request, and be signed in as that person. Here the app has no field to put a number in. If the caller was signed in when the code was requested, the session also records that user, and only the same user can confirm it.
+
+A right code answers `200` with this body, also copied from the API reference.
+
+```json
+{
+  "success": true,
+  "statusCode": 200,
+  "requestId": "req_2f0f6b0c1d2e4a55",
+  "timestamp": "2026-12-22T10:58:31.204Z",
+  "data": {
+    "verified": true,
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "phoneNumber": "+919876543210",
+    "verifiedAt": "2026-12-22T10:58:31.201Z"
+  }
+}
+```
+
+The function compares `data.phoneNumber` with the stored number before it trusts the result. The API enforces the rest: a code is valid for 5 minutes, allows 3 tries and works once, and verifying is free. A wrong code is `OTP_INVALID` with `error.details.attemptsLeft`, so the session stays and the user can try again. `OTP_ATTEMPTS_EXCEEDED`, `OTP_EXPIRED`, `OTP_ALREADY_VERIFIED` and `NOT_FOUND` mean the code is dead, so the session is deleted and the app should offer Resend.
+
+## Step 3: App Check and two Firestore counters guard the send
+
+A callable function is a public URL, so three controls stand in front of the SMS: App Check proves the call came from your app, one Firestore counter caps sends per caller address, and a second caps sends per phone number. Add the counters below `verifyOtp`.
+
+```typescript
+// The LAST address in X-Forwarded-For, the way a Google Cloud Run sample
+// reads it (Express "trust proxy" set to 1). rawRequest.ip is the FIRST
+// address, and a caller can send that header itself.
+function callerIp(request: CallableRequest<unknown>): string {
+  const header = request.rawRequest.headers["x-forwarded-for"];
+  const hops = (Array.isArray(header) ? header.join(",") : header ?? "")
+    .split(",")
+    .map((hop) => hop.trim())
+    .filter(Boolean);
+  return hops.length > 0 ? hops[hops.length - 1] : request.rawRequest.ip ?? "unknown";
+}
+
+// One fixed one-hour window per key, counted in Firestore inside a
+// transaction so two instances cannot both take the last slot.
+async function takeSlot(kind: "ip" | "number", key: string, max: number): Promise<boolean> {
+  const windowStart = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
+  const id = createHash("sha256").update(`${kind}|${key}|${windowStart}`).digest("hex");
+  const ref = db.collection("otpLimits").doc(id);
+  return db.runTransaction(async (tx) => {
+    const count = Number((await tx.get(ref)).data()?.count ?? 0);
+    if (count >= max) return false;
+    tx.set(ref, { kind, count: count + 1, expireAt: Timestamp.fromMillis(windowStart + 2 * HOUR_MS) });
+    return true;
+  });
+}
+
+// Before every send: one counter for the caller's address, one for the phone number.
+async function takeSendSlots(ip: string, phoneNumber: string): Promise<void> {
+  if (!(await takeSlot("ip", ip, IP_SENDS_PER_HOUR))) {
+    logger.warn("Per-IP send limit reached", { ip });
+    fail("resource-exhausted", "Too many codes requested from this network. Try again later.", "IP_LIMIT");
+  }
+  if (!(await takeSlot("number", phoneNumber, NUMBER_SENDS_PER_HOUR))) {
+    logger.warn("Per-number send limit reached", { ip });
+    fail("resource-exhausted", "Too many codes requested for this number. Try again later.", "NUMBER_LIMIT");
+  }
+}
+```
+
+**App Check.** Both functions set `enforceAppCheck`, which Firebase's page on [App Check for Cloud Functions](https://firebase.google.com/docs/app-check/cloud-functions) describes as rejecting requests with missing or invalid tokens. Register your app under App Check in the console and initialise App Check in the client, or every deployed call fails with `unauthenticated`. The same page offers replay protection, `consumeAppCheckToken: true`, as a beta that adds a network round trip to each call and needs limited-use tokens from the client. App Check says which app is calling. It does not say how often.
+
+**The per-address counter.** Twenty sends an hour per address is a starting value, not a recommendation: an office or a mobile network can put many people behind one address, so set it from your own logs.
+
+**The per-number counter.** This one limits guessing. The API allows 3 OTPs to one number in 5 minutes and 3 tries on each, so its limits alone let a script make 12 x 3 x 3 = 108 guesses an hour at one person's code. Five sends an hour per number brings that to 5 x 3 = 15, against 10,00,000 possible 6-digit codes. The price is that someone else can use up a person's five sends, which is why the address counter and App Check come first. Both counters are fixed windows, so a caller can use two windows' worth across the boundary.
+
+**Which address.** This is the part to check on your own deployment. Google's Cloud Functions headers reference says the first address in `X-Forwarded-For` "is generally the IP of the client", and does not say a value sent by the caller is removed. The Functions Framework turns on Express's `trust proxy`, which makes `rawRequest.ip` that first address, and Express's own guide warns that a client can supply any value there unless the proxy in front overwrites the header. A fix merged into Google's Node.js samples repository in December 2023, for a Cloud Run sample that rate-limits by address, sets `trust proxy` to 1 instead, which reads the last address; `callerIp` does the same. All four were read on 24 December 2026. We did not deploy this function, so confirm it: the `ip` in your `OTP sent` log line should be your phone's public address.
+
+Three more limits sit behind these. `maxInstances: 5` caps how far a flood can scale. The API answers a fourth OTP to one number inside 5 minutes with `400 RATE_LIMIT_EXCEEDED`. And the wallet is prepaid, so abuse can spend the balance and no more. The [OTP rate limiting guide](/blog/otp-rate-limiting-guide) covers per-device limits and sliding windows you can add.
+
+## Step 4 (optional): A custom token signs the user in to Firebase
+
+If your app uses Firebase Auth, the last lines of `verifyOtp` turn a verified number into a normal Firebase session through a custom token. Add the helper they call at the bottom of the file.
+
+```typescript
+// Reuse the Firebase user that already owns this number, so people who signed
+// in through Firebase phone auth before keep their uid and their data.
+async function uidForPhone(phoneNumber: string): Promise<string> {
+  const auth = getAuth();
+  try {
+    return (await auth.getUserByPhoneNumber(phoneNumber)).uid;
+  } catch (err) {
+    if ((err as { code?: string }).code !== "auth/user-not-found") throw err;
+  }
+  try {
+    return (await auth.createUser({ phoneNumber })).uid;
+  } catch (err) {
+    // Two first logins for one number raced and the other one created the user.
+    if ((err as { code?: string }).code !== "auth/phone-number-already-exists") throw err;
+    return (await auth.getUserByPhoneNumber(phoneNumber)).uid;
+  }
+}
+```
+
+`verifyOtp` ends in one of three ways, and you keep the ones you need.
+
+- **Nobody is signed in.** The function finds or creates the Firebase user for that number and returns a custom token. This is login by phone.
+- **Someone is already signed in**, with email or Google. The function attaches the verified number to that account with `updateUser` and returns no token.
+- **You do not use Firebase Auth.** Delete both branches and `uidForPhone`, and issue your own session at that point.
+
+Firebase's page on [creating custom tokens](https://firebase.google.com/docs/auth/admin/create-custom-tokens) says a token expires after one hour, so the app exchanges it at once. It also says a 2nd gen function runs as the default Compute Engine service account, which needs the Service Account Token Creator role to sign a token: add it under IAM and Admin in the Google Cloud console. After a custom-token sign-in the provider on the ID token is `custom`, not `phone`. Security rules that read the UID are unaffected; rules that test the provider need a look.
+
+On the web, the client side is two calls and one sign-in.
+
+```javascript
+// Web client, modular API
+import { getApp } from "firebase/app";
+import { getAuth, signInWithCustomToken } from "firebase/auth";
+import { getFunctions, httpsCallable } from "firebase/functions";
+
+const functions = getFunctions(getApp(), "asia-south1"); // must match the functions' region
+const sendOtp = httpsCallable(functions, "sendOtp");
+const verifyOtp = httpsCallable(functions, "verifyOtp");
+
+// One attempt id per OTP. Reuse it only to repeat a send that got no answer.
+const attemptId = crypto.randomUUID();
+const { data: ticket } = await sendOtp({ phoneNumber: "+919876543210", attemptId });
+
+// Later, when the user types the code:
+const { data: result } = await verifyOtp({ sessionId: ticket.sessionId, otpCode: codeFromUser });
+if (result.token) await signInWithCustomToken(getAuth(), result.token);
+```
+
+The app holds a session id and, for a moment, a token. It never holds the API key, the request id or a way to name a number at verify time.
+
+## Run it on the emulators and check each stage
+
+Run both functions locally with the Auth and Firestore emulators before you deploy. Build only when all five blocks are in the file: `sendOtp` calls the helpers from step 3, and the template's compiler settings reject unused code until then. Firebase's emulator page, read on 25 December 2026, asks for Node.js 22 or higher and, for the Firestore emulator, Java JDK 25 or higher.
+
+```bash
+npm --prefix functions run build
+firebase emulators:start --only functions,auth,firestore
+```
+
+The emulator prints a URL for each function. Firebase's callable protocol page says a callable accepts a POST whose JSON body wraps the arguments in `data`, so you can test before any client exists. Put the printed `sendOtp` URL in place of `SEND_OTP_URL`.
+
+```bash
+curl -X POST "SEND_OTP_URL" \
+  -H "Content-Type: application/json" \
+  -d '{"data": {"phoneNumber": "+919876543210", "attemptId": "2f1c6c1e-5d1b-4f0e-9a50-3a0f1c9b7e11"}}'
+```
+
+Call the `verifyOtp` URL the same way, with `sessionId` and `otpCode` inside `data`. Change the `attemptId` for every new send: repeating one replays the first reply and sends nothing. The SMS is real even though the function is local, so each delivered test costs ₹0.25. We ran the handlers against stand-ins, not the emulators, so read this list as what the code and the API reference say should happen:
+
+1. The start-up log lists `sendOtp` and `verifyOtp` with `asia-south1` in their URLs.
+2. The curl call returns a `result` holding `sessionId`, `expiresAt` and `resendAfterSeconds`. The SMS arrives, and `otpSessions` in the Emulator UI has one document.
+3. `verifyOtp` with a wrong code answers "That code is not right." After the third wrong code the document is gone.
+4. With the right code the reply carries a token, and Authentication in the Emulator UI shows a user with your number.
+5. A fourth send to one number inside five minutes, each with a new `attemptId`, answers "Too many codes requested. Try again in a few minutes." That is the API's limit.
+6. A sixth send to that number inside the same clock hour answers "Too many codes requested for this number." That is the function's own counter, and the API is not called.
+
+### Problems you will hit
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `not-found` on every call from the app | The client is calling `us-central1`, the default region | Pass `asia-south1` to `getFunctions`, as in step 4 |
+| `unauthenticated` after deploy, fine on the emulator | App Check is enforced and the app sends no valid token | Register the app under App Check and initialise it in the client |
+| Every send fails; the log shows `UNAUTHORIZED` | The secret is wrong, or the key has an IP allow list that a function's outbound address does not match | Set the secret again and redeploy; leave this key's allow list empty |
+| Every send fails; the log shows `FORBIDDEN` or `INSUFFICIENT_BALANCE` | KYC is not approved yet, or the wallet is empty | Wait for KYC, or top up |
+| Right code, then a generic error; the log mentions `iam.serviceAccounts.signBlob` | The function's service account cannot sign tokens | Grant Service Account Token Creator, as in step 4. The code is used up, so resend |
+| Many users at once see "Too many codes requested from this network" | The address counter is keyed on an address those users share | Read the `ip` in the log; raise the limit, or change which address `callerIp` picks |
+| A new secret value has no effect | Functions keep the value they were deployed with | Redeploy every function that uses the secret |
+
+## Going to production: deploy, clean up and watch the wallet
+
+Before real users arrive, deploy, add two TTL policies so old documents delete themselves, and decide how you will hear about an empty wallet.
+
+```bash
+firebase deploy --only functions
+gcloud firestore fields ttls update expireAt --collection-group=otpSessions --enable-ttl
+gcloud firestore fields ttls update expireAt --collection-group=otpLimits --enable-ttl
+```
+
+Firebase's TTL page says expired data is "typically deleted within 24 hours", which is why `verifyOtp` checks `expireAt` itself and does not rely on the document being gone. Keep both collections closed in your security rules. Firebase's rules page says the server libraries bypass rules, so the functions still work, and no client ever needs to read a session.
+
+- **Cost of the backend.** Among the no-cost quotas on the Firebase pricing page, read on 24 December 2026, are 2 million function invocations a month and 20,000 Firestore writes a day. A send makes two reads and three writes, so the free writes cover 20,000 / 3 = 6,666 sends a day; a verify is one read and one delete.
+- **Cost of the SMS.** ₹0.25 per OTP, charged when the operator confirms delivery. The only thing added is Razorpay's gateway fee when you top up: 2% plus GST on that fee. The [Firebase phone auth cost comparison](/blog/firebase-phone-auth-cost-india-vs-otp-api) sets this against Google's per-SMS rate.
+- **The wallet.** An empty wallet stops real logins as well as abuse. Poll `GET /wallet/balance` from a scheduled function and alert on `otpsRemaining`.
+- **Delivery.** The SMS API has no delivery webhooks. The function logs every `messageId`, so when a user says the code never came, call `GET /messages/:id` and read `delivered` or `failed` with its `failureReason`.
+- **The message.** Every OTP is one fixed text with no app name, and it carries no app hash, so on Android autofill means the one-tap SMS User Consent prompt.
+- **Users outside India.** The API takes `+91` numbers only. Keep Firebase phone auth for other country codes, and keep the runbook for a [Firebase OTP that is not received](/blog/firebase-otp-not-received-india) for that path.
+
+## Frequently Asked Questions
+
+**Q: Can I send OTP from Firebase Functions without Firebase phone auth?**
+
+A: Yes. Firebase phone auth is one way to send the SMS, not the only one. Two functions can call any OTP API over HTTPS, and a custom token still gives you a Firebase Auth user at the end, so rules keyed on the UID keep working.
+
+**Q: Should the two functions be callable or plain HTTPS functions?**
+
+A: Callable, if the client uses a Firebase SDK. Firebase's page says a callable decodes the request body and validates Firebase Auth and App Check tokens for you. Use onRequest when the caller has no Firebase SDK, and then verify the Auth and App Check tokens and set CORS yourself.
+
+**Q: Why not send the phone number again when verifying?**
+
+A: Because the server would have to trust it. If verify accepts a number from the app, a caller can prove they own one number and name another. Keep the request id and the number in a server-side record made at send time, and give the app only a session id.
+
+**Q: Where is the OTP API key stored in Firebase Functions?**
+
+A: In Google Cloud Secret Manager, through defineSecret and the secrets option on each function. Firebase's page says Secret Manager allows 6 active secret versions at no cost, and that functions must be redeployed to pick up a new value.
+
+---
+
+Next, put a client on it. The [Flutter tutorial](/blog/send-otp-flutter-firebase) has both screens, and its app calls `sendOtp` and `verifyOtp` with the same fields these functions take. A React Native app that does not use Firebase at all is in the [Expo guide](/blog/send-otp-react-native-expo). The same two calls on a server you run are in the [Node.js guide](/blog/send-otp-nodejs) and on [Google Cloud Run](/blog/send-otp-any-framework#google-cloud-run), and Supabase users have the [Send SMS hook](/blog/send-otp-supabase-edge-functions). To get a key, [create an account](https://app.startmessaging.com/register) and finish the one-time KYC.

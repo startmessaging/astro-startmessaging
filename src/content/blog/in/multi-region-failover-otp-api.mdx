@@ -1,79 +1,246 @@
 ---
-title: "Multi-Region Failover for OTP APIs"
-description: "Multi-region failover for OTP APIs: provider redundancy, health checks, DNS and queue failover, and the cost versus resilience trade-off for Indian apps."
+title: "Multi-Region Failover for OTP APIs: What State to Share"
+description: "Multi-region failover for OTP logins in Node.js: carry the pending login in an encrypted cookie, reuse one idempotency key, and test losing a region mid-send."
 publishedAt: "2026-05-21"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "multi region otp"
+  - "multi-region failover"
   - "otp failover"
-  - "sms api redundancy"
   - "highly available otp"
-  - "otp dr plan"
+  - "otp disaster recovery"
+  - "idempotency key across regions"
+  - "mumbai hyderabad failover"
 relatedSlugs:
+  - "sms-api-abstraction-layer-multiple-providers"
   - "circuit-breaker-pattern-otp-services"
-  - "otp-delivery-delay-fix"
+  - "idempotency-keys-otp"
   - "otp-monitoring-slos-error-budgets"
 featured: false
+summary: "Run the same login code in two regions and let the browser carry the pending login in an encrypted cookie. Build the idempotency key from that cookie, so a retry in the second region returns the first response and not a second SMS. The OTP API already keeps the tries, the expiry and single use for both."
 ---
 
+Multi-region failover for OTP logins comes down to one question: can region B finish a login that region A started? It can, without a shared database, if the browser carries the pending login in an encrypted cookie and both regions build the same idempotency key from it. The OTP API then holds the rest: tries, expiry and single use.
 
-For India-first apps, the most useful failover is provider-level,
-        not region-level. This guide covers the layered approach.
+This tutorial is for a team that runs its login backend in two regions, for example Mumbai and Hyderabad, on the StartMessaging [OTP API](/otp-api). It covers your side of the call only. You will have one Node.js server to run in both places, and a drill that kills a region at the worst moment. Allow about an hour. You need Node.js 22 or newer and an API key on an account with KYC done.
 
+## What does multi-region failover protect you from?
 
-## Failover Levels
+It protects you from losing your own region, and from nothing else in the path of an OTP. Most OTP failures are not regional, so check this table before you pay for a second set of servers.
 
+| What fails | Does a second region help? | What does help |
+|---|---|---|
+| One server or one data centre | Not needed | Several availability zones; Mumbai and Hyderabad have 3 each |
+| Your whole region, or its network | Yes | This tutorial |
+| The SMS provider's API | No, both regions call the same API | A [circuit breaker](/blog/circuit-breaker-pattern-otp-services) and an [email fallback](/blog/sms-otp-email-fallback-architecture) |
+| One provider, for hours | No | A second provider behind [one interface](/blog/sms-api-abstraction-layer-multiple-providers) |
+| An operator's network, or the user's phone | No | A resend timer and clear wording |
+| Your deploy | Only if you deploy the regions one at a time | Exactly that |
 
-- Provider redundancy (primary + secondary).
-- Operator-route redundancy within a provider.
-- Channel redundancy (SMS → voice → WhatsApp).
-- Region redundancy (only if you serve multiple geos).
+The region codes are `ap-south-1` for Mumbai, which is on by default, and `ap-south-2` for Hyderabad, which you have to enable for your account first ([AWS Regions list](https://docs.aws.amazon.com/global-infrastructure/latest/regions/aws-regions.html), read on 25 December 2026). The code below does not depend on AWS.
 
+## Which OTP state does the second region need?
 
+Very little, once you list who already holds it. The usual plan is to replicate Redis between the regions. That copy is asynchronous: AWS describes ElastiCache global datastores as "automatic, asynchronous replication", with a secondary that "only accepts read requests" (ElastiCache guide, read on 25 December 2026). So the last writes before a crash can be missing, and those are the logins in progress.
 
-## Provider Redundancy
+| State | Where it lives here | After region A is lost |
+|---|---|---|
+| The code, its 5-minute expiry, 3 tries, single use | The OTP API | Unchanged, the same for both regions |
+| Whether this OTP was already sent | The OTP API, for 24 hours per idempotency key | Region B repeats the request and gets the first response |
+| Login id, number, `requestId`, send count | An encrypted cookie in the browser | The browser brings it to region B |
+| Per-IP limits and the resend timer | A separate Redis in each region | Starts empty in region B |
+| 3 OTPs to one number in 5 minutes | The OTP API | Still enforced |
 
+Only the fourth row is lost. For a few minutes a user could ask for a resend early, and the API's own cap on the number still holds. That is a better trade than a login that depends on two regions being in step.
 
-- Two providers under feature flag.
-- Health-check based switch.
-- Periodic small-fraction shadow traffic to keep both warm.
+This works because the API generates and checks the code. If you store your own codes, the second region needs that table too, and the count of tries must stay correct in both.
 
+## Step 1: carry the pending login in an encrypted cookie
 
+The cookie holds four values, encrypted and signed in one step with AES-256-GCM. A user can delete it but cannot read or change it.
 
-## Health Checks
+```bash
+mkdir otp-regions && cd otp-regions
+npm init -y && npm pkg set type=module
+npm install express
+```
 
+```javascript
+// login-cookie.js: the pending login travels with the browser, encrypted
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 
-- Track provider DLR success rate per minute.
-- Drop below 90% → flip to secondary.
-- 30-min cool-down before re-switching.
+const key = Buffer.from(process.env.LOGIN_COOKIE_KEY ?? '', 'base64'); // the same value in both regions
+if (key.length !== 32) throw new Error('LOGIN_COOKIE_KEY must be 32 random bytes in base64');
 
+export function seal(login) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const data = Buffer.concat([cipher.update(JSON.stringify(login), 'utf8'), cipher.final()]);
+  return Buffer.concat([iv, cipher.getAuthTag(), data]).toString('base64url');
+}
 
+/** Returns the login, or null when the value was changed, truncated or made with another key. */
+export function open(value) {
+  try {
+    const raw = Buffer.from(value, 'base64url');
+    const decipher = createDecipheriv('aes-256-gcm', key, raw.subarray(0, 12), { authTagLength: 16 });
+    decipher.setAuthTag(raw.subarray(12, 28));
+    return JSON.parse(Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString('utf8'));
+  } catch {
+    return null;
+  }
+}
+```
 
-## DNS / Anycast
+Generate the key with `openssl rand -base64 32` and store the same value in both regions. If the keys differ, every login that crosses over fails with `START_AGAIN`, and you will find that out during an outage.
 
-Provider already runs DNS-level redundancy. You don't need
-        Anycast in front of an OTP API call.
+An old copy of this cookie gives an attacker nothing extra. The tries and the single use are counted by the API against `requestId`, so presenting an earlier cookie does not bring back a used code or reset its count.
 
+## Step 2: run the same server in both regions
 
-## Cost Trade-off
+The idempotency key is built from the cookie and the phone number, never from a random value made inside the route. That one line is what makes failover safe.
 
+```javascript
+// server.js: run the same file in both regions
+import { createHash, randomUUID } from 'node:crypto';
+import express from 'express';
+import { open, seal } from './login-cookie.js';
 
-- Multi-provider doubles operational complexity.
-- Most teams start with single multi-route provider, add second only at SLA-driven scale.
+const API = process.env.STARTMESSAGING_API_URL ?? 'https://api.startmessaging.com';
+const COOKIE = { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 15 * 60_000 };
 
+async function callApi(path, body, headers = {}) {
+  const response = await fetch(`${API}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-API-Key': process.env.STARTMESSAGING_API_KEY, ...headers },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  });
+  return { status: response.status, ...(await response.json()) };
+}
 
+// 503: the API or our own account, worth repeating. 400: this user's number or code.
+const NOT_THE_USER = ['INSUFFICIENT_BALANCE', 'OTP_SEND_FAILED', 'IDEMPOTENCY_IN_PROGRESS'];
+function statusFor({ status, error }) {
+  const ours = [401, 403, 429].includes(status) || status >= 500 || NOT_THE_USER.includes(error.code);
+  return ours ? 503 : 400;
+}
 
-## FAQ
+const readLogin = (req) => open(/(?:^|;\s*)login=([\w-]+)/.exec(req.headers.cookie ?? '')?.[1] ?? '');
 
-[StartMessaging](/dlt-free-otp) handles
-        operator-route failover internally; layer a second provider above
-        only when SLA demands.
+const app = express();
+app.use(express.json());
 
-## Related reading
+// Opened with the login page, before any OTP is asked for.
+app.post('/auth/otp/start', (req, res) => {
+  res.cookie('login', seal({ id: randomUUID(), sends: 0 }), COOKIE).json({ ok: true });
+});
 
-- [Circuit Breaker Pattern for OTP Services](/blog/circuit-breaker-pattern-otp-services)
-- [Why is OTP Delivery Slow? How to Fix Latency](/blog/otp-delivery-delay-fix)
-- [Monitoring OTP Health: SLOs, Error Budgets, and Alerts](/blog/otp-monitoring-slos-error-budgets)
+app.post('/auth/otp/send', async (req, res) => {
+  const login = readLogin(req);
+  const phone = String(req.body?.phone ?? '');
+  if (!login) return res.status(400).json({ code: 'START_AGAIN' });
+  if (!/^\+91[6-9]\d{9}$/.test(phone)) return res.status(400).json({ code: 'PHONE_INVALID' });
+  // Your per-IP and per-number limits go here, in a Redis of this region.
+
+  // Built only from the cookie and the number, so either region computes the same key.
+  const sends = login.sends + 1;
+  const key = createHash('sha256').update(`${login.id}:${sends}:${phone}`).digest('hex');
+  const result = await callApi('/otp/send', { phoneNumber: phone }, { 'X-Idempotency-Key': key });
+  if (!result.success) return res.status(statusFor(result)).json({ code: result.error.code });
+
+  const next = { id: login.id, sends, phone, requestId: result.data.requestId };
+  return res.cookie('login', seal(next), COOKIE).json({ code: 'OTP_SENT', region: process.env.REGION });
+});
+
+app.post('/auth/otp/verify', async (req, res) => {
+  const login = readLogin(req);
+  if (!login?.requestId) return res.status(400).json({ code: 'START_AGAIN' });
+
+  const body = { requestId: login.requestId, otpCode: String(req.body?.code ?? '') };
+  const result = await callApi('/otp/verify', body);
+  if (!result.success) {
+    return res.status(statusFor(result)).json({ code: result.error.code, attemptsLeft: result.error.details?.attemptsLeft });
+  }
+  if (result.data.phoneNumber !== login.phone) return res.status(400).json({ code: 'OTP_INVALID' });
+  // Verified. Create your real session here.
+  return res.clearCookie('login').json({ verified: true, region: process.env.REGION });
+});
+
+// Tests this server only. It must not call the OTP API: see the section on health checks.
+app.get('/health', (req, res) => res.json({ ok: true, region: process.env.REGION }));
+
+app.use((error, req, res, next) => {
+  console.error(error.message);
+  res.status(503).json({ code: 'OTP_UNAVAILABLE' });
+});
+
+app.listen(Number(process.env.PORT ?? 3005));
+```
+
+Follow a send that fails halfway. The cookie says `sends: 0`. Region A builds the key for send 1, the API sends the SMS, and region A dies before it answers. The browser still has the old cookie, so it tries again and reaches region B, which builds the same key. Per the [API reference](/docs/sms/send-sms), the same key and request within 24 hours returns the first response, with no SMS and no charge. Region B now has the `requestId` of an SMS that region A sent.
+
+The phone number is part of the key for a reason. If the user corrects a mistyped number and tries again with the same cookie, that is a different OTP, and a key without the number would be refused with `409 IDEMPOTENCY_CONFLICT`. A Resend raises `sends`, so it gets a new key too. The reasoning is in our guide to [idempotency keys](/blog/idempotency-keys-otp).
+
+Have the browser repeat `POST /auth/otp/send` once or twice by itself after a network error or a `503`, a few seconds apart. The request is safe to repeat, and the user may never notice the switch. A `400` is about the user's number or code, so show it and do not repeat it.
+
+## How quickly does traffic reach the second region?
+
+With DNS failover, in about 90 to 150 seconds. A health check has to fail several times, and then the old DNS answer has to expire. Amazon Route 53 checks an endpoint every 30 seconds, or every 10 at extra cost, and you choose how many failures in a row count ([Route 53 guide](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/health-checks-creating-values.html), read on 25 December 2026). The sums below assume 3 failures and a record with a 60-second TTL.
+
+| Health check interval | Time to notice | DNS expiry | Total | Left on a code sent just before the failure |
+|---|---|---|---|---|
+| 30 seconds | 3 × 30 = 90 seconds | 60 seconds | 150 seconds | 300 − 150 = 150 seconds |
+| 10 seconds | 3 × 10 = 30 seconds | 60 seconds | 90 seconds | 300 − 90 = 210 seconds |
+
+So a user who received a code just before the outage can still use it after the switch, which is why the pending login is worth saving. A load balancer or proxy that sits in front of both regions can switch faster, because it does not wait for DNS.
+
+Keep the health check about your own server. If `/health` called the OTP API, a fault at the provider would mark both regions unhealthy at the same moment, and moving traffic would fix nothing. AWS gives the same warning in its Builders' Library: checks on a dependency "can be dangerous because a dependency can cause a cascading failure throughout a system" (read on 25 December 2026). Watch the provider with a separate alert.
+
+## Run a failover drill
+
+Kill one region in the middle of a send, because that is the case a quiet switchover never tests. On 25 December 2026 we ran two copies of the server on Node.js 26.4.0 with Express 5.3.0, sharing nothing but the cookie key, against one local stub that follows the API reference. This tests the logic and not DNS, and nothing was sent to the live API.
+
+| Test | Result |
+|---|---|
+| Send through A, verify through B | Verified |
+| Kill A after the SMS went out, repeat the send through B | `OTP_SENT` from B, 1 SMS in total, code accepted |
+| Wrong codes sent to A, B, A, then B | 2, 1 and 0 tries left, then `OTP_ATTEMPTS_EXCEEDED` |
+| The right code to both regions at once | One `verified`, one `OTP_ALREADY_VERIFIED` |
+| Four sends to one number, alternating regions | The fourth refused with `RATE_LIMIT_EXCEEDED` |
+| A verify while the API answered `503` or `429` | `503` to the browser; the right code worked afterwards |
+| A cookie that was changed, or a region with a different key | `START_AGAIN` |
+
+One case stays open. If region A verifies the code and dies before it answers, region B gets `OTP_ALREADY_VERIFIED` and the user has to ask for a new code. That is the price of single use, and it is the right side to fail on.
+
+Before you count on the second region, check these on a normal day:
+
+1. **The API key's IP allow list.** If you restrict the key, add the outgoing addresses of both regions. A request from any other address gets `401 UNAUTHORIZED`.
+2. **The same secrets.** The API key and the cookie key must match. Rotate them in both places together.
+3. **Capacity.** Each region must carry the full login peak alone. The limit of 1,200 requests a minute counts per IP address, so one region behind one address has to fit inside it.
+4. **Real traffic.** Send a small share of logins through region B all the time. A standby that has never served a login is a guess.
+
+## Frequently Asked Questions
+
+**Q: Do I need multi-region failover for OTP logins?**
+
+A: Usually not at first. Several availability zones in one region cover the common hardware failures at much less effort. Add a second region when losing login for the length of a regional outage costs more than running and testing the second one all year.
+
+**Q: Should I replicate Redis across regions for OTPs?**
+
+A: Not for the design here. Cross-region replication is asynchronous, so the newest logins are the ones that can be missing. Keep the pending login in an encrypted cookie, let the OTP API count the tries, and give each region its own Redis for rate limits.
+
+**Q: Will users get two OTPs when a region fails over?**
+
+A: Not if both regions build the same idempotency key for the same send. The API returns the first response to the second request and sends nothing. With a random key made in each region, the user would get two SMS, and you would pay for both if both are delivered.
+
+**Q: Does a second region help when the SMS API itself is down?**
+
+A: No. Both regions call the same API, so they fail together. Use a circuit breaker with an email code for that case, or a second SMS provider that is already set up and tested.
+
+---
+
+Run the drill on your own staging servers: start a send, stop the server before it replies, and finish the login in the other region. The rest of the login, from resend rules to sessions, is in our guide to the [OTP verification flow](/blog/otp-verification-flow). To get a key, [create a StartMessaging account](https://app.startmessaging.com/register).

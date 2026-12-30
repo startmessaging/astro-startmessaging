@@ -1,83 +1,205 @@
 ---
 title: "OTPs Failing on Jio / Airtel / Vi? Carrier-Specific Fixes"
-description: "When OTPs fail on Jio, Airtel or Vi the diagnosis differs: per-carrier failure patterns, sender ID and DLT issues, and failover logic that keeps login live."
+description: "OTP failing on Jio, Airtel or Vi while the other operators deliver? Use this diagnosis table, a per-operator SQL check, and sourced DLT and routing fixes."
 publishedAt: "2026-05-14"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
 keywords:
+  - "otp failing on jio"
   - "otp not working jio"
   - "otp failing airtel"
   - "vi otp not delivered"
   - "otp carrier issue india"
   - "jio sms not received"
+  - "fastest otp delivery airtel jio vi"
+  - "otp delivery by operator"
+  - "pe-tm chain binding"
 relatedSlugs:
-  - "otp-not-received-india"
+  - "otp-sms-delivery-failure-india-debugging-guide-2026"
   - "otp-delivery-delay-fix"
-  - "otp-delivery-rates-india"
-  - "trai-message-scrubbing-india"
+  - "otp-going-to-spam-fix"
+  - "otp-outage-postmortem-template"
 featured: false
+summary: "When OTPs fail or lag on one Indian operator only, the fault is on that operator's path: your provider's route into it, or the DLT header, template and PE-TM chain that route is checked against. Measure delivery by operator, read the failure reason, check the DLT portal, then escalate to the provider with message ids."
 ---
 
+OTP failing on Jio while Airtel and Vi deliver, or arriving a minute late on one operator only? Your code and your message text are the same for every operator, so look at what differs: the route your SMS provider uses into that operator, and the DLT header, template and PE-TM chain that route is checked against. Group your delivery reports by operator, read the failure reason for the bad one, and take that evidence to your provider.
 
-Carrier-specific OTP failures are common in India because each
-        operator runs an independent [DLT registration](/blog/what-is-dlt-registration-india). This guide covers
-        per-carrier patterns and the failover that keeps you live.
+This runbook is for developers sending OTPs in India through any [OTP API](/otp-api). It gives you a diagnosis table, a query that measures delivery per operator from your own logs, and the causes in the order we would check them, each with a test you can run. Where an operator's behaviour is not publicly documented, it says so instead of guessing.
 
+## Quick diagnosis: what you see, the likely cause and how to confirm it
 
-## Per-Carrier Failure Patterns
+The pattern in your delivery reports points to the cause; the operator's name does not. Find the row that matches, then run the check in the third column.
 
+| What you see | Likely cause | How to confirm |
+|---|---|---|
+| On one operator, every message is `failed` almost at once, with the same reason | DLT scrubbing rejects the message on the route into that operator: the header, template or PE-TM chain is not recognised there | Read the failure reason in the delivery report. Check header, template and chain status on your DLT portal. Ask the provider which operator originated those messages |
+| On one operator, messages are still `sent` long after sending: the operator has reported no final status | The route or message centre for that operator is queueing, or delivery reports are not coming back | Share of rows with no final status 10 minutes after sending, by operator and by hour. Send a test OTP to a handset on that operator |
+| Delivered on every operator, but one is much slower at the 95th percentile | Queueing or retries on that route | p50 and p95 delivery time by operator and by hour. Note the clock time the gap opened |
+| Reports say `delivered`, but fewer users on one operator complete verification | The SMS is labelled or filed as spam, or it arrived after the code expired | Verified-to-sent ratio by operator. Look in the spam folder of a test handset. Count deliveries slower than your code validity |
+| Failures blamed on one operator are scattered and share no reason | The operator label is wrong: ported numbers are grouped under the operator that first held the number series | Re-label a sample of failing numbers using the provider's operator field or a portability-aware lookup |
+| A handful of numbers fail for a few hours, then deliver | The number was mid-port, or the handset was unreachable | The same numbers succeed later with no change on your side |
+| Failures only on DND numbers, on every operator | The template is registered as promotional, or the text carries promotional content | Template category on the DLT portal, and the exact text you sent |
 
-- One-carrier degradation — sender-ID or template not registered.
-- One-carrier outage — operator-side downtime.
-- Throttling — carrier de-prioritised your [sender ID](/blog/what-is-sms-sender-id).
-- Roaming — international SIMs in India can be weird.
+If a single user is affected, it is a handset problem, not an operator problem: check for a blocked sender, a second SIM, or [SMS over Wi-Fi calling](/blog/wifi-calling-vowifi-otp-delivery-india) before anything in this post. For failures that hit every operator at once, start with our [debugging guide for OTP delivery failures in India](/blog/otp-sms-delivery-failure-india-debugging-guide-2026).
 
+## How do you measure OTP delivery per operator from your own data?
 
+Log one row per OTP with the recipient's operator, the final status, the failure reason and the sent and delivered times, then group by operator. Status, reason and delivery time come from your provider's delivery report, by webhook or by polling. The operator label is the hard part.
 
-## Jio Specifics
+Use the operator named in the delivery report if your provider gives one. A lookup on the leading digits of the number only tells you which operator was first allotted that number series, not who serves the number today. Portability moves a lot of numbers: TRAI counted about 16.43 million porting requests in October 2026 alone ([TRAI Press Release 166/2026](https://trai.gov.in/sites/default/files/2026-12/PR_No166of2026.pdf)). A series-based label is still good enough to spot a large gap, as long as you remember it is an approximation.
 
+The query below is illustrative: `otp_messages` and its columns are placeholder names for your own send log.
 
-- Largest user base — most fail-noise comes here first.
-- Strict template-match enforcement.
-- Fast renewal cycle.
+```sql
+SELECT
+  operator,
+  count(*) AS sent,
+  round(100.0 * count(*) FILTER (WHERE status = 'delivered') / count(*), 1) AS delivered_pct,
+  round(100.0 * count(*) FILTER (WHERE status = 'failed') / count(*), 1) AS failed_pct,
+  round(100.0 * count(*) FILTER (WHERE status NOT IN ('delivered', 'failed')) / count(*), 1) AS no_final_status_pct,
+  percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM delivered_at - sent_at))
+    FILTER (WHERE status = 'delivered') AS p50_seconds,
+  percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM delivered_at - sent_at))
+    FILTER (WHERE status = 'delivered') AS p95_seconds
+FROM otp_messages
+WHERE sent_at >= now() - interval '24 hours'
+  AND sent_at < now() - interval '10 minutes'
+GROUP BY operator
+ORDER BY delivered_pct;
+```
 
+The second time filter leaves out the last 10 minutes, so messages still in flight do not inflate the no-final-status column. Read the result as three shapes. A high `failed_pct` on one operator means something is rejecting the message. A high `no_final_status_pct` means it is stuck in a queue or the report never came back. A normal `delivered_pct` with a `p95_seconds` several times the other operators' means delay. Compare operators with each other in the same window: a gap between them at the same hour is the signal, and a fixed target copied from a blog post is not.
 
+Once one operator stands out, the next query shows when the failures started and what reason the provider gives.
 
-## Airtel Specifics
+```sql
+SELECT
+  date_trunc('hour', sent_at) AS hour,
+  failure_reason,
+  count(*) AS failed
+FROM otp_messages
+WHERE operator = 'jio'
+  AND status = 'failed'
+  AND sent_at >= now() - interval '48 hours'
+GROUP BY 1, 2
+ORDER BY 1, 3 DESC;
+```
 
+Both queries run on PostgreSQL as written once the names match your table. One reason that appears at a fixed hour and covers nearly every failure is a rejection. A spread of reasons with no start time is ordinary background failure, such as phones that are switched off.
 
-- Tight scrubbing on financial templates.
-- Sender-ID approval typically 1–3 working days.
+## Why would an OTP fail on one operator and not the others?
 
+It fails because something is wrong on the part of the path that only that operator's traffic takes. Under TRAI's commercial-communication rules (the [consolidated TCCCPR text of November 2026](https://trai.gov.in/sites/default/files/2026-11/CR_10112026.pdf)), an OTP goes from you, the principal entity, through one or more registered telemarketers to an originating access provider, which checks it against your registered header and content template, and then to the recipient's operator and handset. The same rules let the telemarketer doing delivery "select OAP for particular customer(s) or messages". In plain words, your provider picks, message by message, which operator's network the SMS enters through. Whether it uses one operator for all traffic or a different one per destination is the provider's routing decision and is not published anywhere. Ask them.
 
+You can see the choice on a phone. TRAI's explanatory note to the February 2025 amendment describes the sender display as two letters, a hyphen and the header: the first letter stands for the originating access provider and the second for the originating circle (read on 24 December 2026). The same amendment adds a suffix after the header for the message type. Send a test OTP to a SIM on the failing operator and to one on a healthy operator, and compare the first letter.
 
-## Vi Specifics
+No regulator or operator publishes how often each cause occurs, so the order below is our own reasoning: first the causes that can hit one operator's path alone, last the ones that would normally hit every operator.
 
+### 1. The route into that operator is queueing or down
 
-- Smaller share but variable latency.
-- Aggregator coverage gaps in Tier-3 circles.
+This is the first suspect when messages that delivered yesterday now sit in `sent` or arrive late on one operator while outright failures stay low. SMS is store-and-forward: the message centre holds a message for a handset it cannot reach and tries again until the validity period ends (3GPP TS 23.040). How long each Indian operator keeps retrying, how it orders OTP traffic at busy hours and when it throttles a sender are not published by TRAI or by the operators. Treat any per-operator retry timer you read online as unverified unless it comes with a source.
 
+Confirm it with the hourly view: the gap opens at a clock time, it covers all your traffic to that operator, and a test handset on that operator shows the same delay. Then send your provider five message ids with timestamps and ask whether their connection for that operator is degraded.
 
+The fix is the provider's, because only they can move traffic to another route. On your side, avoid making it worse. Keep the resend timer at 30 to 60 seconds, do not loop the same request (that is how users end up with [duplicate OTPs](/blog/duplicate-otp-issue-fix)), and offer a second channel after a wait.
 
-## BSNL Specifics
+### 2. The header or template is not recognised on that route
 
+A message that fails DLT scrubbing is rejected before it leaves the originating operator, so the failure comes back fast, every time, with the same reason. The regulation requires each access provider to ensure that "any commercial communication through its network takes place only using registered content template(s)". You register the entity once: Vi's DLT portal says "For a Principal Entity, it is not required to register separately with each Access provider/DLT platform" ([Vilpower FAQ](https://www.vilpower.in/faq), read on 24 December 2026). The regulation also treats header and template records as common to all operators: a misused header or template is to be suspended "across all Access Providers", and other operators get 24 hours to stop traffic from a suspended sender.
 
-- Slowest scrubber.
-- Patchy DLR reporting.
+What no primary source states is how long a newly approved header or template takes to become usable through every other operator's platform. Treat anything approved this week as unproven on the other operators until a test message delivers there.
 
+Confirm it by timing and by record. Did the failures start right after a new header, a new or edited template, or a change of provider? Is the failure reason the same on every row? On your DLT portal (each operator runs its own; Jio's is TrueConnect and Vi's is Vilpower), check that the header is active, that the template is active and linked to that header, and that the text you send matches the template's fixed words and variable positions exactly.
 
+Fix the record or the text, then test on each operator separately. While you wait, ask the provider whether it can originate through an operator where your record is already live.
 
-## Failover Strategy
+### 3. The PE-TM chain does not cover the path used for that operator
 
-Multi-provider [OTP API](/otp-api) automatically reroutes when DLR rates drop on
-        a specific carrier path. Manual switch over a few minutes works too.
+Since 11 December 2024, a message sent through a telemarketer path you have not declared is rejected. TRAI's [Press Release 92/2024](https://www.trai.gov.in/sites/default/files/2024-12/PR_No.92of2024.pdf) says principal entities and their telemarketers had to "declare and register their message transmission paths", and that "Effective 11th December 2024, SMS traffic sent through unregistered paths is being rejected".
 
+This becomes a one-operator failure when your provider hands traffic for one operator to a different downstream telemarketer than it uses for the rest: the chain you bound covers the usual path and not that one. Ask the provider for the exact chain of telemarketer IDs behind each route, compare it with the chain shown on your DLT portal, and bind what is missing.
 
-## FAQ
+### 4. Your operator label is wrong, or the number is mid-port
 
-[StartMessaging](/dlt-free-otp) registers across
-        all four operators by default; per-carrier failures auto-route to
-        a healthy alternative.
+Sometimes the operator is not failing at all and your grouping is. If the label comes from the number series, every ported number is counted under its old operator, so a real problem on one network is smeared across two and a healthy network can look sick. Re-label a sample of failing numbers with a portability-aware source and see whether the pattern holds.
 
+Porting also creates a short, real outage per number. TRAI's [MNP FAQ](https://trai.gov.in/faqcategory/mobile-number-portability) says porting takes place during night hours with a no-service period of up to 4 hours. An OTP sent into that window waits or fails, and nothing on your side changes that; let the user retry later. Any routing lag after the window is not documented publicly, so we make no claim about it.
+
+### 5. The message arrives but is labelled or hidden as spam
+
+Here the delivery reports say `delivered`, yet fewer users on one operator complete verification. Airtel announced a network-level system on 25 September 2024 that classifies calls and SMSes as "Suspected SPAM"; its [press release](https://www.airtel.in/press-release/09-2024/airtel-cracks-down-on-spam-launches-indias-first-ai-powered-network-solution-for-spam-detection) says "Every call and SMS passes through" it and that it is switched on for all Airtel customers. Vi's website describes an SMS filter that "detects and flags suspicious SMSs as 'Suspected SPAM'" (read on 24 December 2026). Both describe labelling, not blocking, and neither says how a message from a registered header is treated. We found no comparable description published by Jio.
+
+Confirm on a real handset on that operator: look for the label, then in the SMS app's spam or blocked folder. Handset-side filtering is covered in our guide to [OTPs going to spam](/blog/otp-going-to-spam-fix). You cannot switch off an operator's filter. Keep the OTP text plain, with no link and no marketing words, and send your provider screenshots of any labelled message.
+
+### 6. DND, which is often blamed and is rarely the cause
+
+A DND registration does not block an OTP on any operator. The preference options in the regulation say the BLOCK PROMO setting "shall block only promotional types of Commercial Communications" and "shall not block transaction and service type". Its definitions file OTPs for app login, password reset and two-factor authentication as service messages, and OTPs for bank or e-commerce transactions as transactional. Neither needs explicit consent.
+
+DND bites only when the template was registered as promotional, or when the text mixes in promotional content, which the regulation then treats as a promotional message. That fails for DND users on every operator, not on one. If someone tells you one operator's DND is eating your OTPs, ask for the delivery report.
+
+This is informational content, not legal advice.
+
+## How do you tell it is fixed?
+
+It is fixed when the affected operator matches the others for a full day and a cold test OTP on that operator arrives in time. Check these in order:
+
+1. Re-run the per-operator query for the hours after the change. The gap in delivered share, no-final-status share and p95 time has closed to what it was before the incident.
+2. The failure reason that dominated the hourly query no longer appears.
+3. The verified-to-sent ratio for that operator has recovered. This is the only number that catches a `delivered` report for an SMS the user never saw.
+4. A first-attempt OTP, not a resend, reaches a test handset on that operator inside the code's validity.
+5. The numbers hold through your own busiest hour, not only at the quiet time you tested.
+
+## How do you stop it recurring?
+
+You stop it recurring by watching the gap between operators all the time, and by testing every DLT change on each operator before production traffic moves.
+
+1. Schedule the per-operator query and alert on the gap between operators, not on an absolute rate.
+2. Keep a test SIM on Jio, Airtel, Vi and BSNL, and send each a canary OTP on a schedule and after every change.
+3. After a new header, template, telemarketer or provider, check all three records on the DLT portal (header, template, chain) and deliver one test message per operator.
+4. Keep the OTP text to the code and a warning. A link brings URL whitelisting into play, and promotional words change the message category.
+5. Design the resend flow for a slow operator: a 30 to 60 second timer, a cap on resends, and a second channel, so a slow hour does not turn into [rate-limit errors](/blog/otp-rate-limit-error-fix).
+6. Write up each incident with message ids, operator, times and reasons, using a [postmortem template](/blog/otp-outage-postmortem-template), so the next escalation takes minutes.
+
+## What changes if you send through StartMessaging?
+
+The DLT causes move to our side and the evidence comes from one endpoint; operator queues, ported numbers and handset filters stay exactly as described above. With StartMessaging you do not hold a DLT header or template. Every OTP goes out as one approved message on our registration: `Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.` That registration is ours to keep valid, so causes 2 and 3 leave nothing on a DLT portal for you to check. The trade-off is that you cannot change the text or the sender name, and the message carries no app name.
+
+For diagnosis, `GET /messages/:id` returns the message `status` (`initiated`, `queued`, `sent`, `delivered` or `failed`) and, on a failure, `failureReason`. There are no delivery webhooks on the SMS API, so you poll with the `messageId` from the send response.
+
+```bash
+curl https://api.startmessaging.com/messages/9fce002c-1519-422e-bff0-843a27dd3f0d \
+  -H "X-API-Key: sm_live_your_api_key_here"
+```
+
+Store `status`, `failureReason`, `createdAt` and `deliveredAt` from that response in your send log and the queries above work unchanged. The response does not name the recipient's operator, so that column still comes from your own lookup.
+
+Three documented facts matter during a slow hour. A code is valid for 5 minutes, after which verification returns `OTP_EXPIRED`. One mobile number can be sent 3 OTPs in 5 minutes, then the API answers `400 RATE_LIMIT_EXCEEDED`. A failed message is not charged, because the ₹0.25 is charged only when the operator confirms delivery. Every field and error is in the [SMS OTP API reference](/docs/sms/send-sms). We publish no per-operator delivery or speed figure here, and you should not accept one from any provider without the data behind it.
+
+## Frequently Asked Questions
+
+**Q: Why is my OTP not delivered on Jio but works on Airtel and Vi?**
+
+A: Your request and message text are the same for all three, so the difference is on the Jio-bound path: the route your provider uses into Jio, or the DLT header, template and PE-TM chain that route is checked against. Group delivery reports by operator and read the failure reason. Instant, identical failures point to a DLT rejection; messages stuck in `sent` or arriving late point to a queueing route.
+
+**Q: Which OTP service has the fastest delivery to Airtel, Jio and Vi?**
+
+A: We could not find a public, independent ranking of OTP speed by operator. TRAI's quality-of-service reporting format (direction of 3 January 2025, read on 24 December 2026) sets one SMS benchmark, at least 95% successful delivery within the operator's own network; it is the same for every operator and says nothing about speed. Ask any provider for trial traffic and run the per-operator query on your own users. Our API docs state no speed figure for us either.
+
+**Q: Does DND block OTP SMS on Jio, Airtel or Vi?**
+
+A: No. Under TRAI's rules the DND preference blocks promotional messages and does not block transactional or service messages, and the rule is the same on every operator. An OTP is caught only if its template was registered as promotional or its text carries promotional content.
+
+**Q: Do I have to register my header and template separately with Jio, Airtel and Vi?**
+
+A: You register the principal entity once, on any one operator's DLT platform, and the regulation treats header and template records as common to all operators. No primary source says how quickly a new record becomes usable through every operator, so test a new header or template on each operator before sending production OTPs with it.
+
+**Q: Can I tell the operator from the first digits of a mobile number?**
+
+A: Only the operator that was first allotted that number series. Number portability moves a number between operators without changing a digit, so a prefix lookup is an approximation that gets worse every month. Prefer the operator named in your provider's delivery report.
+
+---
+
+Stop debugging on your side once the query shows the failure is confined to one operator and nothing in your request, text or DLT records has changed: send your provider the message ids, operator, timestamps and failure reasons, because only they can see the route and the scrub result. If you would rather not carry a header, template and chain of your own, [create a StartMessaging account](https://app.startmessaging.com/register) and send a test OTP to a SIM on each operator.

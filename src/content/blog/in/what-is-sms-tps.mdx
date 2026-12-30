@@ -1,72 +1,153 @@
 ---
-title: "What is SMS TPS? Throughput-Per-Second Explained"
-description: "SMS TPS (messages per second) explained for workloads in India: how providers allocate throughput, why it matters on sale days, and how to size TPS for OTP."
+title: "What Is SMS TPS? Meaning, Limits and How Much You Need"
+description: "SMS TPS is how many messages a provider takes from you each second. See what the figure counts, six published limits compared, and the sum for sizing a burst."
 publishedAt: "2026-05-22"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: business
 country: "in"
 author: "StartMessaging Team"
 keywords:
+  - "sms tps"
   - "what is sms tps"
   - "sms throughput per second"
   - "tps india sms"
   - "sms api tps"
-  - "message tps"
+  - "sms rate limit"
+  - "message parts per second"
+  - "otp tps calculation"
 relatedSlugs:
   - "what-is-sms-gateway"
   - "what-is-sms-api"
   - "phone-verification-at-scale-best-practices"
+  - "queue-based-otp-delivery-bullmq-redis-india"
 featured: false
+summary: "SMS TPS, transactions per second, is the rate at which a provider accepts messages from you, not the speed at which phones receive them. Check whether a quoted figure counts requests, messages or parts. To size it, divide the codes in your burst by its length plus the longest wait you accept."
 ---
 
+SMS TPS means transactions per second: the number of messages a provider will take from you, or pass on for you, in one second. It is a rate of acceptance. It does not tell you how fast a phone gets the message, or how many will arrive.
 
-SMS TPS — Transactions Per Second — is the rate at which a provider
-        will accept your sends before throttling. For OTP-heavy apps with
-        sale-day spikes, TPS is the number that decides whether your sale
-        survives.
+You meet the term in three places: on a price page, in a `429` error, and in a meeting before a sale. This post is for the person who has to answer "how much TPS do we need?" It explains what the number counts, compares six published limits, and gives a sum you can do on paper. The limits of our own [OTP API](/otp-api) are in the table, and they are not the highest.
 
+## What does one transaction count?
 
-## TPS — Definition
+It depends on who wrote the number, so ask. Three different things are sold under the same three letters.
 
-Maximum number of SMS submissions accepted by the gateway per
-        second per account or sender ID.
+| Unit | What it counts | Why it matters |
+|---|---|---|
+| Requests per second | Calls to the API | One call may carry one number or a hundred |
+| Messages per second | One text to one phone | The unit most people have in mind |
+| Message parts per second | The pieces that a long text is cut into | A two-part text uses the limit twice |
 
+The third is the easiest to miss. AWS measures its SMS limits in message parts per second, and a part is 140 bytes (`docs.aws.amazon.com/sms-voice/latest/userguide/sms-limitations-mps.html`, read on 25 December 2026). That is 160 characters of plain English or 70 of Hindi. A Hindi text of 100 characters is two parts, so 10 parts a second is only 5 of those texts.
 
-## Why TPS Matters
+For login codes the units usually agree. One request carries one number, and one short text is one part.
 
+## Where can the limit sit?
 
-- Sale-day spikes can demand 50–200× normal TPS.
-- Hitting TPS limit causes 429 throttling.
-- Users see "OTP failed" at exactly the wrong moment.
+At four points on the way, and only the first two are easy to see.
 
+1. **Your own server.** A small pool of connections, or a loop that waits for each answer, can hold you below any limit you bought.
+2. **The provider's API.** Above its limit it refuses the request, usually with HTTP `429`, or it accepts the request and queues it.
+3. **The link from the provider to the operator.** SMPP, the protocol many gateways use here, has its own status for this: `ESME_RTHROTTLED`, "ESME has exceeded allowed message limits" (SMPP v3.4 specification, section 5.1.3). You never see that code. You see messages that are accepted at once and delivered late.
+4. **The operator and the phone.** A phone that is off or out of coverage waits, whatever TPS you paid for.
 
+A TPS figure on a price page normally describes point 2. The [SMS gateway guide](/blog/what-is-sms-gateway) follows a message through the later points.
 
-## TPS in Indian SMS
+Is there an official figure for India? We searched TRAI's consolidated regulations on commercial messages, in the file dated 10 November 2026, and found no limit per second for a business sender. So treat "the TRAI limit is so many TPS" as a claim that needs a source. What binds you is your provider's own limit.
 
+## What limits do providers publish?
 
-- Operators allocate TPS per sender ID.
-- Defaults are conservative (10–30 TPS).
-- Higher allocations require operator approval.
+Very different ones, in different units. This table turns each into a figure per second.
 
+| Provider | Limit as published | Per second | Counted in |
+|---|---|---|---|
+| 2Factor | Up to 200 requests a second by default | 200 | Requests |
+| SMSGatewayHub | 200 requests a second; up to 2,000 TPS on a separate cluster | 200 | Requests |
+| StartMessaging | 200 sends in 10 seconds and 1,200 requests a minute for all endpoints, each per IP | 20 | Requests, one OTP each |
+| Firebase phone login | 900 SMS a minute and 3,000 a day per project | 15 | Messages |
+| AWS End User Messaging | 10 parts a second on your own sender ID | 10 | Message parts |
+| Exotel | 200 requests a minute | 3.3 | Requests; a bulk request takes up to 100 messages |
 
+All rows were read on 25 December 2026: `documenter.getpostman.com/view/301893/TWDamFGh` (2Factor), `smsgatewayhub.com/bulk-sms-api`, `developer.exotel.com/docs/sms-api/overview`, `firebase.google.com/docs/auth/limits`, the AWS page above, and [our own limits page](/limits).
 
-## How to Size for OTP Traffic
+If you expect bursts of a hundred codes a second, the first two publish ten times our rate, and that is a good reason to look at them first. A higher limit with us is available on request, not automatic.
 
+### A window is not a rate
 
-- Average TPS = peak hourly OTPs / 3600.
-- Plan for 5× the average for spike absorption.
-- Test with sandbox load before launch day.
+"200 in 10 seconds" and "20 a second" have the same average, but they behave differently. With a window, 200 requests can go in the first instant, and the next one is refused until the window ends. With a strict 20 a second, the 21st request in the first second is refused.
 
+A second limit can also be the one that stops you. Our 1,200 a minute covers sends, verifies and status checks together. A login is one send and one verify, so a steady flow tops out at 600 logins a minute, which is 10 a second and not 20.
 
+## How much TPS do you need?
 
-## FAQ
+Less than most people think on a normal day, and more than they think on a sale day. Do the two sums separately.
 
-[StartMessaging](/dlt-free-otp) auto-elastic TPS —
-        no fixed cap as long as wallet is funded. Contact support before
-        IPL-scale events for capacity planning.
+**A normal day.** Take the busiest minute from your logs and divide by 60. Without logs, use daily logins ÷ 200 as the busiest minute; the [phone verification at scale](/blog/phone-verification-at-scale-best-practices) guide shows where that rule comes from. At 10,000 logins a day it gives 50 a minute, which is less than one code a second. At 1 lakh a day it gives 500 a minute, about 8 a second.
 
-## Related reading
+**A burst.** Here an average is useless, because what matters is the wait of the last person in line:
 
-- [What is an SMS Gateway? How It Works (Indian Context, 2026)](/blog/what-is-sms-gateway)
-- [What is an SMS API? A Developer’s Guide (India, 2026)](/blog/what-is-sms-api)
-- [Phone Verification at Scale: Architecture and Security Practices](/blog/phone-verification-at-scale-best-practices)
+- Codes waiting at the end of the burst = codes asked for − (rate × length of the burst)
+- Longest wait = codes waiting ÷ rate
+- Rate you need = codes asked for ÷ (length of the burst + longest wait you accept)
+
+An example, with invented numbers. A sale notification brings 3,000 logins in 2 minutes, which is 25 a second.
+
+| Logins handled a second | Waiting after 2 minutes | Longest wait |
+|---|---|---|
+| 10 | 1,800 | 180 seconds |
+| 15 | 1,200 | 80 seconds |
+| 20 | 600 | 30 seconds |
+| 25 | 0 | None |
+
+If half a minute is the most you accept, you need 3,000 ÷ (120 + 30) = 20 logins a second. When sending and checking go through the same API, that is 40 requests a second. At our published limits the first row is yours, so for this sale you would ask for a higher limit weeks before, or spread the notification over more than five minutes.
+
+## What should your code do at the limit?
+
+Slow down before you are refused. We ran a small test on 25 December 2026 with Node.js 26.4.0: 1,000 sends that all become due at the same moment, against a local stand-in with the rule of 200 in 10 seconds. No SMS was sent.
+
+| Client | Requests made | Refused | Time until all were accepted |
+|---|---|---|---|
+| Tries again every second | 21,000 | 20,000 | 41 seconds |
+| Waits for the time in `Retry-After` | 3,000 | 2,000 | 40 seconds |
+| Sends one every 50 ms (20 a second) | 1,002 | 2 | 50 seconds |
+| Sends 19 a second | 1,000 | 0 | 53 seconds |
+
+Trying harder gained nothing. The first client made 21 requests for each accepted code. Our stand-in had no limit per IP, and on a real API with one, that client would soon have been shut out of verify calls too. The third row shows why you should pace slightly under the limit: exactly at it, two requests still fell on the wrong side of a window, and four when we ran it again.
+
+In practice that means a queue with a rate setting, and one idempotency key for each code so that a repeated request cannot send twice. The [OTP queue tutorial](/blog/queue-based-otp-delivery-bullmq-redis-india) builds it in Node.js. Drop a job when its user has waited over a minute, because that person has left or tapped "resend".
+
+### Refuse or queue: ask which one you get
+
+A provider that queues looks kinder, but it can hurt a login code. Twilio's reference says that requests above your rate are queued, and that a message may stay in that queue for 36,000 seconds, ten hours, unless you set a shorter `ValidityPeriod` (`twilio.com/docs/messaging/api/message-resource`, read on 25 December 2026). A code that lives for five minutes should not leave the queue in the sixth. Set that value to the life of your code.
+
+A provider that refuses, as we do with `429` and `Retry-After`, gives you the problem at once, while you can still tell the user to wait. When the API creates the code, as ours does, time spent in your own queue before the call does not use up its five minutes.
+
+## What should you ask a provider about TPS?
+
+Five questions, by email, before you sign:
+
+1. Does the figure count requests, messages or message parts?
+2. Is it per account, per API key, per IP address or per sender name?
+3. Over what window is it measured?
+4. Above it, do you refuse or queue, and can I set an expiry?
+5. Can it be raised for one day, how long before must I ask, and does it cost more?
+
+Then test your own side against a stand-in, not the real network. The [load testing guide](/blog/load-testing-otp-endpoints-k6-locust) shows how to do that without sending SMS.
+
+## Frequently Asked Questions
+
+**Q: What is a good TPS for OTP SMS?**
+
+A: One that covers your busiest burst. An app with 10,000 logins a day needs about one code a second. An app that announces a sale to all its users needs far more for a few minutes. To find it, divide the codes in the burst by its length plus the longest wait you accept.
+
+**Q: Does a higher TPS make each SMS arrive faster?**
+
+A: No, not for a single message. It only shortens the line when many are waiting. One code sent on a quiet afternoon takes the same path on any plan.
+
+**Q: Is TPS the same as a rate limit per phone number?**
+
+A: No. TPS protects the system, and a limit per number protects the person. Our API takes 3 OTPs for one mobile number in 5 minutes, however low your traffic is.
+
+---
+
+Work out your burst first, then read the limit, and only then the price. If 600 logins a minute covers your peak, the [SMS OTP docs](/docs/sms/send-sms) list every limit in one table; if it does not, [write to us](/contact) before the event with the number you worked out.

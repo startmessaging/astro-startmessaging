@@ -1,543 +1,743 @@
 ---
-title: "OTP SMS Integration in PHP and Laravel"
-description: "PHP and Laravel tutorial for sending and verifying OTP with curl, the Laravel HTTP client and the StartMessaging API: service class, queued jobs and middleware."
+title: "OTP SMS Integration in PHP and Laravel 13: Login Tutorial"
+description: "OTP SMS integration in PHP with one cURL file, then a Laravel 13 login: a retry that cannot send twice, a session-safe resend timer and Http::fake tests."
 publishedAt: "2026-01-22"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "php otp sms"
   - "laravel otp verification"
+  - "laravel otp login"
   - "send otp php curl"
   - "laravel sms api"
-  - "startmessaging php"
   - "php sms verification"
   - "otp api laravel integration"
+  - "laravel otp without dlt"
 relatedSlugs:
+  - "send-otp-symfony"
+  - "send-otp-any-framework"
+  - "otp-rate-limiting-guide"
   - "send-otp-nodejs"
-  - "send-otp-python"
 featured: false
+summary: "PHP needs two HTTPS calls for an SMS OTP login: one asks the platform to generate and text a code, the other checks what the user typed. In plain PHP that is one cURL file and a session. In Laravel 13 it is a service on the HTTP client, a renderable exception, a named rate limiter and tests that send nothing."
 ---
 
+A PHP OTP SMS login is two HTTPS calls and one session value. `POST /otp/send` makes the platform generate a 6-digit code and text it; you keep the returned `requestId` in the session, then send it with the typed code to `POST /otp/verify`, which answers with the phone number that was proven.
 
-PHP powers a massive share of web applications in India, from custom
-        frameworks to Laravel-based SaaS products. If you need to add phone
-        number verification or two-factor authentication to your PHP
-        application, this guide shows you how to integrate OTP sending and
-        verification using the 
-        [StartMessaging API](/features).
+This tutorial builds it twice on the [StartMessaging OTP API](/otp-api). First in plain PHP: one cURL file and one login page, for any site without a framework. Then in Laravel 13, where the work moves into the parts Laravel gives you: the HTTP client's `retry`, an exception that renders itself, a named rate limiter, session blocking and `Http::fake`. No SMS package is needed for either, and each OTP costs ₹0.25 when delivered.
 
+## Set up PHP and an API key
 
-We will cover two approaches: plain PHP with cURL (works anywhere), and
-        a clean Laravel integration with a dedicated service class. Both use the
-        same API endpoints and cost Rs 0.25 per OTP with no 
-        [DLT registration](/dlt-free-otp) required on your
-        end.
+You need PHP 8.3 or newer with the cURL extension, and an API key in the environment. PHP 8.3 is the minimum for Laravel 13, and from January 2027 it is also the oldest branch that [php.net still supports](https://www.php.net/supported-versions.php) (read on 25 December 2026).
 
+1. Create a [StartMessaging account](https://app.startmessaging.com/register), then finish mobile verification and the one-time KYC. A send answers `403 FORBIDDEN` until both are done.
+2. Add wallet balance and create a key on the **API Keys** page. It starts with `sm_live_`.
+3. Keep the key on the server. You need no [DLT registration of your own](/dlt-free-otp), because every OTP goes out as one approved message whose text cannot be changed.
 
-## Prerequisites
+## Plain PHP: one cURL file and one login page
 
+The first file wraps both calls and turns every refusal into an exception that carries the API's `error.code`. Save it as `otp.php`:
 
-- **PHP 7.4+** with the cURL extension enabled (enabled by default in most installations).
-- **For Laravel sections:** Laravel 9 or later.
-- **A StartMessaging account** —  [sign up for free](https://app.startmessaging.com/register)  and top up your wallet.
-- **An API key** from the  [API Keys page](https://app.startmessaging.com/api-keys)  (starts with `sm_live_`).
-
-
-
-## Plain PHP with cURL
-
-This approach works in any PHP environment, whether you are using a
-        framework, a legacy codebase, or a simple script. The 
-        `/otp/send` endpoint accepts a JSON body with the phone
-        number and a `variables.otp` code that your backend generates
-        (with `random_int`), and returns an `otpRequestId`.
-
-      
 ```php
 <?php
+// otp.php: the two OTP calls with PHP's own cURL. Nothing to install.
+declare(strict_types=1);
 
-$apiKey = getenv('STARTMESSAGING_API_KEY'); // or read from config
-$baseUrl = 'https://api.startmessaging.com';
-
-function sendOtp(string $phoneNumber): array
+final class OtpError extends RuntimeException
 {
-    global $apiKey, $baseUrl;
-
-    $ch = curl_init("{$baseUrl}/otp/send");
-    curl_setopt_array($ch, [
-        CURLOPT_POST           => true,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_TIMEOUT        => 10,
-        CURLOPT_HTTPHEADER     => [
-            'Content-Type: application/json',
-            "X-API-Key: {$apiKey}",
-        ],
-        CURLOPT_POSTFIELDS     => json_encode([
-            'phoneNumber'    => $phoneNumber,
-            // Cryptographically secure 6-digit code generated by your backend
-            'variables'      => ['otp' => (string) random_int(100000, 999999)],
-            'idempotencyKey' => bin2hex(random_bytes(16)),
-        ]),
-    ]);
-
-    $response = curl_exec($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $curlError = curl_error($ch);
-    curl_close($ch);
-
-    if ($curlError) {
-        throw new RuntimeException("cURL error: {$curlError}");
+    public function __construct(
+        public readonly string $reason, // error.code from the API: branch on this
+        public readonly int $status = 0,
+        public readonly ?int $attemptsLeft = null,
+    ) {
+        parent::__construct("$reason (HTTP $status)");
     }
-
-    $body = json_decode($response, true);
-
-    if ($httpCode >= 400) {
-        throw new RuntimeException(
-            $body['message'] ?? "HTTP error {$httpCode}"
-        );
-    }
-
-    return $body['data'];
-    // Returns: ['otpRequestId' => '...', 'messageId' => '...', 'status' => 'queued']
 }
 
-// Usage
-$result = sendOtp('+919876543210');
-echo "OTP sent! OTP request ID: " . $result['otpRequestId'] . "\\n";
-echo "Message ID: " . $result['messageId'] . "\\n";
-```
-
-
-Note the inclusion of an `idempotencyKey`. This prevents
-        duplicate OTPs if a network retry occurs. Read more about 
-        [idempotency keys in OTP APIs](/blog/idempotency-keys-otp)
-        .
-
-
-## Verify OTP in Plain PHP
-
-After the user enters the OTP code, verify it by sending the code and
-        the `otpRequestId` (as `requestId`) to `/otp/verify`:
-
-      
-```typescript
-function verifyOtp(string $requestId, string $otpCode): bool
+function otp_call(string $path, #[\SensitiveParameter] array $payload, array $headers = []): array
 {
-    global $apiKey, $baseUrl;
-
-    $ch = curl_init("{$baseUrl}/otp/verify");
+    $base = getenv('STARTMESSAGING_BASE_URL') ?: 'https://api.startmessaging.com';
+    $ch = curl_init($base . $path);
     curl_setopt_array($ch, [
-        CURLOPT_POST           => true,
         CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_TIMEOUT        => 10,
-        CURLOPT_HTTPHEADER     => [
+        CURLOPT_CONNECTTIMEOUT => 3,
+        CURLOPT_TIMEOUT => 10,
+        CURLOPT_POSTFIELDS => json_encode($payload, JSON_THROW_ON_ERROR),
+        CURLOPT_HTTPHEADER => [
             'Content-Type: application/json',
-            "X-API-Key: {$apiKey}",
+            'X-API-Key: ' . getenv('STARTMESSAGING_API_KEY'),
+            ...$headers,
         ],
-        CURLOPT_POSTFIELDS     => json_encode([
-            'requestId' => $requestId,
-            'otpCode'   => $otpCode,
-        ]),
     ]);
-
-    $response = curl_exec($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    $body = json_decode($response, true);
-
-    if ($httpCode >= 400) {
-        throw new RuntimeException(
-            $body['message'] ?? "Verification failed (HTTP {$httpCode})"
-        );
+    $raw = curl_exec($ch);
+    if ($raw === false) {
+        throw new OtpError('NO_ANSWER'); // timeout or dropped connection
     }
-
-    return $body['data']['verified'] === true;
+    $status = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+    $body = json_decode($raw, true);
+    if ($status < 300 && isset($body['data'])) {
+        return $body['data'];
+    }
+    throw new OtpError(
+        $body['error']['code'] ?? 'UNEXPECTED_RESPONSE',
+        $status,
+        $body['error']['details']['attemptsLeft'] ?? null,
+    );
 }
 
-// Usage
-if (verifyOtp($result['otpRequestId'], '482910')) {
-    echo "Phone number verified!\\n";
-} else {
-    echo "Invalid OTP code.\\n";
+/** Texts one code per key, however often it is called. Returns requestId, messageId, expiresAt. */
+function send_otp(string $phone, string $key): array
+{
+    for ($try = 1; ; $try++) {
+        try {
+            return otp_call('/otp/send', ['phoneNumber' => $phone], ["X-Idempotency-Key: $key"]);
+        } catch (OtpError $e) {
+            $repeat = $e->status >= 500
+                || in_array($e->reason, ['NO_ANSWER', 'IDEMPOTENCY_IN_PROGRESS'], true);
+            if (! $repeat || $try === 3) {
+                throw $e;
+            }
+            sleep($try); // then ask again with the same key
+        }
+    }
+}
+
+/** Returns the proven phone number, or throws OtpError. Never repeated. */
+function verify_otp(string $requestId, #[\SensitiveParameter] string $code): string
+{
+    return otp_call('/otp/verify', ['requestId' => $requestId, 'otpCode' => $code])['phoneNumber'];
 }
 ```
 
+Only `send_otp` repeats itself. After a timeout you cannot know whether the SMS went, but a repeat with the same `X-Idempotency-Key` gets the first response back instead of a second SMS. The page below keeps that key in the session until a send works, so pressing Send again after three lost answers is a repeat too. With a new key per press, it texted a second code. A verify is never repeated, because each one uses up one of the code's 3 tries.
 
-## Laravel Setup
+The login page keeps the `requestId` in `$_SESSION`, so the browser never holds it. Save it as `login.php` next to the first file:
 
-In a Laravel application, store your API key in the `.env` 
-        file and register it in your config:
+```php
+<?php
+declare(strict_types=1);
+require __DIR__ . '/otp.php';
 
-      
+session_start([
+    'cookie_httponly' => true,
+    'cookie_samesite' => 'Lax',
+    'cookie_secure' => isset($_SERVER['HTTPS']),
+    'use_strict_mode' => true,
+]);
+
+$_SESSION['otp_key'] ??= bin2hex(random_bytes(16)); // stays until a send works
+
+$error = null;
+try {
+    if (isset($_POST['phone'])) {
+        // The + stays: without it, +65 8123 4567 would pass as an Indian number.
+        $typed = preg_replace('/[\s().-]/', '', (string) $_POST['phone']);
+        if (! preg_match('/^(?:\+91|91|0)?([6-9][0-9]{9})\z/', $typed, $m)) {
+            $error = 'Enter a 10-digit Indian mobile number.';
+        } elseif (time() - ($_SESSION['otp_sent_at'] ?? 0) < 30) {
+            $error = 'Wait 30 seconds before asking for another code.';
+        } else {
+            $phone = "+91{$m[1]}";
+            $sent = send_otp($phone, "{$_SESSION['otp_key']}:$phone");
+            if (strtotime($sent['expiresAt']) < time()) { // an old key replayed a dead code
+                $sent = send_otp($phone, bin2hex(random_bytes(16)));
+            }
+            $_SESSION['otp_request_id'] = $sent['requestId'];
+            $_SESSION['otp_sent_at'] = time();
+            $_SESSION['otp_key'] = bin2hex(random_bytes(16)); // for the next OTP
+        }
+    } elseif (isset($_POST['code'], $_SESSION['otp_request_id'])) {
+        $phone = verify_otp($_SESSION['otp_request_id'], trim((string) $_POST['code']));
+        session_regenerate_id(true); // a new session id once the visitor is someone
+        $_SESSION = ['phone' => $phone]; // the number the API proved
+    }
+} catch (OtpError $e) {
+    $error = match (true) {
+        $e->reason === 'OTP_INVALID' && $e->attemptsLeft > 0 => "Wrong code. Tries left: {$e->attemptsLeft}.",
+        in_array($e->reason, ['OTP_INVALID', 'OTP_ATTEMPTS_EXCEEDED'], true) => 'No tries left. Ask for a new code.',
+        in_array($e->reason, ['OTP_EXPIRED', 'OTP_ALREADY_VERIFIED', 'NOT_FOUND'], true) => 'That code is finished. Ask for a new one.',
+        $e->reason === 'VALIDATION_ERROR' => 'Check what you typed and try again.',
+        $e->reason === 'RATE_LIMIT_EXCEEDED' && $e->status === 400 => 'Too many codes to this number. Wait 5 minutes.',
+        default => 'We could not do that just now. Try again in a minute.',
+    };
+    error_log('OTP: ' . $e->getMessage());
+}
+?>
+<!doctype html>
+<title>Log in</title>
+<?php if ($error): ?><p role="alert"><?= htmlspecialchars($error) ?></p><?php endif ?>
+<?php if (isset($_SESSION['phone'])): ?>
+  <p>Signed in as <?= htmlspecialchars($_SESSION['phone']) ?></p>
+<?php else: ?>
+  <form method="post">
+    <input name="phone" type="tel" autocomplete="tel-national" placeholder="98765 43210" required>
+    <button>Send code</button>
+  </form>
+  <?php if (isset($_SESSION['otp_request_id'])): ?>
+  <form method="post">
+    <input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required>
+    <button>Verify</button>
+  </form>
+  <?php endif ?>
+<?php endif ?>
+
+<script>
+  // A second tap on Verify would cancel the answer that signs the user in.
+  let sent = false;
+  addEventListener('submit', (e) => { if (sent) e.preventDefault(); sent = true; });
+  addEventListener('pageshow', () => { sent = false; });
+</script>
+```
+
+Try it with PHP's own server:
+
 ```bash
-# .env
-STARTMESSAGING_API_KEY=sm_live_xxxxxxxxxxxxxxxxxxxx
+export STARTMESSAGING_API_KEY=sm_live_your_api_key_here
+php -S localhost:8000
 ```
 
+Six details are worth knowing before you copy this into a site:
 
-Add it to a config file, for example 
-        `config/services.php`:
+- **It has no limit per IP address.** The 30-second timer lives in the session, so a script that drops the cookie skips it: 25 posts from one address, each with a new number, sent 25 codes. Add a limit at your web server before you publish the page. The API itself stops only a fourth OTP to one number in 5 minutes.
+- **The script at the end guards Verify.** When someone taps twice, the browser drops the first answer, which is the one that signs them in, and the second request finds a used code. The script holds the second tap back. Without JavaScript, that user has to ask for a new code.
+- **File sessions lock.** With PHP's default session files, a second request from the same browser waits at `session_start()` until the first ends. So two sends at once meet the 30-second check and text one code, even without the script. A Redis session handler may not lock; check yours.
+- **`curl_close()` is gone on purpose.** It has done nothing since PHP 8.0, and [PHP 8.5 deprecated it](https://www.php.net/manual/en/function.curl-close.php) (read on 25 December 2026), so calling it now fills your log with notices.
+- **`\z`, not `$`.** `preg_match('/^[0-9]{6}$/', "482913\n")` returns 1, because `$` allows a trailing newline.
+- **`#[\SensitiveParameter]`** makes PHP hide that argument in stack traces, so a code does not end up in an error tracker.
 
-      
-```typescript
-// config/services.php
-return [
-    // ... other services
+## Laravel step 1: a service that repeats only the send
 
-    'startmessaging' => [
-        'api_key'  => env('STARTMESSAGING_API_KEY'),
-        'base_url' => env('STARTMESSAGING_BASE_URL', 'https://api.startmessaging.com'),
-    ],
-];
+In Laravel the same two calls fit in one service class on the built-in HTTP client. Start a project, or use your own:
+
+```bash
+composer create-project laravel/laravel otp-app
+cd otp-app
+echo 'STARTMESSAGING_API_KEY=sm_live_your_api_key_here' >> .env
 ```
 
+Read the key in a config file, never with `env()` in a class: once `php artisan config:cache` has run in production, `env()` returns null outside the config folder. Add this to `config/services.php`:
 
-## Laravel Service Class
+```php
+'startmessaging' => [
+    'key' => env('STARTMESSAGING_API_KEY'),
+    'url' => env('STARTMESSAGING_BASE_URL', 'https://api.startmessaging.com'),
+],
+```
 
-Create a dedicated service class that encapsulates all OTP API
-        interactions. This keeps your controllers clean and makes the
-        integration easy to test.
+Then the service, `app/Services/OtpService.php`:
 
-      
 ```php
 <?php
-// app/Services/OtpService.php
 
-namespace App\\Services;
+namespace App\Services;
 
-use Illuminate\\Support\\Facades\\Http;
-use Illuminate\\Support\\Str;
-use Illuminate\\Http\\Client\\RequestException;
+use App\Exceptions\OtpException;
+use Closure;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\RequestException;
+use Illuminate\Support\Facades\Http;
+use Throwable;
 
 class OtpService
 {
-    private string $baseUrl;
-    private string $apiKey;
-
-    public function __construct()
+    /** @return array{requestId: string, messageId: string, expiresAt: string} */
+    public function send(string $phone, string $key): array
     {
-        $this->baseUrl = config('services.startmessaging.base_url');
-        $this->apiKey = config('services.startmessaging.api_key');
+        // The key belongs to the pending request, so all three tries carry it.
+        return $this->data(fn () => $this->api()
+            ->withHeader('X-Idempotency-Key', $key)
+            ->retry([500, 2000], when: $this->worthRepeating(...), throw: false)
+            ->post('/otp/send', ['phoneNumber' => $phone]));
     }
 
-    /**
-     * Send an OTP to the given phone number.
-     *
-     * @return array{otpRequestId: string, messageId: string, status: string}
-     * @throws RequestException
-     */
-    public function send(string $phoneNumber, ?string $idempotencyKey = null): array
+    /** Returns the proven phone number. Not retried: every call uses up a try. */
+    public function verify(string $requestId, #[\SensitiveParameter] string $code): string
     {
-        $response = Http::withHeaders([
-            'X-API-Key' => $this->apiKey,
-        ])
-        ->timeout(10)
-        ->post("{$this->baseUrl}/otp/send", [
-            'phoneNumber'    => $phoneNumber,
-            'variables'      => ['otp' => (string) random_int(100000, 999999)],
-            'idempotencyKey' => $idempotencyKey ?? Str::uuid()->toString(),
-        ]);
-
-        $response->throw(); // Throws RequestException on 4xx/5xx
-
-        return $response->json('data');
+        return $this->data(fn () => $this->api()
+            ->post('/otp/verify', ['requestId' => $requestId, 'otpCode' => $code]))['phoneNumber'];
     }
 
-    /**
-     * Verify an OTP code.
-     *
-     * @throws RequestException
-     */
-    public function verify(string $requestId, string $otpCode): bool
+    private function api(): PendingRequest
     {
-        $response = Http::withHeaders([
-            'X-API-Key' => $this->apiKey,
-        ])
-        ->timeout(10)
-        ->post("{$this->baseUrl}/otp/verify", [
-            'requestId' => $requestId,
-            'otpCode'   => $otpCode,
-        ]);
+        return Http::baseUrl(config('services.startmessaging.url'))
+            ->withHeader('X-API-Key', config('services.startmessaging.key'))
+            ->connectTimeout(3)
+            ->timeout(10);
+    }
 
-        $response->throw();
+    private function worthRepeating(Throwable $e): bool
+    {
+        // 409 on a send means the first request with this key is still running.
+        return $e instanceof ConnectionException
+            || ($e instanceof RequestException && ($e->response->serverError() || $e->response->status() === 409));
+    }
 
-        return $response->json('data.verified') === true;
+    private function data(Closure $call): array
+    {
+        try {
+            $response = $call();
+        } catch (ConnectionException) {
+            throw new OtpException('NO_ANSWER');
+        }
+        if ($response->successful() && is_array($response->json('data'))) {
+            return $response->json('data');
+        }
+        throw new OtpException(
+            $response->json('error.code') ?? 'UNEXPECTED_RESPONSE',
+            $response->status(),
+            $response->json('error.details.attemptsLeft'),
+            $response->json('requestId'),
+        );
     }
 }
 ```
 
+`retry([500, 2000])` means up to three tries, with half a second and then two seconds between them. The header is set once on the pending request, so all three carry the same key. `throw: false` matters: without it, a final 4xx becomes Laravel's `RequestException`, and your code loses its single place for reading `error.code`. The [SMS OTP API reference](/docs/sms/send-sms) lists every code.
 
-Register the service in `AppServiceProvider` so it can be
-        injected:
+## Laravel step 2: one exception that answers forms and JSON
 
-      
-```
-// app/Providers/AppServiceProvider.php
+Laravel lets an exception decide how it is logged and shown, so the controller needs no `try` block. Create `app/Exceptions/OtpException.php`:
 
-use App\\Services\\OtpService;
-
-public function register(): void
-{
-    $this->app->singleton(OtpService::class);
-}
-```
-
-
-## Laravel Controller
-
-Create a controller that uses the `OtpService` via
-        dependency injection:
-
-      
 ```php
 <?php
-// app/Http/Controllers/OtpController.php
 
-namespace App\\Http\\Controllers;
+namespace App\Exceptions;
 
-use App\\Services\\OtpService;
-use Illuminate\\Http\\JsonResponse;
-use Illuminate\\Http\\Request;
-use Illuminate\\Http\\Client\\RequestException;
+use Illuminate\Http\Request;
+use RuntimeException;
+use Symfony\Component\HttpFoundation\Response;
 
-class OtpController extends Controller
+class OtpException extends RuntimeException
 {
     public function __construct(
-        private readonly OtpService $otpService,
-    ) {}
-
-    public function send(Request $request): JsonResponse
-    {
-        $request->validate([
-            'phoneNumber' => ['required', 'string', 'regex:/^\\+[1-9]\\d{6,14}$/'],
-        ]);
-
-        try {
-            $data = $this->otpService->send($request->input('phoneNumber'));
-
-            return response()->json([
-                // The client sends this back to /auth/verify-otp as requestId
-                'requestId' => $data['otpRequestId'],
-            ]);
-        } catch (RequestException $e) {
-            $status = $e->response?->status() ?? 500;
-            $message = $e->response?->json('message') ?? 'Failed to send OTP';
-
-            return response()->json(['error' => $message], $status);
-        }
+        public readonly string $reason, // error.code from the API: branch on this
+        public readonly int $status = 0,
+        public readonly ?int $attemptsLeft = null,
+        ?string $traceId = null,
+    ) {
+        parent::__construct("OTP call refused: $reason (HTTP $status, request $traceId)");
     }
 
-    public function verify(Request $request): JsonResponse
+    /** What the user may read, or null when the problem is ours to fix. */
+    public function userMessage(): ?string
     {
-        $request->validate([
-            'requestId' => ['required', 'string'],
-            'otpCode'   => ['required', 'string', 'digits:6'],
-        ]);
+        return match ($this->reason) {
+            'OTP_INVALID' => $this->attemptsLeft > 0
+                ? "That code is not right. Tries left: {$this->attemptsLeft}."
+                : 'That code is not right and no tries are left. Ask for a new one.',
+            'OTP_ATTEMPTS_EXCEEDED' => 'No tries left. Ask for a new code.',
+            'OTP_EXPIRED', 'OTP_ALREADY_VERIFIED', 'NOT_FOUND' => 'That code no longer works. Ask for a new one.',
+            'VALIDATION_ERROR' => 'Check the number and try again.',
+            // 400: 3 codes to this number in 5 minutes. 429: our own request rate.
+            'RATE_LIMIT_EXCEEDED' => $this->status === 400
+                ? 'Too many codes sent to this number. Wait 5 minutes.'
+                : null,
+            default => null, // UNAUTHORIZED, FORBIDDEN, INSUFFICIENT_BALANCE, NO_ANSWER
+        };
+    }
 
-        try {
-            $verified = $this->otpService->verify(
-                $request->input('requestId'),
-                $request->input('otpCode'),
+    /** Laravel calls this first. True means "dealt with", so only our problems are logged. */
+    public function report(): bool
+    {
+        return $this->userMessage() !== null;
+    }
+
+    /** Then this: one answer for a Blade form and for a JSON client. */
+    public function render(Request $request): Response
+    {
+        $message = $this->userMessage() ?? 'We could not do that just now. Try again in a minute.';
+
+        if ($request->expectsJson()) {
+            return response()->json(
+                ['message' => $message, 'reason' => $this->userMessage() ? $this->reason : 'UNAVAILABLE'],
+                $this->userMessage() ? 422 : 503,
             );
-
-            return response()->json(['verified' => $verified]);
-        } catch (RequestException $e) {
-            $status = $e->response?->status() ?? 500;
-            $message = $e->response?->json('message') ?? 'Verification failed';
-
-            return response()->json(['error' => $message], $status);
         }
+
+        return back()->withErrors(['otp' => $message]);
     }
 }
 ```
 
+The split is the useful part. A wrong or expired code is the user's to fix, so it becomes a form error (or a `422` for a JSON client) and is not logged. A bad key, an empty wallet or a timeout is yours, so the user sees a neutral message and the real reason goes to your log. `RATE_LIMIT_EXCEEDED` falls on both sides: `400` means one number had 3 OTPs in 5 minutes, `429` means your whole service passed 200 requests in 10 seconds.
 
-## Routes and Middleware
+## Laravel step 3: phone column, routes, limits and sign-in
 
-Register the routes in `routes/api.php`. You will likely
-        want rate limiting on the send endpoint to prevent abuse:
+Laravel's stock `users` table insists on a name, an email and a password, which a phone user does not have yet. Run `php artisan make:migration add_phone_to_users_table --table=users` and fill in `up()`:
 
-      
+```php
+    public function up(): void
+    {
+        Schema::table('users', function (Blueprint $table) {
+            $table->string('phone', 13)->nullable()->unique();
+            // A phone user has none of these on the first login.
+            $table->string('name')->nullable()->change();
+            $table->string('email')->nullable()->change();
+            $table->string('password')->nullable()->change();
+        });
+    }
 ```
-// routes/api.php
 
-use App\\Http\\Controllers\\OtpController;
-use Illuminate\\Support\\Facades\\Route;
+Add `'phone'` to the `Fillable` list on `App\Models\User` and run `php artisan migrate`. Next, one small class that turns what people type into a +91 number, `app/Support/IndianMobile.php`:
 
-Route::prefix('auth')->group(function () {
-    Route::post('/send-otp', [OtpController::class, 'send'])
-        ->middleware('throttle:5,1'); // 5 requests per minute
+```php
+<?php
 
-    Route::post('/verify-otp', [OtpController::class, 'verify'])
-        ->middleware('throttle:10,1'); // 10 requests per minute
+namespace App\Support;
+
+final class IndianMobile
+{
+    /** '098765 43210' becomes '+919876543210'; anything else becomes null. */
+    public static function parse(mixed $raw): ?string
+    {
+        // The + stays: without it, +65 8123 4567 would pass as an Indian number.
+        $typed = preg_replace('/[\s().-]/', '', is_string($raw) ? $raw : '');
+
+        return preg_match('/^(?:\+91|91|0)?([6-9][0-9]{9})\z/', $typed, $m) ? "+91{$m[1]}" : null;
+    }
+}
+```
+
+It is a class of its own because two places need it. The form request, `app/Http/Requests/SendOtpRequest.php`, uses it to validate:
+
+```php
+<?php
+
+namespace App\Http\Requests;
+
+use App\Support\IndianMobile;
+use Illuminate\Foundation\Http\FormRequest;
+
+class SendOtpRequest extends FormRequest
+{
+    protected function prepareForValidation(): void
+    {
+        $this->merge(['phone' => IndianMobile::parse($this->input('phone'))]);
+    }
+
+    public function rules(): array
+    {
+        return ['phone' => ['required']];
+    }
+
+    public function messages(): array
+    {
+        return ['phone.required' => 'Enter a 10-digit Indian mobile number.'];
+    }
+}
+```
+
+The rate limiter uses it too, in `app/Providers/AppServiceProvider.php`:
+
+```php
+<?php
+
+namespace App\Providers;
+
+use App\Support\IndianMobile;
+use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\RateLimiter;
+use Illuminate\Support\ServiceProvider;
+
+class AppServiceProvider extends ServiceProvider
+{
+    public function boot(): void
+    {
+        RateLimiter::for('otp-send', function (Request $request) {
+            $wait = fn (Request $request, array $headers) => $request->expectsJson()
+                ? response()->json(['reason' => 'WAIT'], 429, $headers)
+                : back()->withErrors(['otp' => "Wait {$headers['Retry-After']} seconds, then ask again."]);
+
+            $limits = [Limit::perHour(20)->by('ip:'.$request->ip())->response($wait)];
+
+            // This runs before SendOtpRequest does, so normalise the number here too.
+            if ($phone = IndianMobile::parse($request->input('phone'))) {
+                $limits[] = Limit::perSecond(1, 30)->by("phone:$phone")->response($wait);
+            }
+
+            return $limits;
+        });
+    }
+}
+```
+
+Throttle middleware runs before a form request is resolved. A limiter keyed on the raw input would treat `9876543210` and `+91 98765-43210` as two numbers and text the same phone twice. Now the controller, `app/Http/Controllers/OtpLoginController.php`:
+
+```php
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Exceptions\OtpException;
+use App\Http\Requests\SendOtpRequest;
+use App\Models\User;
+use App\Services\OtpService;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Str;
+
+class OtpLoginController extends Controller
+{
+    public function __construct(private readonly OtpService $otp) {}
+
+    public function send(SendOtpRequest $request)
+    {
+        $phone = $request->validated('phone');
+        // The key stays in the session until a send works, so the next press repeats a lost one.
+        $key = $request->session()->remember('otp_key', fn () => (string) Str::uuid());
+        $sent = $this->otp->send($phone, "$key:$phone");
+        if (now()->gt($sent['expiresAt'])) { // an old key replayed a code that has expired since
+            $sent = $this->otp->send($phone, (string) Str::uuid());
+        }
+        $request->session()->put('otp_request_id', $sent['requestId']);
+        $request->session()->forget('otp_key');
+
+        return $request->expectsJson()
+            ? response()->json(['expiresAt' => $sent['expiresAt']])
+            : back();
+    }
+
+    public function verify(Request $request)
+    {
+        $code = $request->validate(['code' => ['required', 'digits:6']])['code'];
+        $requestId = $request->session()->get('otp_request_id') ?? throw new OtpException('NOT_FOUND');
+
+        $phone = $this->otp->verify($requestId, $code); // throws unless the code is right
+
+        $request->session()->forget('otp_request_id');
+        Auth::login(User::firstOrCreate(['phone' => $phone])); // also issues a new session id
+
+        return $request->expectsJson()
+            ? response()->json(['phone' => $phone])
+            : redirect()->intended('/');
+    }
+}
+```
+
+The user is looked up by the number the API returned, never by one the browser sent with the code. `Auth::login` also regenerates the session id, which stops session fixation. The routes go in `routes/web.php`:
+
+```php
+<?php
+
+use App\Http\Controllers\OtpLoginController;
+use Illuminate\Support\Facades\Route;
+
+Route::view('/', 'welcome');
+
+Route::middleware('guest')->group(function () {
+    Route::view('/login', 'login')->name('login');
+    Route::post('/login/send', [OtpLoginController::class, 'send'])
+        ->middleware('throttle:otp-send')
+        ->block(30, 30); // one request at a time per session
+    Route::post('/login/verify', [OtpLoginController::class, 'verify'])
+        ->middleware('throttle:20,1');
 });
 ```
 
+And the page itself, `resources/views/login.blade.php`:
 
-The throttle middleware prevents a single client from spamming OTP
-        requests. You can customize the limits based on your use case. For a
-        deeper dive on rate limiting and other security measures, read our guide
-        on 
-        [building a complete OTP verification flow](/blog/otp-verification-flow)
-        .
+```blade
+<!doctype html>
+<title>Log in</title>
+@foreach ($errors->all() as $message)
+    <p role="alert">{{ $message }}</p>
+@endforeach
 
+<form method="post" action="/login/send">
+    @csrf
+    <input name="phone" type="tel" autocomplete="tel-national" placeholder="98765 43210" required>
+    <button>Send code</button>
+</form>
 
-## Error Handling
+@if (session('otp_request_id'))
+    <form method="post" action="/login/verify">
+        @csrf
+        <input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required>
+        <button>Verify</button>
+    </form>
+@endif
 
-The StartMessaging API uses standard HTTP status codes. Here is how to
-        interpret them in your PHP application:
-
-      <div>
-      <table>
-        <thead>
-          <tr>
-            <th>Status</th>
-            <th>Meaning</th>
-            <th>Action</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td>200</td>
-            <td>Success</td>
-            <td>Process the response data normally.</td>
-          </tr>
-          <tr>
-            <td>400</td>
-            <td>Invalid request (bad phone format, missing fields)</td>
-            <td>Return validation error to client. Do not retry.</td>
-          </tr>
-          <tr>
-            <td>401</td>
-            <td>Invalid API key</td>
-            <td>Check your configuration. The key may be revoked.</td>
-          </tr>
-          <tr>
-            <td>402</td>
-            <td>Insufficient wallet balance</td>
-            <td>
-              Top up your wallet and alert your operations team.
-            </td>
-          </tr>
-          <tr>
-            <td>409</td>
-            <td>Duplicate idempotency key</td>
-            <td>Return the original cached response. This is not an error.</td>
-          </tr>
-          <tr>
-            <td>429</td>
-            <td>Rate limited</td>
-            <td>Wait and retry after the indicated period.</td>
-          </tr>
-          <tr>
-            <td>500+</td>
-            <td>Server error</td>
-            <td>Retry with exponential backoff (max 3 attempts).</td>
-          </tr>
-        </tbody>
-      </table>
-      </div>
-
-For Laravel, you can add a retry mechanism using the HTTP client's
-        built-in retry method:
-
-      
-```typescript
-$otp = (string) random_int(100000, 999999); // same code on every retry
-
-$response = Http::withHeaders([
-    'X-API-Key' => $this->apiKey,
-])
-->timeout(10)
-->retry(3, 1000, function ($exception, $request) {
-    // Only retry on server errors, not client errors
-    return $exception instanceof ConnectionException
-        || ($exception instanceof RequestException
-            && $exception->response->status() >= 500);
-})
-->post("{$this->baseUrl}/otp/send", [
-    'phoneNumber'    => $phoneNumber,
-    'variables'      => ['otp' => $otp],
-    'idempotencyKey' => $idempotencyKey,
-]);
+<script>
+  // A second tap on Verify would cancel the answer that signs the user in.
+  let sent = false;
+  addEventListener('submit', (e) => { if (sent) e.preventDefault(); sent = true; });
+  addEventListener('pageshow', () => { sent = false; });
+</script>
 ```
 
+### Why the send route has `->block()`
 
-## Testing Your Integration
+The script on the page stops a second tap only where JavaScript runs, so the server has to cope with one too. By default Laravel runs two requests from one session at the same time, as its [session documentation](https://laravel.com/docs/13.x/session) says (read on 25 December 2026). We sent the Send form twice, 0.15 seconds apart, while the first API call was slow. In every run the limiter let one SMS through.
 
-In Laravel, you can easily mock the HTTP client for tests:
+| Route | The second answer came | What the page then showed |
+|---|---|---|
+| Without `block` | At once, in about 15 ms | "Wait 30 seconds" and no field for the code, though an SMS was on its way |
+| With `block(30, 30)` | After the first had finished, in about 400 ms | "Wait 29 seconds" and the code field |
 
-      
-```typescript
-// tests/Feature/OtpTest.php
+Blocking needs a cache driver with locks. The default `database` driver has them; the `cookie` session driver cannot be used with it.
 
-use Illuminate\\Support\\Facades\\Http;
+## Laravel step 4: test it with Http::fake
 
-it('sends OTP successfully', function () {
-    Http::fake([
-        'api.startmessaging.com/otp/send' => Http::response([
-            'success'    => true,
-            'statusCode' => 201,
-            'requestId'  => 'req_trace_1',
-            'data' => [
-                'otpRequestId' => 'otp_test_123',
-                'messageId'    => 'msg_test_123',
-                'status'       => 'queued',
-            ],
-        ], 201),
-    ]);
+`Http::preventStrayRequests()` makes any call you forgot to fake fail the test, so the suite cannot send an SMS even with a live key in `.env`. Save this as `tests/Feature/OtpLoginTest.php`:
 
-    $response = $this->postJson('/api/auth/send-otp', [
-        'phoneNumber' => '+919876543210',
-    ]);
+```php
+<?php
 
-    $response->assertOk()
-        ->assertJsonPath('requestId', 'otp_test_123');
-});
+namespace Tests\Feature;
 
-it('verifies OTP successfully', function () {
-    Http::fake([
-        'api.startmessaging.com/otp/verify' => Http::response([
-            'success' => true,
-            'data' => ['verified' => true],
-        ]),
-    ]);
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Http;
+use Tests\TestCase;
 
-    $response = $this->postJson('/api/auth/verify-otp', [
-        'requestId' => 'otp_test_123',
-        'otpCode'   => '482910',
-    ]);
+class OtpLoginTest extends TestCase
+{
+    use RefreshDatabase;
 
-    $response->assertOk()
-        ->assertJsonPath('verified', true);
-});
+    private const PHONE = '+919876543210';
+
+    private const REQUEST_ID = '98ed10e6-4314-4802-b64a-c63d06db6bef';
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        config(['services.startmessaging.key' => 'sm_live_test']);
+        Http::preventStrayRequests(); // an unfaked call fails the test, so no SMS can leave
+    }
+
+    private function sent()
+    {
+        return Http::response(['success' => true, 'data' => [
+            'requestId' => self::REQUEST_ID, 'expiresAt' => now()->addMinutes(5)->toJSON(),
+        ]], 201);
+    }
+
+    private function refused(int $status, string $code, array $details = [])
+    {
+        return Http::response(['success' => false, 'error' => compact('code', 'details')], $status);
+    }
+
+    private function verify(string $code = '482913')
+    {
+        return $this->withSession(['otp_request_id' => self::REQUEST_ID])
+            ->postJson('/login/verify', ['code' => $code]);
+    }
+
+    public function test_send_posts_only_the_number_and_keeps_the_id_in_the_session(): void
+    {
+        Http::fake(['*/otp/send' => $this->sent()]);
+
+        $this->postJson('/login/send', ['phone' => '098765 43210'])
+            ->assertOk()
+            ->assertSessionHas('otp_request_id', self::REQUEST_ID)
+            ->assertJsonMissing(['requestId' => self::REQUEST_ID]);
+
+        Http::assertSent(fn (Request $r) => $r->data() === ['phoneNumber' => self::PHONE]);
+    }
+
+    public function test_a_lost_send_and_the_next_press_carry_the_same_key(): void
+    {
+        Http::fakeSequence('*/otp/send')->pushFailedConnection()->pushStatus(500)->pushFailedConnection()
+            ->pushResponse($this->sent());
+
+        $this->postJson('/login/send', ['phone' => self::PHONE])->assertServiceUnavailable();
+        $this->travel(31)->seconds(); // past the resend timer
+        $this->postJson('/login/send', ['phone' => self::PHONE])->assertOk();
+
+        $keys = Http::recorded()->map(fn ($pair) => $pair[0]->header('X-Idempotency-Key')[0]);
+        $this->assertCount(4, $keys);
+        $this->assertCount(1, $keys->unique());
+    }
+
+    public function test_right_code_signs_in_the_number_the_api_proved(): void
+    {
+        Http::fake(['*/otp/verify' => Http::response(['data' => ['verified' => true, 'phoneNumber' => self::PHONE]])]);
+
+        $this->verify()->assertOk()->assertSessionMissing('otp_request_id');
+
+        $this->assertAuthenticatedAs(User::firstWhere('phone', self::PHONE));
+    }
+
+    public function test_wrong_code_reports_the_tries_left(): void
+    {
+        Http::fake(['*/otp/verify' => $this->refused(400, 'OTP_INVALID', ['attemptsLeft' => 2])]);
+
+        $this->verify('000000')->assertUnprocessable()
+            ->assertJsonPath('message', 'That code is not right. Tries left: 2.');
+        $this->assertGuest();
+    }
+
+    public function test_expired_and_used_codes_sign_nobody_in(): void
+    {
+        Http::fakeSequence('*/otp/verify')
+            ->pushResponse($this->refused(410, 'OTP_EXPIRED'))
+            ->pushResponse($this->refused(409, 'OTP_ALREADY_VERIFIED'));
+
+        $this->verify()->assertUnprocessable()->assertJsonPath('reason', 'OTP_EXPIRED');
+        $this->verify()->assertUnprocessable()->assertJsonPath('reason', 'OTP_ALREADY_VERIFIED');
+        $this->assertGuest();
+    }
+
+    public function test_a_foreign_number_is_refused(): void
+    {
+        Http::fake();
+
+        $this->postJson('/login/send', ['phone' => '+65 8123 4567'])->assertUnprocessable();
+        Http::assertNothingSent();
+    }
+
+    public function test_the_resend_timer_sees_through_spacing(): void
+    {
+        Http::fake(['*/otp/send' => $this->sent()]);
+
+        $this->postJson('/login/send', ['phone' => '9876543210'])->assertOk();
+        $this->postJson('/login/send', ['phone' => '+91 98765-43210'])->assertTooManyRequests();
+        Http::assertSentCount(1);
+    }
+}
 ```
 
+Run `php artisan test`. All seven pass, and the last one fails if you key the limiter on the raw input, which we tried.
 
-## Best Practices
+**What was run.** On 25 December 2026, on PHP 8.5.8, Laravel 13.49.0 and PHPUnit 12.5.50, both versions also ran against a local stand-in for the API that answers in the documented shapes. Through the real pages we tried a right code, a wrong code, an expired code, a second use, all 3 tries spent, a fourth send to one number, a bad key, a `429`, a `500` and a dropped connection. In Chrome we tapped Send twice and Verify twice on both pages, reloaded during a slow send, and pressed Send again after every answer was lost. Each time the user signed in with one SMS. The live API was not called, so no real SMS was sent.
 
+## Problems you will hit, and what production needs
 
-- **Use a service class.** Do not put HTTP calls directly in controllers. A dedicated service class is easier to test, reuse, and maintain.
-- **Always include idempotency keys.** Prevent duplicate SMS charges from network retries. Use  `Str::uuid()` in Laravel or  `bin2hex(random_bytes(16))` in plain PHP.
-- **Validate phone numbers before calling the API.** Use Laravel's validation rules or a library like  `giggsey/libphonenumber-for-php` to ensure valid E.164 format.
-- **Rate limit your OTP endpoints.** Use Laravel's throttle middleware or implement your own rate limiting to prevent abuse.
-- **Never log OTP codes.** The codes are bcrypt-hashed on the StartMessaging side. Your application should never store or log them.
-- **Store only the `otpRequestId`.** Your database or session only needs the OTP request ID. All verification logic runs on the StartMessaging servers.
-- **Set timeouts.** Always configure a timeout (10 seconds is recommended) on HTTP calls to prevent your application from hanging.
+Look in `storage/logs/laravel.log` first: a line that starts `OTP call refused` names the API's own code.
 
+| Symptom | Cause | Fix |
+|---|---|---|
+| `UNAUTHORIZED (HTTP 401)` in the log | Wrong key, or a cached config from before you set it | Check the key, run `php artisan config:clear`, then check the key's IP allow list |
+| `FORBIDDEN (HTTP 403)` | KYC or mobile verification is not finished | Finish both in the dashboard |
+| `419 Page Expired` on Send | The form has no `@csrf`, or the session cookie was refused | Add `@csrf`; use HTTPS when `SESSION_SECURE_COOKIE=true` |
+| Everyone hits the 20-an-hour limit together | Behind a load balancer `$request->ip()` is the balancer | Set `trustProxies` in `bootstrap/app.php` |
+| "Too many codes sent to this number" while testing | The API allows 3 OTPs to one number in 5 minutes | Wait 5 minutes or use a second number |
 
+The IP limit is what protects your wallet. A script that walks through different numbers never meets the per-number rule, and 1,000 delivered OTPs cost 1,000 × ₹0.25 = ₹250. The reverse attack, many addresses aimed at one number, meets two rules that ignore the address: the 30-second timer on `phone:`, and the API's 3 OTPs to one number in 5 minutes. While it lasts, the number's owner may have to wait up to 5 minutes for a code. The [OTP rate limiting guide](/blog/otp-rate-limiting-guide) covers what to add next. Store `messageId` with the attempt as well: the SMS API has no delivery webhooks, so `GET /messages/:id` is how you look up one that never arrived.
 
-## FAQ
+## Frequently Asked Questions
 
+**Q: Do I need a Laravel package to send OTP SMS?**
 
-Start sending OTPs from your PHP or Laravel application today. 
-        [Check our pricing](/pricing) at Rs 0.25 per OTP with
-        no monthly fees, or read the 
-        [full API documentation](/otp-api) for endpoint
-        details. You can also explore our guides for 
-        [Node.js](/blog/send-otp-nodejs) and 
-        [Python](/blog/send-otp-python).
+A: No. The API is plain HTTPS and JSON, so Laravel's HTTP client is enough, and there is no StartMessaging package to install. A package that generates and stores codes would repeat work the API already does.
 
+**Q: Should I send the OTP from a queued job?**
+
+A: Not for a login. The next request needs the `requestId` in the session, and a job runs after the response has gone. A backed-up queue also delivers codes the user has given up on. Send it in the request, with the 10-second timeout above.
+
+**Q: How do I use this with a mobile app and Sanctum?**
+
+A: API routes have no session, so return the `requestId` to the app and accept it back with the code. On success, create a Sanctum token for the user whose number is in the API's answer, not for a number the app sends.
+
+**Q: Where does Laravel store the OTP?**
+
+A: Nowhere. The platform generates the code, never returns it, and enforces 5 minutes, 3 tries and single use. Your session holds one request id, and the `users` table holds the proven number.
+
+---
+
+Next, add a name step for first-time users and put the IP limit on your real traffic. The same flow is written up for [Symfony](/blog/send-otp-symfony) and [Ruby on Rails](/blog/send-otp-ruby-on-rails), and there are shorter samples for [CodeIgniter 4 and WordPress](/blog/send-otp-any-framework#codeigniter-4).

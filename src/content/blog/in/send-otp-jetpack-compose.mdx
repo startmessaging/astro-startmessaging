@@ -1,8 +1,8 @@
 ---
-title: "How to Send OTP in Jetpack Compose (Android) — 2026"
-description: "Jetpack Compose OTP tutorial using StartMessaging: Retrofit or Ktor client, Compose state, Android SMS Retriever autofill, and a two-screen login flow."
+title: "Send OTP in Jetpack Compose: ViewModel, State and SMS Autofill"
+description: "Send and verify an SMS OTP in Jetpack Compose: a ViewModel with StateFlow, hoisted state, a resend countdown and one-tap autofill with the SMS User Consent API."
 publishedAt: "2026-05-13"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: tutorials
 country: "in"
 author: "StartMessaging Team"
@@ -10,109 +10,642 @@ keywords:
   - "send otp jetpack compose"
   - "jetpack compose otp"
   - "compose android sms otp"
-  - "kotlin compose authentication"
+  - "jetpack compose otp screen"
+  - "compose otp viewmodel stateflow"
+  - "sms user consent api compose"
+  - "rememberlauncherforactivityresult otp"
+  - "otp resend timer compose"
 relatedSlugs:
   - "send-otp-kotlin-android"
-  - "send-otp-flutter-firebase"
-  - "send-otp-react-native-expo"
+  - "otp-autofill-android-ios-sms-retriever"
   - "android-17-otp-sms-withheld-sms-retriever-migration"
+  - "send-otp-any-framework"
 featured: false
+summary: "In Jetpack Compose the OTP screen is a stateless composable fed by a ViewModel. The ViewModel posts the phone number to your backend, which calls POST /otp/send and POST /otp/verify with the API key. Autofill uses the SMS User Consent API through rememberLauncherForActivityResult, because the fixed OTP message cannot carry an app hash."
 ---
 
+To send an OTP in Jetpack Compose, keep the screen stateless and put the work in a ViewModel: it posts the phone number to your own backend, which calls `POST /otp/send` and `POST /otp/verify` with an API key that never reaches the app. The code is then filled with one tap through the SMS User Consent API.
 
-Jetpack Compose is the modern Android UI stack. This tutorial wires 
-        [StartMessaging](/otp-api) with Ktor client +
-        Compose state.
+This is the Compose tutorial for the StartMessaging [OTP API](/otp-api): a `StateFlow` in a ViewModel, state hoisting, a resend countdown as a coroutine, and the consent prompt launched with `rememberLauncherForActivityResult`. The same flow with Android Views and an XML layout is in [Send OTP in Kotlin on Android](/blog/send-otp-kotlin-android), which also has the complete backend file. Plan an afternoon. Every Kotlin file here was built into a debug APK; nothing ran on a phone or against the live API, and the run section says exactly what was checked.
 
+## Setup: what you need before the first step
 
-## Overview
+You need a backend that holds the API key, a Compose project with nine dependency lines, and the `INTERNET` permission.
 
+- **A StartMessaging API key, on your server only.** Sending answers `403 FORBIDDEN` until KYC and mobile verification are finished.
+- **Node 18 or later** for the backend functions in step 1, which use the built-in `fetch`.
+- **A Compose project** with `buildFeatures.compose` switched on and the Compose compiler plugin, `org.jetbrains.kotlin.plugin.compose`, at the same version as your Kotlin. The build for this post used 2.2.10.
+- **A phone with Google Play services and an Indian SIM** for the last test. The API sends to `+91` mobile numbers only.
 
-- Network layer hits your backend.
-- ViewModel holds phone / code / requestId.
-- Compose screens for phone and OTP entry.
-- SMS Retriever for auto-fill (the only auto-read path left on [Android 17](/blog/android-17-otp-sms-withheld-sms-retriever-migration)).
+The dependencies, in the app module:
 
-
-
-## Network Layer (Ktor Client)
-      
-```typescript
-// data/AuthApi.kt
-class AuthApi(private val client: HttpClient) {
-  suspend fun sendOtp(phone: String): SendResp =
-    client.post("https://your-backend.example.com/auth/send-otp") {
-      contentType(ContentType.Application.Json)
-      setBody(mapOf("phoneNumber" to phone))
-    }.body()
-
-  suspend fun verifyOtp(requestId: String, code: String): VerifyResp =
-    client.post("https://your-backend.example.com/auth/verify-otp") {
-      contentType(ContentType.Application.Json)
-      setBody(mapOf("requestId" to requestId, "otpCode" to code))
-    }.body()
-}
-
-// Your backend generates the code, calls StartMessaging with its API key,
-// and returns the otpRequestId as requestId. The app never holds the key.
-@Serializable data class SendResp(val requestId: String)
-@Serializable data class VerifyResp(val verified: Boolean)
-```
-
-
-## AuthViewModel
-      
-```typescript
-class AuthViewModel(private val api: AuthApi) : ViewModel() {
-  var phone by mutableStateOf("")
-  var code  by mutableStateOf("")
-  var requestId by mutableStateOf<String?>(null)
-  var error by mutableStateOf<String?>(null)
-
-  fun sendOtp() = viewModelScope.launch {
-    runCatching { api.sendOtp(phone) }
-      .onSuccess { requestId = it.requestId }
-      .onFailure { error = it.message }
-  }
-  fun verifyOtp(onSuccess: () -> Unit) = viewModelScope.launch {
-    runCatching { api.verifyOtp(requestId!!, code) }
-      .onSuccess { onSuccess() }
-      .onFailure { error = it.message }
-  }
+```kotlin
+// app/build.gradle.kts
+dependencies {
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.activity:activity-compose:1.13.1")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.1")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
+    implementation("androidx.core:core-ktx:1.20.0")
+    implementation("com.squareup.okhttp3:okhttp:5.5.1")
+    implementation("com.google.android.gms:play-services-auth-api-phone:18.3.1")
 }
 ```
 
+Each version is the one its own page showed on 25 December 2026: the Compose BOM on Google's BOM page, activity, lifecycle and core on their AndroidX release pages, OkHttp in its README on GitHub, and the Play services phone library on Google's SMS Retriever page, which was read a day earlier. Two floors were found by building, not by reading. With this BOM the build's AAR metadata check refused `compileSdk` 37 and asked for 37.1, naming Compose UI, foundation, foundation-layout and animation 1.13.1. And the manifest merger refused `minSdk` 23, naming material3-ripple 1.5.0, which declares 24. So use `minSdk` 24 or higher and compile against API level 37.1. A plain `compileSdk = 37` holds a whole number only, so the build file that passed used the block form:
 
-## Compose Screens
-      
+```kotlin
+// app/build.gradle.kts
+android {
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
+}
 ```
+
+The platform itself is the SDK package `platforms;android-37.1`. On 25 December 2026 `sdkmanager --list` showed it on the stable channel, so no preview or canary channel is needed to install it.
+
+The manifest needs `android.permission.INTERNET` and no SMS permission of any kind.
+
+## Step 1: Put the two API calls behind your own backend
+
+At the end of this step your server exposes two operations, start and check, and the app never holds the API key or the `requestId`. The send call needs only the phone number: leave out `variables` and the API generates a 6-digit code, texts it and answers `201 Created` with this body, copied from the API reference:
+
+```json
+{
+  "success": true,
+  "statusCode": 201,
+  "requestId": "req_fe3d7ab51f4a40be",
+  "timestamp": "2026-12-22T10:56:59.898Z",
+  "data": {
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "expiresAt": "2026-12-22T11:01:59.894Z",
+    "attemptsLeft": 3,
+    "messageId": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+    "status": "sent",
+    "phoneNumber": "+919876543210",
+    "createdAt": "2026-12-22T10:56:59.894Z"
+  }
+}
+```
+
+`data.requestId` is what `POST /otp/verify` takes, together with the code the user typed as `otpCode`. A correct code answers with `data.verified` set to `true`. A code is valid for 5 minutes, allows 3 tries and works once.
+
+These two functions are the whole server side of the flow. Mount them on two POST routes, `/auth/otp/start` and `/auth/otp/check`, in whatever framework you run:
+
+```js
+// otp.mjs: the two calls your backend makes. The API key lives here, never in the app.
+import { randomUUID } from 'node:crypto';
+
+const API = process.env.STARTMESSAGING_API_URL ?? 'https://api.startmessaging.com';
+const pending = new Map(); // sessionId -> requestId. Use Redis or your database in production.
+
+async function post(path, body, extraHeaders = {}) {
+  const res = await fetch(API + path, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-API-Key': process.env.STARTMESSAGING_API_KEY,
+      ...extraHeaders,
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  });
+  return { status: res.status, retryAfter: res.headers.get('retry-after'), json: await res.json() };
+}
+
+/** For POST /auth/otp/start. Resolves to [httpStatus, jsonBody] for the app. */
+export async function startOtp(phone) {
+  // One key per OTP: the retry reuses it, so the API cannot send a second SMS.
+  const idempotency = { 'X-Idempotency-Key': randomUUID() };
+  let out;
+  try {
+    out = await post('/otp/send', { phoneNumber: phone }, idempotency);
+  } catch {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    out = await post('/otp/send', { phoneNumber: phone }, idempotency);
+  }
+  if (!out.json.success) return refusal(out);
+
+  const sessionId = randomUUID();
+  pending.set(sessionId, out.json.data.requestId); // the requestId never leaves the server
+  return [200, { sessionId, expiresAt: out.json.data.expiresAt }];
+}
+
+/** For POST /auth/otp/check. */
+export async function checkOtp(sessionId, code) {
+  const requestId = pending.get(sessionId);
+  if (!requestId) return [410, { error: 'code_expired' }];
+
+  const out = await post('/otp/verify', { requestId, otpCode: code });
+  if (!out.json.success) return refusal(out);
+
+  pending.delete(sessionId);
+  return [200, { verified: true, phone: out.json.data.phoneNumber }];
+}
+
+// The app gets one of five words. The API's own codes stay on the server.
+function refusal(out) {
+  const code = out.json.error?.code;
+  if (code === 'VALIDATION_ERROR') return [400, { error: 'invalid_input' }];
+  if (code === 'RATE_LIMIT_EXCEEDED' && out.status === 400) return [429, { error: 'too_many_codes' }];
+  if (code === 'OTP_INVALID') {
+    return [400, { error: 'wrong_code', attemptsLeft: out.json.error.details?.attemptsLeft }];
+  }
+  if (['OTP_ATTEMPTS_EXCEEDED', 'OTP_EXPIRED', 'OTP_ALREADY_VERIFIED', 'NOT_FOUND'].includes(code)) {
+    return [410, { error: 'code_expired' }];
+  }
+  console.error('OTP API refused the request:', out.status, code);
+  return [503, { error: 'try_later', retryAfter: Number(out.retryAfter) || 30 }];
+}
+```
+
+Each function resolves to a status and a JSON body for the app. The `refusal` function folds the API's error codes into five words, so the app never has to know them: `VALIDATION_ERROR` becomes `invalid_input`; the per-number `RATE_LIMIT_EXCEEDED` (more than 3 OTPs to one number in 5 minutes, which is a `400`) becomes `too_many_codes`; `OTP_INVALID` becomes `wrong_code` with the tries left; `OTP_ATTEMPTS_EXCEEDED`, `OTP_EXPIRED`, `OTP_ALREADY_VERIFIED` and `NOT_FOUND` become `code_expired`; and everything else, from a `429` to `UNAUTHORIZED`, `FORBIDDEN` or `INSUFFICIENT_BALANCE`, becomes `try_later` with a line in your log.
+
+The Views tutorial wraps the same two calls in a complete HTTP server with no packages and walks through that mapping row by row, and the [Node.js tutorial](/blog/send-otp-nodejs) builds them in Express. If your backend is serverless, the functions drop into a handler such as [Firebase Functions](/blog/send-otp-firebase-functions) unchanged, apart from the in-memory map.
+
+## Step 2: Hold the state in a ViewModel
+
+At the end of this step one class owns everything the screen can show, and it survives a rotation. Google's ViewModel overview gives the reason to use one: "it caches state and persists it through configuration changes".
+
+The network layer is a single function that posts a flat JSON object to your backend and hands back the status and body:
+
+```kotlin
+// Backend.kt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+class ApiReply(val status: Int, val body: JSONObject)
+
+/** Talks to YOUR backend. The StartMessaging API key is not in the app. */
+class Backend(private val baseUrl: String) {
+
+    private val client = OkHttpClient.Builder()
+        .callTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private val jsonType = "application/json; charset=utf-8".toMediaType()
+
+    /** POSTs a flat JSON object. Status 0 means no answer arrived. */
+    suspend fun post(path: String, vararg fields: Pair<String, String>): ApiReply =
+        withContext(Dispatchers.IO) {
+            val request = Request.Builder()
+                .url(baseUrl + path)
+                .post(JSONObject(fields.toMap()).toString().toRequestBody(jsonType))
+                .build()
+            try {
+                client.newCall(request).execute().use { response ->
+                    val text = response.body.string()
+                    ApiReply(response.code, runCatching { JSONObject(text) }.getOrDefault(JSONObject()))
+                }
+            } catch (e: IOException) {
+                ApiReply(0, JSONObject().put("error", "network"))
+            }
+        }
+}
+```
+
+The ViewModel exposes one immutable `OtpUiState` as a `StateFlow` and changes it only through `update`:
+
+```kotlin
+// OtpViewModel.kt
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+// +91, 91, 0 or nothing, then ten digits starting 6 to 9. Not \d: on Android it matches other scripts' digits too.
+private val indianMobile = Regex("""(?:\+91|91|0)?([6-9][0-9]{9})""")
+
+/** Removes only spaces, dashes, dots and brackets. The + stays, so a foreign number is refused. */
+fun toIndianMobile(typed: String): String? =
+    indianMobile.matchEntire(typed.replace(Regex("""[\s().-]"""), ""))?.let { "+91${it.groupValues[1]}" }
+
+data class OtpUiState(
+    val phone: String = "",
+    val code: String = "",
+    val codeStep: Boolean = false,
+    val busy: Boolean = false,
+    val resendInSeconds: Int = 0,
+    val verified: Boolean = false,
+    val message: String? = null,
+)
+
+class OtpViewModel : ViewModel() {
+
+    private val backend = Backend("https://app-backend.example.com")
+
+    private val _state = MutableStateFlow(OtpUiState())
+    val state: StateFlow<OtpUiState> = _state.asStateFlow()
+
+    private var sessionId: String? = null
+    private var countdown: Job? = null
+
+    fun onPhoneChange(value: String) =
+        _state.update { it.copy(phone = value, message = null) }
+
+    /** Typed digits pass. A pasted SMS gives up its one six-digit run; a paste with none or two changes nothing. */
+    fun onCodeChange(value: String) {
+        val code = when {
+            value.matches(Regex("[0-9]{0,6}")) -> value
+            else -> Regex("(?<![0-9])[0-9]{6}(?![0-9])").findAll(value).singleOrNull()?.value ?: return
+        }
+        _state.update { it.copy(code = code) }
+    }
+
+    /** The UI calls this once the SMS listener has started. */
+    fun sendCode() {
+        if (_state.value.busy) return
+        val phone = toIndianMobile(_state.value.phone)
+        if (phone == null) {
+            _state.update { it.copy(message = "Enter a 10-digit Indian mobile number starting 6 to 9.") }
+            return
+        }
+        _state.update { it.copy(busy = true, message = null) }
+        viewModelScope.launch {
+            val reply = backend.post("/auth/otp/start", "phone" to phone)
+            if (reply.status == 200) {
+                sessionId = reply.body.getString("sessionId")
+                _state.update {
+                    it.copy(busy = false, codeStep = true, code = "", message = "Code sent. It is valid for 5 minutes.")
+                }
+                startCountdown(30)
+            } else {
+                val wait = reply.body.optInt("retryAfter", 0)
+                _state.update { it.copy(busy = false, message = messageFor(reply, wait)) }
+                startCountdown(maxOf(30, wait))
+            }
+        }
+    }
+
+    /** The code read from the SMS after the user allowed it. */
+    fun onCodeFromSms(code: String) {
+        onCodeChange(code)
+        verify()
+    }
+
+    fun verify() {
+        val id = sessionId ?: return
+        val code = _state.value.code
+        if (code.length != 6 || _state.value.busy) return
+        _state.update { it.copy(busy = true, message = null) }
+        viewModelScope.launch {
+            val reply = backend.post("/auth/otp/check", "sessionId" to id, "code" to code)
+            if (reply.status == 200 && reply.body.optBoolean("verified")) {
+                countdown?.cancel()
+                _state.update { it.copy(busy = false, verified = true, message = "Phone number verified.") }
+            } else {
+                val expired = reply.body.optString("error") == "code_expired"
+                if (expired) sessionId = null
+                _state.update {
+                    it.copy(busy = false, code = if (expired) "" else it.code, message = messageFor(reply))
+                }
+            }
+        }
+    }
+
+    private fun startCountdown(seconds: Int) {
+        countdown?.cancel()
+        countdown = viewModelScope.launch {
+            for (left in seconds downTo 1) {
+                _state.update { it.copy(resendInSeconds = left) }
+                delay(1000)
+            }
+            _state.update { it.copy(resendInSeconds = 0) }
+        }
+    }
+
+    private fun messageFor(reply: ApiReply, retryAfter: Int = 0): String =
+        when (reply.body.optString("error", "try_later")) {
+            "invalid_input" -> "Enter a 10-digit mobile number and the 6-digit code."
+            "wrong_code" ->
+                if (reply.body.has("attemptsLeft")) "Wrong code. Tries left: ${reply.body.getInt("attemptsLeft")}."
+                else "Wrong code."
+            "code_expired" -> "That code can no longer be used. Request a new one."
+            "too_many_codes" -> "Too many codes for this number. Wait a few minutes."
+            "network" -> "No connection. Check the network and try again."
+            else ->
+                if (retryAfter > 0) "Try again in $retryAfter seconds."
+                else "Something went wrong. Try again shortly."
+        }
+}
+```
+
+This is how each reply from your backend moves the state:
+
+| Reply from your backend | What the ViewModel does | What the screen shows |
+|---|---|---|
+| `200` with `sessionId` | Keeps the id, sets `codeStep`, starts a 30-second countdown | The code field, Verify and "Resend in 30 s" |
+| `400 invalid_input` | Sets `message` | Enter a 10-digit mobile number and the 6-digit code |
+| `429 too_many_codes` | Sets `message`, restarts the countdown | Too many codes for this number. Wait a few minutes |
+| `400 wrong_code` with `attemptsLeft` | Sets `message`, keeps the typed code | Wrong code. Tries left: 2 |
+| `410 code_expired` | Clears the session id and the code field | That code can no longer be used. Request a new one |
+| `503 try_later` with `retryAfter` | Sets `message`, counts down for 30 seconds or `retryAfter`, whichever is longer | Try again in 7 seconds |
+| No answer, status 0 | Sets `message` | No connection. Check the network and try again |
+
+Five choices need a word of explanation:
+
+- **The phone field keeps the `+`.** Without it a Singapore number, `+65 8123 4567`, is ten digits starting with 6 and passes as an Indian mobile, so a stranger gets the SMS. Your backend cannot catch that, because it only sees the changed number. Cutting the text to ten digits is no safer: `+91 98765 43210` becomes `9198765432`, which is someone else's number.
+- **The code field looks for one run of six digits.** The first six digits of a pasted text can belong to a date or a phone number, and a wrong code spends one of the three tries.
+- **The countdown is a coroutine, not a timer object.** It runs in `viewModelScope`, and Android's coroutines guide says any coroutine launched in that scope "is automatically canceled if the ViewModel is cleared". Nothing has to be cancelled by hand.
+- **`busy` guards both calls.** An autofilled code calls `verify()` by itself; if the user also taps Verify, the second call returns at once and does not spend a second try on the same code.
+- **The session id is not part of `OtpUiState`.** The screen has no use for it, so it stays a private field.
+
+Thirty seconds matches the 30 to 60 second resend timer our API reference recommends. The countdown is a courtesy in the app; the wait still has to be enforced by a [server-side cooldown](/blog/otp-resend-cooldown-implementation), because anyone can call your endpoint without your app.
+
+## Step 3: Hoist the state out of the screen
+
+At the end of this step the screen is a function of `OtpUiState` and four callbacks, with no `remember` of its own. Google's [state guide](https://developer.android.com/develop/ui/compose/state) defines the pattern: "State hoisting in Compose is a pattern of moving state to a composable's caller to make a composable stateless."
+
+```kotlin
+// OtpScreen.kt
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+
+/** Stateful: owns the ViewModel, the SMS listener and nothing visual. */
 @Composable
-fun LoginScreen(vm: AuthViewModel = viewModel(), onAuthed: () -> Unit) {
-  if (vm.requestId == null) {
-    Column {
-      TextField(value = vm.phone, onValueChange = { vm.phone = it }, label = { Text("Phone") })
-      Button(onClick = { vm.sendOtp() }) { Text("Send OTP") }
+fun OtpRoute(viewModel: OtpViewModel = viewModel()) {
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    val listenThen = rememberSmsConsent(onCode = viewModel::onCodeFromSms)
+
+    OtpScreen(
+        state = state,
+        onPhoneChange = viewModel::onPhoneChange,
+        onCodeChange = viewModel::onCodeChange,
+        onSend = { listenThen { viewModel.sendCode() } }, // listen first, send second
+        onVerify = viewModel::verify,
+    )
+}
+
+/** Stateless: state comes in, events go out. Previews and tests use this one. */
+@Composable
+fun OtpScreen(
+    state: OtpUiState,
+    onPhoneChange: (String) -> Unit,
+    onCodeChange: (String) -> Unit,
+    onSend: () -> Unit,
+    onVerify: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier.padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        OutlinedTextField(
+            value = state.phone,
+            onValueChange = onPhoneChange,
+            label = { Text("Mobile number") },
+            prefix = { Text("+91 ") },
+            singleLine = true,
+            enabled = !state.busy && !state.verified,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+        )
+
+        if (!state.codeStep) {
+            Button(onClick = onSend, enabled = !state.busy) {
+                Text("Send code")
+            }
+        } else if (!state.verified) {
+            OutlinedTextField(
+                value = state.code,
+                onValueChange = onCodeChange,
+                label = { Text("Code from SMS") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+            )
+            Button(onClick = onVerify, enabled = !state.busy && state.code.length == 6) {
+                Text("Verify")
+            }
+            TextButton(onClick = onSend, enabled = !state.busy && state.resendInSeconds == 0) {
+                Text(
+                    if (state.resendInSeconds > 0) "Resend in ${state.resendInSeconds} s"
+                    else "Resend code"
+                )
+            }
+        }
+
+        state.message?.let { Text(it) }
     }
-  } else {
-    Column {
-      TextField(value = vm.code, onValueChange = { vm.code = it }, label = { Text("OTP") })
-      Button(onClick = { vm.verifyOtp(onAuthed) }) { Text("Verify") }
-    }
-  }
 }
 ```
 
+`OtpRoute` is the only composable that knows about the ViewModel. It reads the flow with `collectAsStateWithLifecycle()`, which the same guide calls "the recommended way to collect flows on Android apps", and it turns ViewModel functions into the plain lambdas `OtpScreen` takes. `OtpScreen` can be previewed and tested by passing an `OtpUiState` by hand. The Resend button is `onSend` again, because a resend is a new OTP with a new listener.
 
-## SMS Retriever Auto-Fill
+The Activity only sets the content:
 
-Use Google's `SmsRetriever` client to listen for an
-        OTP SMS that ends with the app-hash. See our 
-        [auto-fill guide](/blog/otp-autofill-android-ios-sms-retriever)
-        .
+```kotlin
+// MainActivity.kt
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.material3.MaterialTheme
 
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme {
+                OtpRoute()
+            }
+        }
+    }
+}
+```
 
-## FAQ
+## Step 4: Launch the SMS consent prompt from a composable
 
-Plain Kotlin (non-Compose) version at 
-        [our Kotlin Android guide](/blog/send-otp-kotlin-android).
+At the end of this step an incoming OTP raises a Google Play services prompt, and one tap fills the field and verifies it. A composable cannot override `onActivityResult`, so the consent screen is launched through `rememberLauncherForActivityResult`, the API that Google's [Compose and other libraries](https://developer.android.com/develop/ui/compose/libraries) page gives for getting "a result from an activity in your composable".
 
+```kotlin
+// SmsConsent.kt
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import androidx.core.os.BundleCompat
+import com.google.android.gms.auth.api.phone.SmsRetriever
+import com.google.android.gms.common.api.CommonStatusCodes
+import com.google.android.gms.common.api.Status
+
+// One run of six digits that is not part of a longer number.
+private val codePattern = Regex("""(?<!\d)\d{6}(?!\d)""")
+
+/**
+ * Wires the SMS User Consent API into a composable.
+ * Returns a function. Call it with your send action: it starts
+ * listening first and runs the send action once listening has started.
+ */
+@Composable
+fun rememberSmsConsent(onCode: (String) -> Unit): (thenSend: () -> Unit) -> Unit {
+    val context = LocalContext.current
+    val currentOnCode by rememberUpdatedState(onCode)
+
+    val consentLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val sms = result.data?.getStringExtra(SmsRetriever.EXTRA_SMS_MESSAGE).orEmpty()
+            codePattern.find(sms)?.value?.let { currentOnCode(it) }
+        }
+        // Any other result: the user declined. The field stays editable.
+    }
+
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(receiverContext: Context, intent: Intent) {
+                if (intent.action != SmsRetriever.SMS_RETRIEVED_ACTION) return
+                val extras = intent.extras ?: return
+                val status = BundleCompat.getParcelable(
+                    extras, SmsRetriever.EXTRA_STATUS, Status::class.java
+                ) ?: return
+                if (status.statusCode != CommonStatusCodes.SUCCESS) return // TIMEOUT after five minutes
+
+                val consentIntent = BundleCompat.getParcelable(
+                    extras, SmsRetriever.EXTRA_CONSENT_INTENT, Intent::class.java
+                ) ?: return
+                try {
+                    consentLauncher.launch(consentIntent)
+                } catch (e: ActivityNotFoundException) {
+                    // No consent screen on this device: the user types the code.
+                }
+            }
+        }
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            IntentFilter(SmsRetriever.SMS_RETRIEVED_ACTION),
+            SmsRetriever.SEND_PERMISSION, // only Google Play services may send to this receiver
+            null,
+            ContextCompat.RECEIVER_EXPORTED,
+        )
+        onDispose { context.unregisterReceiver(receiver) }
+    }
+
+    return remember(context) {
+        { thenSend ->
+            SmsRetriever.getClient(context)
+                .startSmsUserConsent(null) // null: accept any sender
+                .addOnCompleteListener { thenSend() } // send even if listening failed
+        }
+    }
+}
+```
+
+Five things in that file come from Google's pages, read on 25 December 2026:
+
+1. **`DisposableEffect` owns the receiver.** The side-effects guide says to use it for "side effects that need to be cleaned up after the keys change or if the composable leaves the Composition". The receiver is registered once and unregistered in `onDispose`.
+2. **`rememberUpdatedState` keeps the callback fresh.** The effect must not restart when `onCode` changes, and it must not call a stale lambda either.
+3. **`RECEIVER_EXPORTED` is required.** Android 14's behaviour changes say apps targeting API level 34 or higher must give a context-registered receiver an export flag, and the broadcasts guide says to use `RECEIVER_EXPORTED` for broadcasts "from the system or from other apps". This one comes from Google Play services.
+4. **`SEND_PERMISSION` goes on the receiver only.** Google's [SMS User Consent request page](https://developers.google.com/identity/sms-retriever/user-consent/request) says: "Do not add the permission `com.google.android.gms.auth.api.phone.permission.SEND` to your app." It is there so the receiver accepts the broadcast from Play services alone.
+5. **Listen first, send second.** `startSmsUserConsent(null)` listens for five minutes for one message from any sender, and a message that arrives before listening starts is not forwarded. That is why `OtpRoute` wraps `viewModel.sendCode()` in `listenThen`.
+
+The Views version of the same reader, as a lifecycle-aware class, is in the [OTP autofill guide for Android, iOS and web](/blog/otp-autofill-android-ios-sms-retriever), with a table of what each autofill mechanism asks of the message. That table is why this tutorial does not use the zero-tap SMS Retriever API: the Retriever needs your app's 11-character hash inside the SMS, and every StartMessaging OTP is one fixed text with no room for it. Reading the inbox is not an alternative, because [Android 17 delays OTP messages by three hours](/blog/android-17-otp-sms-withheld-sms-retriever-migration) for most apps targeting API level 37 or higher.
+
+## Run it and check the result
+
+Start your backend with the key in its environment, set the base URL in `OtpViewModel`, and run the app. On an emulator, `localhost` is the emulator itself: Android's emulator networking page gives `10.0.2.2` as the alias for your development machine's loopback interface. Android 9 (API level 28) and later also refuse plain HTTP by default, so use HTTPS or a debug-only cleartext rule.
+
+What was and was not checked for this post, exactly:
+
+- **Built.** `Backend.kt`, `OtpViewModel.kt`, `OtpScreen.kt`, `SmsConsent.kt` and `MainActivity.kt` were built into a debug APK with `assembleDebug` on 25 December 2026, using Gradle 9.4.1, Android Gradle plugin 9.2.1 with its built-in Kotlin 2.2.10, JDK 17, API level 37.1, `minSdk` 24 and the dependency versions in the setup section. The project was a fresh folder holding the code blocks from this page, with only a `package` line added to each Kotlin file, a manifest and the `android` settings around the dependencies. The compiler printed no errors and no warnings; the plugin printed one notice recommending a newer Android Gradle plugin for compile SDK 37.1.
+- **Run.** `otp.mjs` passed `node --check` and its two functions were called on Node 26.4.0 against a local stand-in for the OTP API that returns the documented bodies. A wrong code came back as `wrong_code` with `attemptsLeft` 2, the right code as `verified`, a second check of the same session as `code_expired`, the per-number refusal as `too_many_codes` and a `429` with `Retry-After: 7` as `try_later` with `retryAfter` 7.
+- **Run on an emulator.** The app ran on Android 15 (API level 35) against a small local backend and the same stand-in, in a debug build with the local address and plain HTTP allowed. An instrumented test typed and pasted 15 phone numbers: the seven Indian forms, such as `+91 98765 43210` and `098765 43210`, all sent `+919876543210`, and the other eight, `+65 8123 4567` among them, sent nothing and showed the message. It also pasted SMS texts into the code field, and typed a code that verified.
+- **Not run.** Nothing was installed on a physical phone, no request went to the live API, and no SMS was sent. The consent prompt was not seen working.
+
+So the device test is yours to do, with a real SMS:
+
+1. Enter a number and tap Send code. The code field appears and the Resend button counts down from 30.
+2. When the SMS arrives, allow the prompt. The field fills and the screen shows that the number is verified.
+3. Repeat and decline the prompt. Typing the code must still work.
+4. Rotate the phone during the countdown. The number, the code step and the countdown should all survive, because they live in the ViewModel.
+
+Each delivered test message costs ₹0.25, and more than 3 OTPs to one number in 5 minutes is refused with `400 RATE_LIMIT_EXCEEDED`.
+
+## Problems you will hit, and going to production
+
+Most problems here are Compose lifecycle mistakes, not OTP mistakes.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| The build stops at `checkDebugAarMetadata`, asking to "compile against version 37.1 or later of the Android APIs" | `compileSdk` is lower than Compose 1.13.1 asks for | Use the `compileSdk` block from the setup section: `release(37)` with `minorApiLevel = 1` |
+| The build stops with "uses-sdk:minSdkVersion 23 cannot be smaller than version 24 declared in library [androidx.compose.material3:material3-ripple-android:1.5.0]" | `minSdk` is below what the Material 3 library declares | Set `minSdk` to 24 or higher |
+| `collectAsStateWithLifecycle` or `viewModel()` does not resolve | `lifecycle-runtime-compose` or `lifecycle-viewmodel-compose` is missing | Add both lines from the setup section |
+| The typed number or the countdown resets on rotation | The state was kept with `remember` inside the composable | Keep it in the ViewModel, as above |
+| No consent prompt appears | The SMS arrived before the listener started, the sender is in the user's contacts, or the phone has no Google Play services | Send only from inside `listenThen`. Manual entry covers the rest |
+| One code uses two tries | Autofill and a tap both submitted it | Keep the `busy` guard in `verify()` |
+| The app crashes when the screen opens on Android 14 or later | The receiver was registered without an export flag | `ContextCompat.registerReceiver` with `RECEIVER_EXPORTED` |
+| Calls fail on the emulator | The base URL says `localhost`, or it is `http://` | `10.0.2.2`, and HTTPS or a debug-only cleartext rule |
+| The fourth code is refused | The API allows 3 OTPs to one number in 5 minutes | Keep the countdown, and tell the user to wait |
+
+Before release:
+
+- **Plan for process death.** A ViewModel survives rotation, not the system killing the process. Google's overview says `SavedStateHandle` persists data "across process death"; keep the session id there if a user must be able to come back to the code step.
+- **Move the sentences into string resources**, and return a message key from the ViewModel instead of English text.
+- **Give the backend real storage and rate limits.** The in-memory map and the open endpoints are fine for a first run only.
+- **Inject the backend.** Pass `Backend` into the ViewModel through your dependency injection setup so tests can replace it.
+
+## Frequently Asked Questions
+
+**Q: How do I build an OTP screen in Jetpack Compose?**
+
+A: Keep one immutable state object in a ViewModel, expose it as a `StateFlow`, and write the screen as a stateless composable that takes the state and callbacks. Collect the flow with `collectAsStateWithLifecycle()` in a small route composable. The ViewModel calls your backend; the backend calls the OTP API.
+
+**Q: How do I read an OTP SMS in Jetpack Compose without the READ_SMS permission?**
+
+A: Use the SMS User Consent API. Start it with `startSmsUserConsent(null)`, register a receiver inside a `DisposableEffect`, and launch the consent intent it delivers with `rememberLauncherForActivityResult`. After the user taps Allow, the message text arrives in the result and you parse the code from it.
+
+**Q: Should the resend countdown live in the composable or in the ViewModel?**
+
+A: In the ViewModel. A countdown kept with `remember` restarts when the Activity is recreated, while a coroutine in `viewModelScope` keeps running across a rotation and is cancelled when the ViewModel is cleared.
+
+**Q: Can Jetpack Compose autofill a StartMessaging OTP with the SMS Retriever API?**
+
+A: No. The Retriever delivers only a message that contains your app's 11-character hash, and every StartMessaging OTP is one fixed message that cannot carry it. SMS User Consent works with that message and costs the user one tap.
+
+**Q: Do I need Retrofit or Ktor to send an OTP from a Compose app?**
+
+A: No. The app only posts two small JSON objects to your own backend, which OkHttp 5.5.1 and Android's built-in `org.json` handle in about thirty lines. Retrofit or Ktor work just as well if your project already uses them, and there is no StartMessaging SDK to install.
+
+---
+
+Build the two backend functions first, then the ViewModel, and leave the consent prompt for last: the screen works with manual entry before step 4 exists. The same flow in [Android Views](/blog/send-otp-kotlin-android) and in [SwiftUI](/blog/send-otp-any-framework#swiftui) covers the other two stacks. To get a key, [create an account](https://app.startmessaging.com/register).

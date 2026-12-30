@@ -188,7 +188,7 @@ export function buildSoftwareApplication() {
       'Click-to-WhatsApp ad attribution',
       'REST API with signed webhooks',
     ],
-    // WhatsApp CRM plans, monthly, GST included. Meta bills message charges separately.
+    // WhatsApp CRM plans, monthly, final prices. Meta bills message charges separately.
     offers: [
       { name: 'Developer Free', price: '0' },
       { name: 'Developer', price: '100' },

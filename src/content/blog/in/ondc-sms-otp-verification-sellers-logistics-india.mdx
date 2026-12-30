@@ -1,165 +1,168 @@
 ---
-title: "ONDC and SMS Verification: How Sellers and Logistics Providers Should Handle OTP (2026)"
-description: "Optimize your ondc sms verification india flows. Learn ONDC buyer-seller registration nodes, logistics drop-off OTP rules, and Node.js API code patterns."
+title: "ONDC SMS Verification in India: Delivery OTP and Logins (2027)"
+description: "ONDC SMS verification in India: the delivery OTP travels as a network message, not an SMS. Who creates it, who checks it, and where an SMS OTP does fit."
 publishedAt: "2026-06-16"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: "use-cases"
 country: "in"
 author: "StartMessaging Team"
 keywords:
   - "ondc sms verification india"
   - "ondc otp"
+  - "ondc delivery otp"
   - "ondc seller verification sms"
   - "ondc logistics otp"
   - "open network digital commerce otp"
+  - "ondc delivery confirmation code"
 relatedSlugs:
-  - "how-to-send-transactional-sms-india"
-  - "best-bulk-sms-api-india-2026"
-  - "promotional-vs-transactional-sms-india-decision-guide"
-  - "otp-delivery-rates-india"
+  - "otp-food-delivery-logistics"
+  - "cash-on-delivery-otp-verification-india-ecommerce-cod-fraud"
+  - "otp-ecommerce-india"
+  - "otp-hyperlocal-services-india"
 featured: false
+summary: "On ONDC the delivery OTP is not an SMS. The seller app creates the code, sends it to the buyer app and the logistics provider in protocol messages, and the provider checks it at the door. It is an optional feature. SMS OTPs are each app's own choice, for buyer logins, seller sign-ups and rider logins."
 ---
 
-The Open Network for Digital Commerce (ONDC) is transforming digital retail in India. By establishing an open protocol network, ONDC allows independent buyer apps (like Paytm or Pincode) to display products from separate seller apps (like Mystore or SellerApp) and execute deliveries through independent logistics providers (like Dunzo, Shadowfax, or Shiprocket).
+ONDC SMS verification in India covers less than the name suggests. The delivery OTP on the network is not an SMS: the seller app creates it, passes it to the buyer app and the logistics provider in ONDC messages, and the provider checks it at the handover. An SMS OTP is your own choice, for buyer logins, seller sign-ups and rider logins.
 
-Unlike closed platforms (such as Amazon or Flipkart) where a single corporation manages the entire transaction lifecycle, ONDC operates as a decentralized network. This decentralized architecture introduces new communication touchpoints between sellers, buyers, and logistics networks. Implementing a robust ondc sms verification india flow is essential for verifying seller identities, validating buyer logins, and securing physical drop-offs. This guide maps out the ONDC verification structure and demonstrates how to integrate SMS checkpoints into your network nodes.
+This guide is for developers of buyer apps, seller apps and logistics providers on ONDC. It follows one delivery code from creation to check, using ONDC's own published specifications, and shows where an SMS from an [OTP API](/otp-api) helps and where it gets in the way. The facts come from ONDC's public specification repository on GitHub, read on 25 December 2026: retail grocery `ONDC:RET10` v1.2.5, intercity logistics `ONDC:LOG11` v1.2.5 and hyperlocal logistics `ONDC:LOG10` v1.2.0. The branches are named "draft" and were last changed on 22 and 23 December 2026, so check your own version before you build. This is informational content, not legal advice.
 
-## ONDC Architecture and the Decentralized SMS Touchpoints
+## Which steps on ONDC use a code?
 
-In ONDC, transactions flow across multiple separate software applications connected via the Beckman Protocol. This open network structure creates three distinct verification loops:
+Two are part of the protocol, and the rest are up to each app.
 
-### 1. Seller Network Participant (NP) Onboarding
-When a local merchant registers on an ONDC seller app, the platform must verify the merchant's business details, bank credentials, and mobile number. Because these sellers publish catalogs directly to the open network, verifying mobile identities via SMS OTP is the primary check to prevent fraudulent catalog publishing.
+| Step | Who creates the code | How it reaches the person | In ONDC's specification? |
+|---|---|---|---|
+| Buyer login | The buyer app | SMS, or any login method the app picks | No |
+| Seller sign-up | The seller app | SMS to the merchant's phone | No |
+| Rider login | The logistics provider | SMS, or the provider's own method | No |
+| Pickup from the seller | The logistics buyer, usually the seller app | The seller's own screen. The rider is shown or told the code | Yes, as the pickup code |
+| Delivery to the buyer | The seller app | The buyer app's order screen | Yes, as the delivery code |
 
-### 2. Buyer App Logins
-When a consumer opens an ONDC-enabled buyer interface, their account login is authenticated by the buyer app. This requires a standard, low-latency OTP flow to ensure users can log in and view local inventory within seconds.
+The three "No" rows mean that the specifications above contain no login or sign-up step. ONDC also has a network policy for its participants. We did not read it for this page, so ask ONDC whether it adds identity checks for the sellers you bring on.
 
-### 3. Logistics Handshake and Delivery OTP
-This is the most critical checkpoint. When an order is placed, a logistics partner collects the package from the seller and delivers it to the buyer. To verify that delivery occurred, the driver must input a delivery OTP code generated by the seller app and sent to the buyer's handset. The driver cannot mark the job as completed in their logistics app without this verification code.
+## How does the delivery OTP travel?
 
-## The Logistics Handshake: Who Triggers the Delivery OTP?
+Through three systems and no SMS gateway. The names below are the ones the specifications use: BAP for the side that buys, BPP for the side that sells.
 
-In a closed e-commerce platform, the same database tracks the driver's GPS location, the package status, and the customer's phone number. On ONDC, these components reside on different servers.
+1. **The seller app books the courier.** For this order the seller app is the buyer on the logistics network. It sends the pickup and delivery codes in `/confirm`, or later in `/update`. It asks for the code type earlier, in `/search`: `instructions.code` `"5"` for static, `authorization.type` `"OTP"` for dynamic.
+2. **The seller app tells the buyer app.** The [retail specification](https://github.com/ONDC-Official/automation-specifications/blob/draft-RET10-1.2.5/config/docs/overview.md) says the seller "sends a delivery OTP through `/on_update` before handover". Its message sequence places that after `Out-for-delivery`.
+3. **The buyer app shows the code** on the order screen, with whatever explanation it likes.
+4. **The buyer gives the code to the rider,** who enters it in the logistics provider's app.
+5. **The logistics provider checks it** and sends `/on_status` with `Order-delivered`. The [logistics specification](https://github.com/ONDC-Official/automation-specifications/blob/draft-LOG11-1.2.5/config/docs/overview.md) says this comes "after the handover, and after the delivery code check if one was set".
 
-When a package reaches the customer's address, the logistics driver requests the delivery verification code. The ONDC protocol specifies the responsibility loop:
+Those last words matter. A code is not compulsory on every ONDC delivery. The logistics specification lists static OTP for pickup and delivery as an optional feature, number `009`, which both sides must support. A provider that receives a feature it does not support can refuse the call with NACK 61001. The buyer app can also arrange delivery itself, and then the roles shift: it manages the delivery agent.
 
-First, the Buyer App sends the buyer's contact number to the ONDC gateway during order creation. 
+## Should the code be static or dynamic?
 
-Second, the Seller App receives the order details, processes the dispatch, and acts as the creator of the delivery OTP. Before delivery occurs, the seller app generates a verification code and sends it to the buyer's phone via an [SMS gateway](/blog/what-is-sms-gateway).
+Use a static code for intercity parcels and a dynamic one where delivery takes hours. The specifications carry them in different fields.
 
-Third, when the driver arrives, the customer reads the code. The driver's logistics app forwards the code back through ONDC rails to the seller app. The seller app validates the code and responds with a success status, completing the delivery chain.
+| | Static code | Dynamic OTP |
+|---|---|---|
+| Lifetime | The whole order | A window you set |
+| Where it goes | `instructions`, with the type in `code` and the value in `short_desc` | `authorization`, with `type`, `token`, `valid_from` and `valid_to` |
+| Type value | `"5"` for static OTP in the logistics specifications and the retail `/on_update` example | `"OTP"` |
+| Length | At most 6 alphanumeric characters in `short_desc` | Not stated in the text we read |
+| Good for | A parcel that takes days, or a buyer who may be offline at the door | Same-day orders, where an old code should stop working |
+| Weak point | Anyone who saw it once can use it until delivery | A late rider can arrive after `valid_to` |
 
-## Node.js Implementation: Seller Node Delivery Handshake
+For pickup, the logistics specification lists the type values as `"2"` for a merchant order number, `"3"` for another code, `"4"` for OTP and `"5"` for static OTP.
 
-We will write a [Node.js](/blog/send-otp-nodejs) server script that seller applications can use to generate and dispatch delivery handshake codes using the StartMessaging API.
+This helper builds the `authorization` object for a dynamic code:
 
 ```javascript
-// ondc-delivery-verification.js
+// delivery-code.mjs: the authorization object for a dynamic delivery OTP (ONDC v1.2.5).
+// Node.js 18 or newer, no packages.
 import { randomInt } from 'node:crypto';
 
-const SMS_KEY = process.env.STARTMESSAGING_KEY || 'sm_live_your_key_here';
-const DISPATCH_ENDPOINT = 'https://api.startmessaging.com/otp/send';
+const HOUR = 60 * 60 * 1000;
 
-// Database mock to track pending ONDC delivery handshakes
-const deliveryLedger = new Map();
-
-export async function triggerDeliveryHandshake(orderId, buyerPhone, sellerName) {
-  console.log(`[ONDC Delivery] Generating verification for Order: ${orderId}`);
-
-  // Generate a secure 6-digit delivery handshake code
-  const handshakeCode = randomInt(100000, 1000000).toString();
-
-  // DLT-approved variables structure
-  const variables = {
-    otp: handshakeCode,
-    appName: `${sellerName} Order ${orderId}`
+export function deliveryAuthorization({ validHours = 4, now = new Date() } = {}) {
+  return {
+    type: 'OTP',
+    token: randomInt(0, 1_000_000).toString().padStart(6, '0'), // a string keeps leading zeros
+    valid_from: now.toISOString(),
+    valid_to: new Date(now.getTime() + validHours * HOUR).toISOString(),
   };
-
-  try {
-    const response = await fetch(DISPATCH_ENDPOINT, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': SMS_KEY
-      },
-      body: JSON.stringify({
-        phoneNumber: buyerPhone,
-        variables: variables
-      })
-    });
-
-    const result = await response.json();
-
-    if (!response.ok) {
-      return { success: false, error: result.message || 'SMS route failed' };
-    }
-
-    // Save the code to validate later when the driver submits it
-    deliveryLedger.set(orderId, {
-      code: handshakeCode,
-      otpRequestId: result.data.otpRequestId,
-      messageId: result.data.messageId,
-      expiresAt: Date.now() + 10 * 60 * 1000 // Your own 10-minute window; the API does not return an expiry
-    });
-
-    return {
-      success: true,
-      messageId: result.data.messageId
-    };
-  } catch (error) {
-    console.error('Failed to trigger delivery OTP:', error.message);
-    return { success: false, error: error.message };
-  }
-}
-
-export async function validateDeliveryCode(orderId, submittedCode) {
-  const record = deliveryLedger.get(orderId);
-  
-  if (!record) {
-    return { verified: false, reason: 'No pending delivery found for this order' };
-  }
-
-  if (Date.now() > record.expiresAt) {
-    deliveryLedger.delete(orderId);
-    return { verified: false, reason: 'Delivery code expired' };
-  }
-
-  if (record.code !== submittedCode) {
-    return { verified: false, reason: 'Incorrect verification code' };
-  }
-
-  // Delivery confirmed, remove record from active cache
-  deliveryLedger.delete(orderId);
-  return { verified: true };
 }
 ```
 
-The script manages ONDC delivery states. When the package is out for delivery, the backend generates a code, calls StartMessaging, and saves the session. When the driver's logistics app sends the customer's input back to the seller node, the validate helper confirms the handshake.
+For an order at 6 pm IST on 10 January 2027 it returned this:
 
-## Handling Decentralized Delivery Latency
+```json
+{
+  "type": "OTP",
+  "token": "602935",
+  "valid_from": "2027-01-10T12:30:00.000Z",
+  "valid_to": "2027-01-10T16:30:00.000Z"
+}
+```
 
-A common failure mode in decentralized digital networks is delivery notification latency. If the logistics driver stands at the buyer's doorstep and the buyer does not receive the delivery OTP within 30 seconds, the delivery process stalls, increasing operational costs for logistics providers.
+The file passed `node --check` and ran on Node.js 26.4.0 on 25 December 2026, where 1,00,000 generated tokens were all six digits. It was not run against ONDC's test environment. In the logistics `/confirm` or `/update`, the object goes at `fulfillments[].end.authorization`. To the buyer app, ONDC's retail example sends the code in `/on_update` at `fulfillments[].end.instructions`, with `code` `"5"` and the value in `short_desc`. It does not show `authorization` there, so agree the field with the buyer app first. Set `validHours` from the longest delivery you see, not the average.
 
-Because ONDC integrates multiple software layers, minimizing API latency is essential. You must choose an SMS gateway that connects directly to Indian telecom operators to ensure sub-5 second delivery times.
+If your own system checks the code at the door, count the try first. One conditional database update should add the try and refuse it above the limit, before the code is compared. Reading the count, comparing and then adding one lets several guesses through at once.
 
-StartMessaging provides direct carrier routing to ensure [delivery rates](/blog/otp-delivery-rates-india) remain in the 97–99% range. With transactional messages billed at a flat rate of exactly ₹0.25/OTP and a minimum wallet top-up of ₹1,000, ONDC participants can scale from a few orders a day to thousands without monthly commitments.
+## Should you also send the delivery code by SMS?
+
+Not through our OTP API. Every message it sends is one fixed text: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." At the door the rider asks the buyer to share it, so the message and the rider say opposite things. It also names no order and no store, and an ONDC buyer may never have heard of the seller's app.
+
+The buyer app is the right place for the code, because it already has the order and the buyer's attention. It can write "Give this code to the rider for your grocery order", which an SMS with fixed wording cannot. If you need a delivery SMS as a back-up, it needs its own registered template, and our terms say that other SMS types and sending on your own DLT header are available on request.
+
+Sellers who run cash on delivery outside ONDC have a design that does suit the fixed text, in which the buyer types the code on their own phone. It is in our guide to [cash on delivery OTP verification](/blog/cash-on-delivery-otp-verification-india-ecommerce-cod-fraud).
+
+## Where does an SMS OTP fit?
+
+At the three logins, where one person proves that they hold one phone and nobody else needs the code.
+
+- **Buyer login.** The code proves the number that the order and the courier will use. A wrong number here becomes a failed delivery later.
+- **Seller sign-up.** A code confirms the merchant's phone. It does not confirm the business, so check the shop, tax and bank details separately before a catalogue goes live.
+- **Rider login.** One code for each new phone, then stay signed in. The guide to [OTP for food delivery and logistics](/blog/otp-food-delivery-logistics) covers rider sessions and handovers outside ONDC.
+
+Each is two calls: `POST /otp/send` with the number, and `POST /otp/verify` with the request id and the code. A code lasts 5 minutes, allows 3 tries and works once, and the API counts the tries.
+
+The cost is easy to work out. Say a buyer app and its seller side see this in a month:
+
+| Use | OTPs a month | Cost at ₹0.25 |
+|---|---|---|
+| Buyer logins on new devices | 40,000 | ₹10,000 |
+| Seller sign-ups | 2,000 | ₹500 |
+| Rider logins on new phones | 500 | ₹125 |
+| **Total** | **42,500** | **₹10,625** |
+
+The volumes are assumptions, and a code that is not delivered is not charged, so the total is a ceiling. The delivery codes themselves cost nothing in SMS, because they travel on the network. Razorpay's fee, 2% plus GST on that fee, is added when the wallet is topped up, as the [pricing page](/pricing) explains.
+
+## What goes wrong at the door?
+
+Check first which system holds which code, then the time window. Decide each answer before launch, because the rider is waiting.
+
+| Problem | Likely cause | What to do |
+|---|---|---|
+| The buyer has no code | The seller app never sent it, or the buyer app ignored an `/on_update` it did not ask for | Handle unsolicited messages, and alert when an order is `Out-for-delivery` with no code |
+| The code is refused | The seller app sent a new code to the buyer app but not to the logistics provider | Send both messages from one function, and log the acknowledgements |
+| The code has expired | `valid_to` was shorter than the route | Widen the window, or send a fresh code on both sides |
+| The provider rejects the booking | It does not support codes | Exchange feature lists first, and choose another provider or deliver without a code |
+| The handover is disputed | A code was entered, but not by the buyer | Ask for electronic proof of delivery, feature `00F`: a photo, the rider's position or the recipient's name |
+
+Track three numbers: the share of deliveries that ended with a code check, the share where the buyer app received the code before the rider arrived, and failed handovers for each provider.
 
 ## Frequently Asked Questions
 
-**Q: Is OTP verification mandatory for all ONDC transactions?**
+**Q: Is a delivery OTP mandatory on ONDC?**
 
-A: For order execution and logins, the choice of verification channels resides with the individual buyer and seller apps. However, for logistics handshakes, ONDC delivery specifications require the driver to input an OTP code generated by the seller node to confirm physical package collection and drop-off.
+A: Not in the specifications we read. The logistics text says the delivery code is checked "if one was set", and it lists static OTP as an optional feature that both sides must support. Your own category, your provider's terms or ONDC's network policy may ask for more, so check them.
 
-**Q: Does ONDC have its own central SMS gateway for participants?**
+**Q: Who generates the ONDC delivery OTP, the seller app or the courier?**
 
-A: No. ONDC is a decentralized network protocol, not a centralized platform. Every participant (buyer app, seller app, logistics provider) is responsible for provisioning their own SMS gateways, API keys, and handling DLT regulations independently.
+A: Normally the seller app. It books the courier as a buyer on the logistics network, supplies the pickup and delivery codes, and sends the delivery OTP to the buyer app. The logistics provider checks the code at the handover and reports the order as delivered.
 
-**Q: What happens if a buyer does not receive the ONDC delivery OTP?**
+**Q: Does ONDC send SMS messages for its participants?**
 
-A: If the SMS fails to deliver, ONDC logistics protocols allow the seller node to re-trigger the [OTP API](/otp-api) call. The driver's logistics app displays a "Resend OTP" option, which calls the seller's webhook to dispatch a new verification code.
+A: The specifications describe signed messages between apps. SMS appears only as an example of how the party that books the courier may ask a buyer what to do after a failed delivery. Each buyer app, seller app and logistics provider arranges its own SMS or WhatsApp messages, and is responsible for its own sender registration where the message needs one.
 
-**Q: Can ONDC seller apps send order updates via WhatsApp?**
+**Q: What should happen if the buyer did not get the delivery code?**
 
-A: Yes. Many ONDC seller nodes send duplicate order confirmations and tracking links via WhatsApp to improve visibility. However, because logistics drivers rely on SMS for offline reliability, the core delivery handshake OTP is routed through standard carrier networks.
+A: The seller app should send it again through `/on_update`, and give the logistics provider the same code through `/update`. Resending to one side only is what makes a correct code fail at the door.
 
-Ready to integrate your ONDC participant node? Register for a developer account at [StartMessaging](https://app.startmessaging.com) and begin dispatching transactions instantly.
+---
+
+Start with the order screen: show the code there, and confirm that your logistics provider received the same one. For the buyer, seller and rider logins, [create a StartMessaging account](https://app.startmessaging.com/register); a one-time KYC of 1 to 2 business days comes before live sending.

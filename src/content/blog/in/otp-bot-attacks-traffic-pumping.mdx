@@ -1,8 +1,8 @@
 ---
 title: "OTP Bot Attacks & SMS Traffic Pumping: Detection and Defense"
-description: "How attackers exploit OTP send endpoints with bots and SMS traffic pumping schemes — and the rate limits, fingerprinting, and routing controls that stop them."
+description: "OTP bot attacks and SMS traffic pumping explained: how each works, what it costs at ₹0.25 an OTP, the limits the API enforces and the defence for each one."
 publishedAt: "2026-04-30"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
@@ -22,87 +22,137 @@ relatedSlugs:
   - "otp-rate-limiting-guide"
   - "otp-security-best-practices"
 featured: false
+summary: "A bot attack on an OTP endpoint is a script that requests codes nobody will enter. In SMS traffic pumping the attacker is paid per message; in OTP bombing the aim is harassment or an empty wallet. The StartMessaging API accepts only +91 numbers and caps one number at 3 OTPs in 5 minutes. Per-IP limits are yours."
 ---
 
+An OTP bot attack is a script calling your send-OTP endpoint for codes nobody will enter. SMS traffic pumping is the form in which the attacker earns a share of each message's fee. On a route that sends only to India the first is the live risk: the StartMessaging API refuses numbers outside +91 and caps one number at 3 OTPs in 5 minutes.
 
-SMS traffic pumping (also called toll fraud or IMSI pumping) is one of
-        the fastest-growing attack types against verification APIs in 2026.
-        Bots hammer your `/send-otp` endpoint with phone numbers in
-        ranges where the attacker collects a kickback from the terminating
-        carrier. Even when no kickback exists, OTP bot attacks burn your
-        wallet, slow legitimate delivery, and make your fraud team look bad.
+This is the short explainer for a developer or founder who has just heard one of these terms and wants to know what it means for an [OTP API](/otp-api) bill. It names the attacks, shows the arithmetic and says which defence stops which. Two longer posts do the work: [OTP bombing: protect your OTP API](/blog/otp-bombing-api-protection-india-developer-guide-2026) builds the guard in Node.js, and [SMS pumping fraud in India](/blog/sms-pumping-fraud-india-otp-detection-prevention) is the runbook for an attack in progress.
 
+## How an OTP bot attack works
 
-## What is SMS Traffic Pumping
+A script finds a form that sends an SMS to whatever number it is given, and submits numbers to it in a loop. Nothing is hacked. The endpoint does exactly what it was built to do, for a caller it was not built for.
 
-SMS pumping happens when an attacker controls (or has revenue-share
-        with) a small mobile operator. They generate fake signups on your app
-        with phone numbers in that operator's range. Every SMS you send
-        terminates on the operator's network and they pocket part of
-        the termination fee. You pay; they earn.
+1. **Find the endpoint.** Any signup, login or "resend code" request that takes a phone number and triggers an SMS will do. The script copies the request your own page makes.
+2. **Supply numbers.** One victim's number over and over, or a long list where no number repeats.
+3. **Repeat.** As fast as your route and your provider allow.
+4. **Never verify.** The code is not the goal, so nobody enters it. That is the trace every form of this attack leaves: sends without verifications.
 
+The tools are public. [Cyble Research and Intelligence Labs](https://cyble.com/blog/sms-otp-bombing-campaign-targeting-multiple-regions/) studied about 20 of the most active bombing-tool repositories in a report dated 11 February 2026 (read on 24 December 2026) and catalogued about 843 API endpoints in their target lists, 16.96% of them, about 143, in India. Cyble describes its figures as "indicative trends rather than definitive totals".
 
-## How OTP Bot Attacks Work
+## Traffic pumping, bombing and code guessing: three attacks on one endpoint
 
+The three attacks use the same endpoint for different ends, and the end decides which numbers the script sends and which defence matters.
 
-- Attacker scripts a bot to hit your public signup or login page.
-- Bot fills in random phone numbers in target ranges (often premium number plans in less-developed mobile markets).
-- Bot triggers `/send-otp` hundreds or thousands of times per minute.
-- Bot never enters the OTP — the goal is the SMS bill, not the login.
+| | SMS traffic pumping | OTP bombing | Code guessing |
+|---|---|---|---|
+| What the attacker wants | A share of the SMS fee | To harass a person, or to empty your wallet | To log in as someone else |
+| Numbers the script sends | A range on an operator that pays it, never repeating | One victim's number repeatedly, or many numbers once each | One victim's number |
+| Endpoint it calls | Send | Send | Send, then verify many times |
+| What you lose | The price of every delivered SMS | The same, plus a user's goodwill | An account |
+| Where it shows | Many numbers, often in another country | Many refusals for one number, or many numbers from few addresses | Many wrong codes for one number |
 
+**SMS traffic pumping** is the one with a payout. Twilio's fraud documentation (`twilio.com/docs/verify/preventing-toll-fraud`, read on 25 December 2026) defines it: "SMS pumping fraud happens when fraudsters take advantage of a phone number input field to receive a one-time passcode." The messages go "to a range of numbers controlled by a specific mobile network operator", and "the fraudsters get a share of the generated revenue". The same page lists restricting destination countries among its countermeasures. It is also called artificially inflated traffic, or AIT.
 
+**OTP bombing** has no payout. The script floods one number through many apps at once, or runs a list of numbers through one app until the SMS balance is gone.
 
-## Detection Signals
+**Code guessing** is the only one of the three that wants the code. It needs many tries against one login, so it is stopped on the verify side.
 
+One more use of the same form is worth knowing. If your route answers differently for a number that has an account and one that does not, a script can list your users without sending a single SMS. Give both the same answer.
 
-- **Send-to-verify ratio drops.** A healthy app verifies ~80–95% of sends. Pumping attacks push that toward 0%.
-- **Phone-number diversity spikes.** Suddenly thousands of unique numbers from a country where you have ~zero real users.
-- **IP concentration.** A handful of IPs (or a single ASN) generating most sends.
-- **Time-of-day pattern breaks.** Real users follow time-of-day curves; bots hit flat 24/7 RPS.
+## What it costs, and where the API draws the line
 
+At ₹0.25 per delivered OTP the cost is the number of messages a script gets through, and the API fixes the upper bound of that number. These figures all come from the [SMS OTP API reference](/docs/sms/send-sms):
 
+| Limit the API enforces | What it means for a bot | Arithmetic |
+|---|---|---|
+| Indian mobile numbers in `+91` format only; anything else answers `400 VALIDATION_ERROR` | Pumping to numbers abroad sends nothing and costs nothing | 0 messages |
+| 3 OTPs to one mobile number in 5 minutes, then `400 RATE_LIMIT_EXCEEDED` | One victim gets at most 36 codes an hour through your account | 864 a day × ₹0.25 = ₹216 |
+| 200 requests in 10 seconds on `POST /otp/send`, then `429` with `Retry-After` | A list of numbers can pass at 20 a second | 72,000 an hour × ₹0.25 = ₹18,000 |
+| 3 tries per code, 5 minutes, single use, on `POST /otp/verify` | Three guesses at a 6-digit code | 3 in 1,000,000 per code |
+| Charged when the operator confirms delivery | A send that fails is free | ₹0 |
+| Prepaid wallet; an empty one answers `400 INSUFFICIENT_BALANCE` | The loss stops at your balance, and so do real logins | Your balance |
 
-## Layered Rate Limiting
+A request with a number outside India is refused like this, in the shape the reference gives for every error:
 
-One rate limit is not enough. Combine three:
+```json
+{
+  "success": false,
+  "statusCode": 400,
+  "requestId": "62d583b1-20dc-4ed7-a313-c618abb4ebea",
+  "timestamp": "2026-12-22T10:56:59.943Z",
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Phone number must be a valid Indian mobile in +91 format"
+  }
+}
+```
 
+That refusal is why the pumping column of the table above is mostly closed on this API: the payout needs numbers on a particular operator, and a route that sends only to Indian mobiles cannot reach one abroad. We found no primary source for revenue sharing on Indian numbers, so for a route that sends only to India treat the risk as bombing, whatever the script's owner intends.
 
+The reference lists no abuse detection, no spend cap and no alert on the SMS API. Two rows are therefore open, the ₹216 a day per victim and the ₹18,000 an hour across many numbers, and both are closed in your own route. The same pattern is the first example in the [OWASP API Security Top 10](https://api-security.owasp.org/editions/2023/en/0xa4-unrestricted-resource-consumption) entry on unrestricted resource consumption (API4:2023, read on 25 December 2026), where a script repeats an SMS call "tens of thousands of times".
 
-- **Per phone number:** max 3 sends per 10 minutes per E.164 number. See our  [OTP rate limiting guide](/blog/otp-rate-limiting-guide) .
-- **Per IP address:** max 5 sends per minute per IP, with stricter limits for unauthenticated traffic.
-- **Per device fingerprint:** max 10 sends per day per fingerprint regardless of phone or IP.
+## Signals that separate a bot from a busy day
 
+A bot sends without verifying, so compare what you sent with what was verified before you look at anything else. These are things to measure on your own endpoint, against your own normal week:
 
+- **Sends rise and verifications do not.** On a real busy day the two rise together.
+- **Many numbers from few addresses.** Group sends by source IP. A person asks for a code for one number, perhaps two.
+- **Numbers in runs.** Consecutive numbers, or one prefix again and again, are a list, not a crowd.
+- **A rate that ignores the clock.** Your users have a daily curve. A script holds one rate at 3 a.m.
+- **Refusals from the API.** A burst of `400 RATE_LIMIT_EXCEEDED` means one number is being hammered, and `429` means the send limit itself has been reached.
+- **Wrong codes in bulk.** Many `OTP_INVALID` answers for one number is guessing, not pumping.
 
-## Device & Behavior Fingerprinting
+No single signal is proof. An office behind one address looks like "many numbers from one IP", and a slow operator looks like "sends without verifications" for a few minutes. The runbook linked at the top has a monitor that compares each 15-minute window with your own previous two hours, so the threshold is your traffic and not somebody's benchmark.
 
-Use a lightweight fingerprint library on your signup form to bind a
-        browser to a stable ID. Combine it with bot-detection signals like
-        mouse-move entropy, time-on-form, and challenge tokens (Turnstile,
-        hCaptcha). Real users dwell, scroll, and tab; bots POST and leave.
+## Which defence stops which attack
 
+Each control stops one thing, and only two of them are enforced for you. Everything marked "yours" is advice for your own endpoint, not a StartMessaging feature.
 
-## Routing-Level Controls
+| Control | Who enforces it | Stops |
+|---|---|---|
+| Accept only `+91` and ten digits | The API, and your route before it | Pumping to numbers abroad |
+| 3 codes per number in 5 minutes | The API | The fastest form of harassment |
+| A daily cap per number, for example 10 | Yours | Slow harassment: 10 × ₹0.25 = ₹2.50 a day where the API alone allows ₹216 |
+| A challenge such as Cloudflare Turnstile, checked on your server before the send | Yours | Scripts that post straight to the route |
+| A limit per IP address and per session | Yours | One machine walking through many numbers |
+| A daily budget across the whole route | Yours | Whatever gets past the rest |
+| 3 tries per code, 5 minutes, single use | The API | Code guessing |
+| One answer whether or not the number has an account | Yours | Listing your users |
+| A monitor on sends against verifications, with a pause switch | Yours | The run you did not foresee |
 
-At StartMessaging we apply edge filters to drop sends to high-risk
-        number ranges before they hit a carrier. You should also restrict your
-        own app to only the country codes you serve — if you only have
-        Indian users, refuse +44 / +1 / +234 phone numbers at the API gate.
+Two notes on the table. A challenge token is only as good as the server check: Cloudflare's validation page (read on 24 December 2026) says a Turnstile token is valid for 300 seconds and is meant for a single use, so ask for a new one on each send. And a per-number limit does nothing against a list where no number repeats, which is why the per-IP limit and the budget exist.
 
+Where to go next depends on which row you are missing:
 
-## The Indian Context
+- The thresholds and the Redis limiter: our [OTP rate limiting guide](/blog/otp-rate-limiting-guide).
+- The Resend button's wait: the [OTP resend timer tutorial](/blog/otp-resend-cooldown-implementation).
+- The whole guard in one route, tested: the bombing guide linked at the top.
+- An attack that is running now: the pumping runbook.
+- Budgets, alerts and the rest of a fraud plan: [how to prevent OTP fraud](/blog/prevent-otp-fraud).
 
-Indian carrier termination fees are low, so direct pumping kickbacks
-        are rare for +91 numbers. The bigger threat for Indian apps is bot
-        abuse that blows the wallet and chokes legitimate delivery. Combine
-        the controls above with 
-        [our broader OTP fraud guide](/blog/prevent-otp-fraud) 
-        for full coverage.
+## Frequently Asked Questions
 
+**Q: What is SMS traffic pumping?**
 
-## FAQ
+A: It is fraud in which a script makes your app send SMS to numbers on an operator that pays the fraudster a share of each message's fee. It is also called artificially inflated traffic, and sometimes SMS toll fraud. The attacker never tries to log in; the message itself is the product.
 
-Want a deeper read? See our 
-        [OTP security best practices](/blog/otp-security-best-practices) 
-        article.
+**Q: What is the difference between OTP bombing and SMS pumping?**
 
+A: The payout. Pumping earns the attacker money per message, so it needs numbers on an operator that pays. Bombing earns nothing: it floods one person's phone or drains your SMS wallet. Both show as sends without verifications, and both are stopped by the same guard on your send route.
+
+**Q: Does StartMessaging block OTP bot attacks?**
+
+A: Partly. The API accepts only +91 numbers, refuses a fourth OTP to one number inside 5 minutes with `400 RATE_LIMIT_EXCEEDED`, limits send requests to 200 in 10 seconds and allows 3 tries per code. It has no abuse detection or spend cap, so per-IP limits, a challenge and a budget are yours.
+
+**Q: Can a bot guess a 6-digit OTP?**
+
+A: Rarely. Each code allows 3 tries out of 1,000,000 possible values, lasts 5 minutes and works once, and one number can be sent only 3 codes in 5 minutes. Keep your own count of wrong codes per number across resends, so that asking for a new code does not reset it.
+
+**Q: Does a CAPTCHA stop OTP bots?**
+
+A: It stops scripts that call your route directly, because they have no token, provided your server checks the token before sending. It is one layer. Keep the per-IP limit and the daily budget behind it for the script that does solve the challenge.
+
+---
+
+If your send route takes a phone number and calls the API with no checks of its own, add the per-IP limit and the daily cap first. The call that talks a user into reading a code out is a different problem, covered in [OTP flows that resist social engineering](/blog/otp-social-engineering-smishing-prevention-india-developer-2026), and the full checklist is in our [OTP security best practices](/blog/otp-security-best-practices). To see the limits on your own key, [create a StartMessaging account](https://app.startmessaging.com/register).

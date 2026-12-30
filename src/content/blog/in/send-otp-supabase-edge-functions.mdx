@@ -1,292 +1,410 @@
 ---
-title: "How to Send OTP in Supabase Edge Functions (2026 Guide)"
-description: "How to send and verify SMS OTPs in Supabase Edge Functions with Deno, TypeScript and the StartMessaging API, including rate limits and a Supabase Auth hook."
+title: "Supabase Phone Auth in India: SMS OTP via the Send SMS Hook"
+description: "Supabase phone auth in India with the Send SMS Hook: an Edge Function checks the hook signature and sends the OTP by SMS at ₹0.25, no DLT setup on your side."
 publishedAt: "2026-03-02"
-updatedAt: "2026-10-15"
+updatedAt: "2026-12-25"
 category: "tutorials"
 country: "in"
 author: "StartMessaging Team"
 keywords:
+  - "supabase phone auth india"
+  - "supabase otp sms india"
+  - "supabase send sms hook"
+  - "supabase edge function send otp"
   - "send otp supabase edge functions"
-  - "supabase sms otp denots"
-  - "supabase edge functions startmessaging"
-  - "deno send otp sms india"
   - "supabase auth custom sms provider"
-  - "supabase edge function backend otp"
+  - "supabase phone login india"
+  - "supabase sms otp without dlt"
 relatedSlugs:
-  - "send-otp-deno"
-  - "send-otp-bun"
-  - "send-otp-cloudflare-workers"
+  - "send-otp-any-framework"
+  - "send-otp-firebase-functions"
+  - "firebase-auth-vs-custom-otp"
   - "send-otp-nodejs"
 image: "/blog/images/send-otp-supabase-edge-functions.webp"
 featured: false
+summary: "To use Supabase phone login with Indian mobile numbers, enable the Send SMS Hook and point it at an Edge Function that forwards Supabase's own 6-digit code to the StartMessaging OTP API. Keep SMS OTP Length at 6, raise the 30-SMS-an-hour project limit, and let verifyOtp do the checking."
 ---
 
-When Siddharth, lead full-stack developer at a Bengaluru SaaS startup, built his application on Supabase, he wanted to implement custom SMS phone authentication for Indian users. While Supabase provides built-in Auth, integrating third-party SMS gateways natively in India can be challenging due to high per-message costs, mandatory DLT template approvals, and rigid vendor integrations. Seeking a flexible serverless solution, Siddharth chose to build a custom phone verification pipeline using Supabase Edge Functions written in TypeScript and Deno. By pairing Supabase's serverless edge environment with the [StartMessaging API](/otp-api), his team achieved sub-3-second OTP delivery at ₹0.25/OTP without managing DLT portal approvals or complex infrastructure.
+Supabase phone auth in India works once you turn on the Send SMS Hook: Supabase Auth generates the 6-digit code, calls your Edge Function, and the function delivers it through the StartMessaging [OTP API](/otp-api) at ₹0.25 per delivered OTP, with no DLT registration of your own. `verifyOtp` still checks the code, so the app gets a normal Supabase session.
 
-This tutorial provides a complete, step-by-step guide for sending and verifying SMS OTPs using Supabase Edge Functions. We cover Supabase CLI environment setup, Deno TypeScript functions, CORS handling, client-side React/[Next.js](/blog/send-otp-nextjs-app-router) integration, and production error handling.
+Allow about 30 minutes. This tutorial also covers what other write-ups leave out: the one OTP length both sides accept, how Supabase's resend limits meet our limit of 3 OTPs per number, and the 5-second hook timeout.
 
----
+You need:
 
-## Prerequisites for Supabase Edge Functions
+- A Supabase project and the Supabase CLI. Supabase's Auth Hooks page lists the Send SMS hook for the Free and Pro plans.
+- A StartMessaging account with the one-time KYC and mobile verification done, some wallet balance, and an API key that starts with `sm_live_`.
+- An app that uses `@supabase/supabase-js` 2.x.
 
-Before writing your Edge Function, ensure you have the following ready:
+## Set up the project, the function and the API key
 
-* **Supabase CLI** installed on your local machine (`brew install supabase/tap/supabase` or `npm i -g supabase`).
-* **A Supabase Project** initialized (`supabase init`).
-* **A StartMessaging Account** — [sign up for free](https://app.startmessaging.com/register) to get API credentials.
-* **An API Key** — from your [StartMessaging Dashboard](https://app.startmessaging.com/api-keys) (starts with `sm_live_`).
-
----
-
-## Step 1: Set Up Supabase Secret Environment Variables
-
-Store your StartMessaging API key securely in your Supabase project secrets using the Supabase CLI:
+Setup is four commands and one config entry: link the project, create a function called `send-sms`, store the API key as a secret, and switch off JWT checking for that one function.
 
 ```bash
-# Set StartMessaging API Key in local Supabase environment
-supabase secrets set STARTMESSAGING_API_KEY=sm_live_xxxxxxxxxxxxxxxxxxxx
-STARTMESSAGING_BASE_URL=https://api.startmessaging.com
+supabase init                      # skip if the repo already has a supabase/ folder
+supabase link --project-ref your-project-ref
+supabase functions new send-sms
+supabase secrets set STARTMESSAGING_API_KEY=sm_live_your_api_key_here
 ```
 
----
+Then add this to `supabase/config.toml`.
 
-## Step 2: Create the `send-otp` Supabase Edge Function
-
-Generate a new Edge Function using the CLI:
-
-```bash
-supabase functions new send-otp
+```toml
+[functions.send-sms]
+verify_jwt = false
 ```
 
-Replace the generated `supabase/functions/send-otp/index.ts` file with the following Deno TypeScript code:
+Supabase's docs say to disable JWT verification for hook functions because a hook runs before any JWT exists; the signature check in step 1 is what protects the endpoint. Two details from the Edge Functions secrets page (read on 24 December 2026): a secret name cannot start with `SUPABASE_`, and local runs read secrets from `supabase/functions/.env`, not from the hosted project.
+
+Versions used here: `standardwebhooks` 1.0.0 (the version in Supabase's docs), `@supabase/supabase-js` 2.x, and Supabase's docs as they stood on 24 December 2026. The code on this page was type-checked with Deno 2.9.8.
+
+## Step 1: Write the Edge Function that Supabase calls
+
+The function does four things: it verifies the hook signature, reads the code and the phone number from the payload, posts both to `POST /otp/send`, and turns our error codes into the error object Supabase understands. Supabase's [Send SMS Hook page](https://supabase.com/docs/guides/auth/auth-hooks/send-sms-hook) documents the payload; trimmed to the fields this function reads, it looks like this.
+
+```json
+{
+  "user": {
+    "id": "6481a5c1-3d37-4a56-9f6a-bee08c554965",
+    "phone": "+1333363128"
+  },
+  "sms": {
+    "otp": "561166"
+  }
+}
+```
+
+Replace `supabase/functions/send-sms/index.ts` with the following.
 
 ```typescript
-import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
+import { Webhook } from 'npm:standardwebhooks@1.0.0'
 
-const API_KEY = Deno.env.get('STARTMESSAGING_API_KEY');
-const BASE_URL = Deno.env.get('STARTMESSAGING_BASE_URL') || 'https://api.startmessaging.com';
+const SEND_URL = 'https://api.startmessaging.com/otp/send'
 
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-};
-
-// Unbiased 6-digit code from the Web Crypto API (generated server-side)
-function generateOtp(): string {
-  const buf = new Uint32Array(1);
-  do crypto.getRandomValues(buf); while (buf[0] >= 4294000000);
-  return String(buf[0] % 1000000).padStart(6, '0');
+type HookPayload = {
+  user: { id: string; phone?: string }
+  // sms.phone is not on Supabase's Send SMS Hook page. It is from Supabase
+  // Auth's source (internal/api/phone.go), read on 24 December 2026.
+  sms: { otp: string; phone?: string }
 }
 
-serve(async (req: Request) => {
-  // Handle CORS preflight requests
-  if (req.method === 'OPTIONS') {
-    return new Response('ok', { headers: corsHeaders });
+// Supabase Auth passes http_code and message on to the app, but only when
+// this object arrives in a 200 reply. A 4xx from the hook becomes a plain 500.
+function hookError(httpCode: number, message: string): Response {
+  return Response.json({ error: { http_code: httpCode, message } })
+}
+
+// 503 with a non-empty retry-after makes Supabase call the hook again.
+function retryLater(message: string): Response {
+  return Response.json(
+    { error: { http_code: 503, message } },
+    { status: 503, headers: { 'retry-after': '2' } },
+  )
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
+  return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+Deno.serve(async (req) => {
+  const apiKey = Deno.env.get('STARTMESSAGING_API_KEY')
+  const hookSecret = Deno.env.get('SEND_SMS_HOOK_SECRET')
+  if (!apiKey || !hookSecret) {
+    console.error('send-sms: STARTMESSAGING_API_KEY or SEND_SMS_HOOK_SECRET is missing')
+    return hookError(500, 'Could not send the code. Try again later.')
   }
 
+  // 1. Check the signature over the raw body, before any JSON parsing.
+  const rawBody = await req.text()
+  let payload: HookPayload
   try {
-    if (!API_KEY) {
-      throw new Error('STARTMESSAGING_API_KEY environment variable is missing.');
-    }
+    const webhook = new Webhook(hookSecret.replace('v1,whsec_', ''))
+    payload = webhook.verify(rawBody, Object.fromEntries(req.headers)) as HookPayload
+  } catch (err) {
+    console.error('send-sms: signature check failed', err)
+    return Response.json({ error: 'Invalid hook signature' }, { status: 401 })
+  }
 
-    const { phoneNumber } = await req.json();
+  // 2. Supabase made the code. The function only carries it.
+  //    sms.phone (from Supabase Auth's source, read on 24 December 2026) is
+  //    the destination number; it differs from user.phone during a phone-number
+  //    change. user.phone, the documented field, is the fallback.
+  const otp = payload.sms.otp
+  const digits = (payload.sms.phone ?? payload.user.phone ?? '').replace(/\D/g, '')
+  const phoneNumber = `+${digits}`
+  if (!/^\+91\d{10}$/.test(phoneNumber)) {
+    return hookError(422, 'Only Indian mobile numbers (+91) can receive a code.')
+  }
+  if (!/^\d{4,6}$/.test(otp)) {
+    console.error(`send-sms: code has ${otp.length} digits, set SMS OTP Length to 6`)
+    return hookError(500, 'Could not send the code. Try again later.')
+  }
 
-    if (!phoneNumber) {
-      return new Response(
-        JSON.stringify({ error: 'phoneNumber parameter is required.' }),
-        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-      );
-    }
+  // 3. Same user, number and code give the same key, so a retried hook call
+  //    gets the first response back instead of sending a second SMS.
+  const idempotencyKey = await sha256Hex(`${payload.user.id}:${phoneNumber}:${otp}`)
 
-    // Call StartMessaging OTP API (Pre-approved DLT-free route)
-    const response = await fetch(`${BASE_URL}/otp/send`, {
+  let res: Response
+  try {
+    res = await fetch(SEND_URL, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'X-API-Key': API_KEY,
+        'X-API-Key': apiKey,
+        'X-Idempotency-Key': idempotencyKey,
       },
-      body: JSON.stringify({
-        phoneNumber,
-        variables: { otp: generateOtp() },
-      }),
-    });
-
-    const payload = await response.json();
-
-    if (!response.ok) {
-      return new Response(
-        JSON.stringify({ error: payload.message || 'Failed to send OTP.' }),
-        { status: response.status, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-      );
-    }
-
-    return new Response(
-      JSON.stringify({
-        success: true,
-        // payload.data = { otpRequestId, messageId, status }
-        requestId: payload.data.otpRequestId,
-        message: 'OTP sent successfully.',
-      }),
-      { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-    );
-  } catch (error: any) {
-    return new Response(
-      JSON.stringify({ error: error.message || 'Internal server error.' }),
-      { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-    );
+      body: JSON.stringify({ phoneNumber, variables: { otp } }),
+      signal: AbortSignal.timeout(3500), // Supabase allows the hook 5 seconds in all
+    })
+  } catch (err) {
+    console.error('send-sms: no answer from /otp/send', err)
+    const timedOut = err instanceof DOMException && err.name === 'TimeoutError'
+    return timedOut
+      ? hookError(500, 'The SMS service did not answer in time. Try again.')
+      : retryLater('The SMS service could not be reached.')
   }
-});
+
+  const body = await res.json().catch(() => null)
+  if (res.ok) {
+    console.log(`send-sms: accepted, messageId ${body?.data?.messageId}`)
+    return Response.json({})
+  }
+
+  // 4. Log the real reason. Tell the app only what its user can act on.
+  const code: string = body?.error?.code ?? 'UNKNOWN'
+  console.error(`send-sms: /otp/send answered ${res.status} ${code}`)
+
+  if (res.status === 400 && code === 'RATE_LIMIT_EXCEEDED') {
+    return hookError(429, 'Too many codes for this number. Try again in a few minutes.')
+  }
+  if (res.status === 429 || code === 'IDEMPOTENCY_IN_PROGRESS') {
+    return retryLater('The SMS service is busy.')
+  }
+  if (code === 'VALIDATION_ERROR') {
+    return hookError(422, 'This phone number cannot receive a code.')
+  }
+  if (code === 'OTP_SEND_FAILED') {
+    return hookError(500, 'The SMS could not be sent. Try again.')
+  }
+  // INSUFFICIENT_BALANCE, UNAUTHORIZED, FORBIDDEN: yours to fix, not the user's.
+  return hookError(500, 'Could not send the code. Try again later.')
+})
 ```
 
----
+Deploy it with `supabase functions deploy send-sms`. Three choices in that code are worth knowing about.
 
-## Step 3: Create the `verify-otp` Supabase Edge Function
+**The code is Supabase's, not ours.** The function passes `sms.otp` to us as `variables.otp`, which the [API reference](/docs/sms/send-sms) accepts at 4 to 6 digits. Supabase stores its own hash of the code and checks it in `verifyOtp`, so `POST /otp/verify` is never called in this design. The number comes from `sms.phone` when it is present and from `user.phone` otherwise: Supabase's page shows only `sms.otp` inside `sms`, and `sms.phone` is from Supabase Auth's source, read on 24 December 2026 (`internal/api/phone.go`).
 
-Generate the verification function:
+**The idempotency key comes from the body, not from `webhook-id`.** Supabase's [Auth Hooks page](https://supabase.com/docs/guides/auth/auth-hooks) says a hook that answers 429 or 503 with a `retry-after` header is retried up to three times, two seconds apart, inside a 5-second budget. The Auth server's source (`hookshttp.go`, read on 24 December 2026) creates a new `webhook-id` for every attempt but resends the same body, so a SHA-256 of user id, number and code is the stable value. With that key in `X-Idempotency-Key`, a repeat returns our first response and sends no second SMS.
 
-```bash
-supabase functions new verify-otp
-```
+**Errors travel in a 200 reply.** The Auth Hooks page documents the object `error.http_code` and `error.message`, and its status table says a 400 or 403 from a hook is "Treated as Internal Server Errors and return a 500 Error Code". The error object is read only from a 200 or 202 body (from Supabase Auth's source, read on 24 December 2026), so `hookError` answers 200 and lets `http_code` set the status your app sees.
 
-Replace `supabase/functions/verify-otp/index.ts` with:
+## Step 2: Turn on the Send SMS hook and the phone provider
+
+The hook is switched on in the dashboard, and it should be created before the phone provider is enabled.
+
+1. Open **Authentication > Hooks**, add the **Send SMS hook**, and choose the **HTTPS** type.
+2. Set the URL to `https://your-project-ref.supabase.co/functions/v1/send-sms`.
+3. Click **Generate secret**. It has the form `v1,whsec_...`. Save the hook.
+4. Store the secret for the function: `supabase secrets set SEND_SMS_HOOK_SECRET='v1,whsec_...'`. Supabase's docs say functions read a new secret at once, with no redeploy.
+5. Open **Authentication > Sign In / Providers > Phone** and enable the provider.
+
+With the hook on, the dashboard's form code makes the provider credentials optional, because the hook "will be used in place of the configured SMS provider" (Supabase Studio source, read on 24 December 2026). If your form still asks for them, placeholder values work; Supabase's testing page says the same about test numbers.
+
+**Keep SMS OTP Length at 6.** The dashboard rejects a length under 6 and the Auth server accepts 6 to 10 (Supabase Studio and Auth source, read on 24 December 2026); our API accepts 4 to 6. The only value both sides accept is 6, which is the default. A 7-digit code gets `400 VALIDATION_ERROR` from us, and the function above stops it earlier and logs the reason.
+
+**Raise SMS OTP Expiry if 60 seconds is too tight.** Supabase's phone login page says the code must be verified within 60 seconds; check the value your own project shows. Our SMS states no expiry time, so any value is consistent with the text; 300 seconds is a reasonable choice.
+
+The **SMS Message** template in that form is not used once the hook is on. Every OTP we send is one fixed, approved text: "Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging." The hook cannot change the wording or the sender name, which also means the SMS cannot carry an Android SMS Retriever app hash.
+
+## Step 3: Call signInWithOtp and verifyOtp from the app
+
+The client code is the standard Supabase phone login: nothing in it knows that a hook delivered the SMS.
 
 ```typescript
-import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
+import { createClient } from '@supabase/supabase-js'
 
-const API_KEY = Deno.env.get('STARTMESSAGING_API_KEY');
-const BASE_URL = Deno.env.get('STARTMESSAGING_BASE_URL') || 'https://api.startmessaging.com';
+const supabase = createClient('https://your-project-id.supabase.co', 'sb_publishable_...')
 
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-};
-
-serve(async (req: Request) => {
-  if (req.method === 'OPTIONS') {
-    return new Response('ok', { headers: corsHeaders });
-  }
-
-  try {
-    if (!API_KEY) {
-      throw new Error('STARTMESSAGING_API_KEY environment variable is missing.');
-    }
-
-    const { requestId, otpCode } = await req.json();
-
-    if (!requestId || !otpCode) {
-      return new Response(
-        JSON.stringify({ error: 'requestId and otpCode parameters are required.' }),
-        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-      );
-    }
-
-    const response = await fetch(`${BASE_URL}/otp/verify`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': API_KEY,
-      },
-      body: JSON.stringify({
-        requestId,
-        otpCode,
-      }),
-    });
-
-    const payload = await response.json();
-
-    if (!response.ok || payload.data?.verified !== true) {
-      return new Response(
-        JSON.stringify({ success: false, verified: false, error: payload.message || 'Invalid OTP code.' }),
-        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-      );
-    }
-
-    return new Response(
-      JSON.stringify({ success: true, verified: true, message: 'Authentication successful.' }),
-      { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-    );
-  } catch (error: any) {
-    return new Response(
-      JSON.stringify({ error: error.message || 'Internal server error.' }),
-      { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-    );
-  }
-});
-```
-
----
-
-## Step 4: Deploy Edge Functions & Test Client Integration
-
-Deploy your functions to Supabase:
-
-```bash
-supabase functions deploy send-otp
-supabase functions deploy verify-otp
-```
-
-### Next.js / React Client-Side Call Example
-
-Invoke your Supabase Edge Functions directly from your React or Next.js frontend using `@supabase/supabase-js`:
-
-```typescript
-import { createClient } from '@supabase/supabase-js';
-
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-);
-
-// 1. Send OTP Request
-async function handleSendOtp(phoneNumber: string) {
-  const { data, error } = await supabase.functions.invoke('send-otp', {
-    body: { phoneNumber },
-  });
-
+// phone is +91 followed by the 10-digit mobile number, e.g. +919876543210
+export async function sendCode(phone: string) {
+  const { error } = await supabase.auth.signInWithOtp({ phone })
   if (error) {
-    console.error('Failed to send OTP:', error.message);
-    return null;
+    // 429: wait and retry. Anything else: show error.message.
+    return { ok: false as const, status: error.status, message: error.message }
   }
-
-  console.log('OTP Sent. Request ID:', data.requestId);
-  return data.requestId;
+  return { ok: true as const }
 }
 
-// 2. Verify OTP Request
-async function handleVerifyOtp(requestId: string, otpCode: string) {
-  const { data, error } = await supabase.functions.invoke('verify-otp', {
-    body: { requestId, otpCode },
-  });
-
-  if (error || !data.verified) {
-    console.error('Verification failed:', error?.message || 'Invalid code');
-    return false;
+export async function confirmCode(phone: string, token: string) {
+  const { data, error } = await supabase.auth.verifyOtp({ phone, token, type: 'sms' })
+  if (error) {
+    return { ok: false as const, status: error.status, message: error.message }
   }
-
-  console.log('Phone number verified successfully!');
-  return true;
+  return { ok: true as const, session: data.session }
 }
 ```
 
----
+`error.status` carries the `http_code` the function returned and `error.message` carries its message, so a 429 can drive a "try again in a few minutes" notice. Disable the resend button for at least 60 seconds after each send, for the reason given under "Going to production".
+
+## Step 4: Run it with a test OTP first, then a real number
+
+Test with a Supabase test number first, because a test number sends no SMS and costs nothing. In **Authentication > Sign In / Providers > Phone**, put `919876543210=123456` in **Test Phone Numbers and OTPs** (country code, no `+`), and pick a date in **Test OTPs Valid Until**. For a local stack the same thing goes in `supabase/config.toml`.
+
+```toml
+[auth.sms.test_otp]
+919876543210 = "123456"
+```
+
+Call `sendCode('+919876543210')` and then `confirmCode('+919876543210', '123456')`. You should get a session, no SMS, and no new line in the function's logs: Auth checks the test list before it reaches the hook (from Supabase Auth's source, read on 24 December 2026).
+
+Now use a real mobile number of your own that is not in the test list. The function log should show `send-sms: accepted, messageId ...`, and the phone should receive the fixed text with Supabase's code in it. This is what `/otp/send` returns to the function, copied from the API reference.
+
+```json
+{
+  "success": true,
+  "statusCode": 201,
+  "requestId": "req_fe3d7ab51f4a40be",
+  "timestamp": "2026-12-22T10:56:59.898Z",
+  "data": {
+    "requestId": "98ed10e6-4314-4802-b64a-c63d06db6bef",
+    "expiresAt": "2026-12-22T11:01:59.894Z",
+    "attemptsLeft": 3,
+    "messageId": "9fce002c-1519-422e-bff0-843a27dd3f0d",
+    "status": "sent",
+    "phoneNumber": "+919876543210",
+    "createdAt": "2026-12-22T10:56:59.894Z"
+  }
+}
+```
+
+`sent` means the SMS was handed to the operator. To follow it to `delivered` or `failed`, call `GET /messages/:id` with the logged `messageId`; there are no delivery webhooks. `expiresAt` and `attemptsLeft` describe our own verify endpoint and do not apply here, since Supabase decides when its code expires.
+
+## Problems you will hit
+
+Most failures show up in the app as a 500 from `signInWithOtp`, so read the function's logs first; the function logs the real reason and returns a generic message.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Log says `code has 8 digits`; with other hook code, our API answers `400 VALIDATION_ERROR` | SMS OTP Length was raised above 6 | Set it back to 6 |
+| App gets `hook_timeout`, or "did not answer in time" | The function did not reply inside Supabase's 5-second budget | Keep the hook to one API call; never wait on delivery status inside it |
+| App gets 429 "Too many codes for this number" | Our limit: 3 OTPs to one number in 5 minutes, then `400 RATE_LIMIT_EXCEEDED` | Add a resend timer; see the limits table below |
+| Log says `/otp/send answered 403 FORBIDDEN` | KYC or mobile verification is not finished on the StartMessaging account | Finish both in the dashboard, then retry |
+| Log says `signature check failed`; app gets a 500 | `SEND_SMS_HOOK_SECRET` is not the secret shown in Authentication > Hooks, or the body was parsed before verifying | Copy the secret again, with the `v1,whsec_` prefix; verify the raw text |
+| App gets 429 `over_sms_send_rate_limit` and the function log is empty | Supabase's own limit refused the request before the hook was called (from Supabase Auth's source, read on 24 December 2026) | Wait 60 seconds, or raise the project's hourly SMS limit |
+
+One timeout case deserves a note. If the function gives up after our API has already accepted the request, the SMS can still arrive, carrying a code Supabase never stored: Auth saves the code only after the hook succeeds (from Supabase Auth's source, read on 24 December 2026). The user's next attempt gets a new code, and the newest SMS is the one that works.
+
+## Going to production
+
+Before launch, line up Supabase's limits with ours, because the defaults do not match. Supabase's figures are from its [Auth rate limits page](https://supabase.com/docs/guides/auth/rate-limits), read on 24 December 2026.
+
+| Limit | Set by | Default | Result when hit |
+|---|---|---|---|
+| One SMS OTP per user per 60 seconds (`sms_max_frequency`) | Supabase | 60 seconds | 429 before the hook runs |
+| SMS sent by the whole project (`rate_limit_sms_sent`) | Supabase | 30 an hour | 429 before the hook runs |
+| Requests to `/auth/v1/otp` per IP (`rate_limit_otp`) | Supabase | 30 per 5 minutes | 429 |
+| OTPs to one mobile number | StartMessaging | 3 in 5 minutes | `400 RATE_LIMIT_EXCEEDED`, shown as 429 |
+| Requests to `/otp/send` | StartMessaging | 200 in 10 seconds | `429`; the function asks for a retry |
+
+"Before the hook runs" in the first two rows is from Supabase Auth's source, read on 24 December 2026 (`internal/api/phone.go`): both checks come ahead of the hook call.
+
+The first and fourth rows collide. A user who taps resend every 60 seconds asks for codes at 0:00, 1:00, 2:00 and 3:00; Supabase allows all four, and the fourth is our fourth inside five minutes, so it is refused. Either cap resends at three in the app, or set `sms_max_frequency` to 120 seconds through the Management API (`PATCH /v1/projects/<ref>/config/auth`): codes at 0:00, 2:00 and 4:00 are three in five minutes, and the next cannot come before 6:00.
+
+The rest of the list is short:
+
+1. Raise the 30-an-hour project limit in **Authentication > Rate Limits**. At the default, the whole project can send only 30 codes an hour.
+2. Turn on CAPTCHA for auth, which Supabase's phone login page recommends for keeping SMS costs under control.
+3. Remove test numbers, or let **Test OTPs Valid Until** pass. Anyone who knows a test number and its code can sign in as that user. Supabase's docs warn that `supabase config push` copies local test numbers to the hosted project with a 10-year expiry.
+4. Watch the wallet with `GET /wallet/balance`. An empty wallet returns `400 INSUFFICIENT_BALANCE` and every login fails.
+
+### Without Supabase Auth: one Edge Function for send and verify
+
+If your app keeps its own users table or uses another auth system, skip the hook and let our API generate and check the code. This function sends without `variables`, so the platform makes a 6-digit code, and it verifies with `POST /otp/verify`, where a code is valid for 5 minutes, allows 3 tries and works once.
+
+```typescript
+import { corsHeaders } from 'npm:@supabase/supabase-js@2/cors'
+
+const API = 'https://api.startmessaging.com'
+
+function reply(body: unknown, status = 200): Response {
+  return Response.json(body, { status, headers: corsHeaders })
+}
+
+async function callApi(path: string, body: unknown, idempotencyKey?: string) {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-API-Key': Deno.env.get('STARTMESSAGING_API_KEY') ?? '',
+  }
+  if (idempotencyKey) headers['X-Idempotency-Key'] = idempotencyKey
+
+  const res = await fetch(`${API}${path}`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  })
+  return { status: res.status, body: await res.json() }
+}
+
+Deno.serve(async (req) => {
+  if (req.method === 'OPTIONS') return reply({ ok: true })
+
+  const input = await req.json().catch(() => ({}))
+
+  if (input.action === 'send') {
+    // No variables: the API makes the 6-digit code and keeps it.
+    // The app creates idempotencyKey once per OTP and reuses it on a retry.
+    const { status, body } = await callApi(
+      '/otp/send',
+      { phoneNumber: input.phoneNumber },
+      typeof input.idempotencyKey === 'string' ? input.idempotencyKey : undefined,
+    )
+    if (!body.success) return reply({ error: body.error.code }, status)
+    return reply({ requestId: body.data.requestId, expiresAt: body.data.expiresAt })
+  }
+
+  if (input.action === 'verify') {
+    const { status, body } = await callApi('/otp/verify', {
+      requestId: input.requestId,
+      otpCode: input.otpCode,
+    })
+    if (!body.success) {
+      return reply({ verified: false, error: body.error.code, details: body.error.details }, status)
+    }
+    return reply({ verified: true, phoneNumber: body.data.phoneNumber })
+  }
+
+  return reply({ error: 'UNKNOWN_ACTION' }, 400)
+})
+```
+
+Call it with `supabase.functions.invoke('phone-otp', ...)`, passing `action`, `phoneNumber` and a fresh `idempotencyKey` for each new OTP. Leave `verify_jwt` on for this one, but do not treat it as protection: Supabase's docs note that the check passes for anyone holding the publishable key, which is public. Add your own per-IP limit or CAPTCHA, and do whatever follows `verified: true` (creating your session, marking the number verified) inside the function, not in the browser.
+
+The same send-and-verify pair is covered for other runtimes: plain Deno, Cloudflare Workers and Vercel Functions share [one handler](/blog/send-otp-any-framework). The [Node.js tutorial](/blog/send-otp-nodejs) walks through the whole flow with a login route.
 
 ## Frequently Asked Questions
 
-**Q: Why use Supabase Edge Functions instead of client-side [SMS API](/blog/what-is-sms-api) calls?**
+**Q: Does Supabase phone auth work for Indian numbers?**
 
-A: Calling an SMS API directly from a client browser or mobile app exposes your secret `STARTMESSAGING_API_KEY` to public inspection. Supabase Edge Functions act as a secure serverless backend layer, keeping your API key in environment variables while executing requests close to your users via Deno's global edge network.
+A: Yes, with the Send SMS Hook. Supabase's phone login page (read on 24 December 2026) lists MessageBird, Twilio, Vonage and community-supported TextLocal as built-in providers and warns about India's TRAI DLT rules. Textlocal's own India notice (`textlocal.in/sunset`, Internet Archive copy of 27 October 2025) said the platform would be discontinued on 31 October 2025. The hook is Supabase's documented way to use a regional provider.
 
-**Q: Do Supabase Edge Functions require DLT registration in India?**
+**Q: Do I need DLT registration to send Supabase OTPs in India?**
 
-A: No. By using StartMessaging's DLT-free OTP API within your Supabase Edge Functions, your messages are routed through pre-approved enterprise DLT headers (`STARTMESSAGING`). You do not need to register a Principal Entity ID (PE-ID) or submit DLT templates.
+A: Not your own, with this setup. Every OTP goes out as one approved message on our registration, which is how [OTP without DLT registration](/dlt-free-otp) works. You do need a one-time KYC and mobile verification on the StartMessaging account; until then `/otp/send` answers `403 FORBIDDEN`.
 
-**Q: How fast do Supabase Edge Functions process OTP dispatches in India?**
+**Q: What OTP length should I set in Supabase for this hook?**
 
-A: Supabase Edge Functions execute in Deno deploy edge regions (such as Mumbai `ap-south-1`). Paired with StartMessaging's sub-3-second SMS delivery pipeline, total round-trip execution from button click to handset delivery takes under 3 seconds.
+A: Six digits. Supabase does not go below 6 and the StartMessaging API does not go above 6, so 6 is the only length that passes both. It is Supabase's default, so the usual mistake is raising it.
+
+**Q: Can the hook change the SMS text or the sender name?**
+
+A: No. The API sends one fixed message with no app or brand name, and Supabase's SMS Message template is ignored while the hook is on. What you control is the code length, the expiry and the resend limits, all on the Supabase side.
+
+**Q: What does a Supabase phone login cost this way?**
+
+A: ₹0.25 per OTP, charged when the operator confirms delivery; a failed message is not charged, and a login with a test number sends nothing. It is a flat rate with no monthly fee, paid from a prepaid INR wallet; the [pricing page](/pricing) has the details. Supabase's own charges, if any, depend on your plan.
 
 ---
 
-After deploying these Supabase Edge Functions, Siddharth launched phone verification for his SaaS platform. His Deno TypeScript functions processed OTP requests securely with zero cold-start latency, delivering verification codes in under 3 seconds at ₹0.25/OTP without managing DLT compliance paperwork.
-
-Ready to build phone auth in Supabase? [Sign up for StartMessaging](https://app.startmessaging.com/register) to send DLT-free OTPs at ₹0.25/OTP, or explore our [SMS API documentation](/docs/sms/getting-started) to test your serverless integration in under 5 minutes.
+Deploy the `send-sms` function, create the hook, and sign in once with a test number before you spend a rupee. For the API key, [create a StartMessaging account](https://app.startmessaging.com/register).

@@ -1,8 +1,8 @@
 ---
 title: "OTP Smishing: How Phishers Steal Codes (and How to Stop Them)"
-description: "How smishing attacks trick users into handing over OTPs in India, the warning signs, and the product, copy, and infrastructure changes that defeat them."
+description: "OTP smishing explained for apps in India: four scam patterns, what a real OTP message looks like, what to tell users, and where to report a fake text or loss."
 publishedAt: "2026-05-02"
-updatedAt: "2026-06-19"
+updatedAt: "2026-12-25"
 category: guides
 country: "in"
 author: "StartMessaging Team"
@@ -22,85 +22,136 @@ relatedSlugs:
   - "otp-security-best-practices"
   - "sim-swap-otp-protection-india"
 featured: false
+summary: "OTP smishing is a fake text, often followed by a call, that gets a person to hand over a one-time code or open a false link. An app cannot block messages from other senders. It can send codes that carry no link, tell users it never calls for a code, and point them to Chakshu and 1930 to report."
 ---
 
+OTP smishing is a text message, often followed by a call, that tricks a person into giving away a one-time code or opening a fake link. In India no app can block another sender's SMS, so the defence is a real message that is easy to recognise: on StartMessaging every OTP is one fixed text with no link, and nobody genuine ever asks for the code.
 
-OTP smishing is the simplest and most effective attack against
-        consumer finance apps in India. The attacker doesn't need to
-        break your encryption or your API — they just need the user to
-        read out the code. This guide is about the product, copy, and
-        infrastructure choices that lower smishing success rates.
+This is the short explainer, for product owners and support teams as much as developers: what the scam looks like, what a real code message looks like on an [OTP API](/otp-api), what to tell users and where to report. The engineering side, session checks, a hold on new devices and tested code, is in the longer post, [how to design OTP flows that stop social engineering](/blog/otp-social-engineering-smishing-prevention-india-developer-2026). Apart from the facts about our message and limits, everything here is advice for your own app.
 
+## How OTP smishing works
 
-## What is Smishing
+Smishing is phishing by SMS, and it has two halves: a bait message that creates urgency, and a harvest step that collects what the fraudster needs. The bait costs almost nothing to send. The harvest is where your app comes in, because the code that gets stolen is a real one that your system sent.
 
-Smishing is phishing over SMS. The attacker sends a message
-        impersonating your brand — "Your account is blocked, share
-        the OTP to unblock" — or calls the user pretending to be
-        bank staff and asks them to read the OTP that the real app just sent
-        for an attacker-initiated transaction.
+There are two ways the harvest goes:
 
+1. **A link to a fake page.** The text carries a link to a copy of a bank or app login. The victim types their number and password there, the fraudster types them into the real app, the real app sends a real OTP, and the fake page asks for that too.
+2. **A call for the code.** The text warns of a blocked account or a refund, then someone phones as "customer care". Meanwhile the fraudster starts a login on their own device, and the victim reads out the code that arrives.
 
-## Common Patterns in India
+In both, your OTP system works perfectly. The message is delivered, the code is correct, and the session that verifies it belongs to the fraudster. That is why the fix is not in the cryptography.
 
+The scale of financial cyber fraud in India is large. A written reply in the Lok Sabha, [published on 22 December 2026](https://www.pib.gov.in/PressReleasePage.aspx?PRID=2352987) and read on 24 December 2026, says the Home Ministry's Citizen Financial Cyber Fraud Reporting and Management System "has received 82.82 lakh complaints and has led to Lien marking of Rs. 13,485 Crore" up to 30 November 2026. That figure covers every kind of financial cyber fraud; we found no official count for smishing alone.
 
-- **KYC update scam:** "Your KYC will expire today. Click this link to update."
-- **Reward redemption:** "You've won Rs 5000 cashback. Share OTP to claim."
-- **Customer-care impersonation:** A live caller claiming to be from the bank, asking for the OTP that "was just sent."
-- **Reverse OTP:** Attacker triggers a real OTP from your app, then calls and asks the user to read it back.
+## Four patterns seen in India
 
+The wording changes every month and the structure does not. The sample texts in this table are made up to show the shape, and "YourBank" is a placeholder, not a real sender.
 
+| Pattern | The bait | What is really happening | The tell |
+|---|---|---|---|
+| KYC update | "Your YourBank KYC expires today. Update now: link" | The link is a fake login page that collects credentials and then the OTP | A link in a message about your account, and a deadline measured in hours |
+| Reward or refund | "You have won ₹5,000 cashback. Share the OTP to claim" | The OTP belongs to a login or a payment the fraudster started | Nobody needs your code to give you money |
+| Customer-care call | A text about a blocked card, then a call from "support" | The caller is logging in as you and needs the code you just received | A real support desk never asks for a code |
+| Reverse OTP | No text at all: a code arrives, then the phone rings | The fraudster triggered the code from your real app and is calling to collect it | A code you did not ask for, followed by a stranger asking for it |
 
-## OTP SMS Copy That Helps
+The last two are the same attack with different openings, and they are the hardest for a user to spot because every message they received was real.
 
-The body of the SMS is your last and only message-time defense:
+Operators have begun to step in at the moment of the call. Airtel's press release of 11 February 2026 describes a feature in which "Whenever a bank OTP is detected during a potentially risky incoming call, Airtel intervenes with a fraud alert check" (read on 24 December 2026 at `airtel.in/press-release`). It covers bank OTPs for one operator's subscribers, so no app should count on it.
 
-      
+## What a real OTP message looks like
+
+A real code message is short, says "do not share", has no link and asks for nothing. On the StartMessaging OTP API there is exactly one, and you cannot change it:
+
+```text
+Your OTP is ******. Do not share this code with anyone. Powered by Start Messaging.
 ```
-Your YourApp OTP is 482910.
-Do not share this code with anyone, including YourApp staff.
-This code expires in 10 minutes.
-- YourApp
-```
 
+The [SMS OTP API reference](/docs/sms/send-sms) shows this as the text of every OTP. Three things follow for a product team:
 
+- **It carries no app name.** The message does not say which app the code is for, and you cannot change the sender name. So show the user what to expect on your own OTP screen: a plain text with the code, no link and no phone number.
+- **It never has a link.** Any "verification" SMS with a link that claims to be from you is fake, and you can say so in one sentence.
+- **You cannot add the action or the amount.** If the message must name the transaction, that needs your own DLT header and templates, which our terms say are available on request.
 
-- Lead with the code (so users with autofill never need to read further).
-- Include the explicit do-not-share line.
-- Name the action (login / payment / signup) when possible.
-- Sign with your brand so it feels official and so the user can spot fakes.
+If you write your own templates, the regulators' texts set three limits (all read on 24 December 2026; this is informational content, not legal advice). The RBI's Digital Payment Security Controls Directions of 31 July 2026 (RBI/DoS/2026-27/411, paragraphs 47 and 40) tell banks that "alerts and OTPs received by the customer for online transactions shall identify the merchant name", and have account and card numbers masked in SMS. The TRAI guidelines annexed to the RBI's [circular of 17 January 2025](https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=12770&Mode=0) say "Senders shall ensure that only whitelisted URLs/Apks(Applications)/ OTT links/Call back numbers are there in the message Content Templates", which our guide to the [TRAI SMS rules](/blog/trai-sms-rules-india) explains. And the same circular tells banks and other regulated entities to make service calls "only using '1600xx' numbering series, when operationalized".
 
+The sender line helps too. A commercial SMS in India comes from a registered header, not a ten-digit mobile number, and the line now ends in a letter for the message category. How to read it is in [what an SMS sender ID is](/blog/what-is-sms-sender-id). A code or a "bank alert" from an ordinary mobile number is a warning in itself.
 
+## What to tell users, and where to say it
 
-## In-App Cues
+Tell users three things, in the same words everywhere, until they can repeat them: we never call for a code, our code message has no link, and a code you did not ask for means someone else is trying to get in.
 
+**The never-call promise.** Make it policy that no employee, agent or partner ever asks a user for an OTP, then publish the promise:
 
-- Show a banner above the OTP field: "We will never call you for this code."
-- Show an "I'm on a call right now" checkbox that delays the verify by 30 seconds.
-- Surface a quick "Was this you?" nudge after every high-risk action.
+> We will never call or message you to ask for an OTP. If anyone asks for your code, it is a scam, even if they know your name and account details.
 
+**Where to put it.** Repetition matters more than design:
 
+- On the OTP screen, beside the code field. This reaches the user when they are the one typing, as on a fake-link scam that sends them to the real app afterwards.
+- In onboarding, once, with an example of your real message.
+- In every alert about a new sign-in or a changed detail: "Was this you? If someone on a call asked you for a code, tap here."
+- In receipts and statements, as a footer.
+- In your support team's script: agents say it before the user asks.
 
-## The Never-Call Promise
+**In the user's language.** A warning in English protects only the users who read English. Translate the one sentence into each language your app supports before you translate anything else.
 
-Make it brand policy: "YourApp will never call you and ask for
-        an OTP." Repeat it on every receipt, every push notification,
-        and every customer-care touchpoint. Users who internalize this rule
-        defeat 80% of vishing scripts on their own.
+**After a risky action.** Send a "Was this you?" alert to the email address and to devices already signed in, never only by SMS to the same number. A fraudster on a call can talk a user past one text. They cannot stop an alert on a second channel.
 
+One caution, which the longer post explains: a warning on the OTP entry screen is shown to whoever is typing. In the call scam that is the fraudster, on their own phone. Screen copy helps against fake links; against calls, the alert on another channel does the work.
 
-## Reporting and Takedowns
+## Where to report a fake message or a loss
 
-Stand up a one-tap "Report a fake message" flow inside the
-        app. Forward smishing samples to [TRAI](/blog/trai-sms-rules-india)'s Sanchar Saathi portal
-        and to your SMS provider so the [sender ID](/blog/what-is-sms-sender-id) can be flagged. See our 
-        [prevent OTP fraud guide](/blog/prevent-otp-fraud) 
-        for the full incident-response playbook.
+Give users the two official routes inside your app, and act on reports yourself. Both routes are named in the consumer guidance annexed to the RBI circular quoted above.
 
+| Situation | Where to report | Run by |
+|---|---|---|
+| A suspicious SMS or call, no money lost | Chakshu, on the Sanchar Saathi portal, for suspected fraud communication "received within last 30 days" | Department of Telecommunications |
+| Money already lost, or an account taken over | The cyber-crime helpline 1930, or `cybercrime.gov.in` | Ministry of Home Affairs |
+| A fake message using your brand | A "Report a fake message" button in your app, feeding your security team | You |
 
-## FAQ
+Sanchar Saathi is the Department of Telecommunications' portal, not TRAI's. Speed matters on the second row, because reporting on 1930 is how defrauded money gets frozen: the Home Ministry figure quoted earlier is the amount banks had lien-marked through that system.
 
-See also our 
-        [OTP security best practices](/blog/otp-security-best-practices) 
-        article.
+What you do with a report depends on what was misused:
 
+- **Your name on someone else's SMS.** Collect the samples, warn users in the app, and report the sender through Chakshu.
+- **Your own header or template.** If a fake message really left your registered header, the header has been misused, by someone without authority or through leaked credentials. Under TRAI's Third Amendment the operator suspends a misused header or template within six hours, and the sender then has fixed duties; our [Third Amendment guide](/blog/tcccpr-third-amendment-sms-developer-guide) has the runbook.
+- **A user who gave a code away.** Sign out every session, hold risky actions, and walk them through 1930. The response plan is in our [OTP fraud prevention guide](/blog/prevent-otp-fraud).
+
+## What a business can and cannot do about smishing
+
+You cannot stop the bait, so spend your effort where you have control: the real message, the user's expectations, and what a stolen code can do.
+
+| Part of the scam | Who can act on it | What works |
+|---|---|---|
+| The bait SMS from an unknown sender | The operators and the regulator | Reports through Chakshu. You cannot block it |
+| A fake page that copies your login | You, partly | Takedown requests, and a code message that never contains a link |
+| The request for the code | The user | The never-call promise, repeated everywhere |
+| The fraudster's sign-in with the stolen code | You | A hold on risky actions from a new device, and an alert to the old one |
+| Repeated attempts | You and the API | 3 OTPs to one number in 5 minutes, 3 tries per code, a 5-minute life and a single use are enforced by the API; your own limits sit in front |
+| The money leaving | You, the bank and 1930 | Step-up checks for risky actions, and fast reporting |
+
+The fourth row is the one that still works after the user has been fooled, and it is the subject of the longer post linked at the top. When the fraudster skips the user entirely and takes over the phone number, the attack is a SIM swap, covered in [SIM swap fraud and OTP](/blog/sim-swap-otp-protection-india).
+
+## Frequently Asked Questions
+
+**Q: What is OTP smishing?**
+
+A: It is phishing by SMS aimed at a one-time code. A fake text creates urgency, then a link or a phone call gets the victim to hand over the code that a real app has just sent them. The code is real, which is why the scam works.
+
+**Q: How can I tell a fake OTP message from a real one?**
+
+A: A real code message asks for nothing. It has no link, no phone number to call and no deadline, and it arrives from a registered sender header, not a ten-digit mobile number. A code you did not request is not a mistake to fix by sharing it; ignore it and tell no one.
+
+**Q: Where do I report a smishing SMS in India?**
+
+A: Report a suspicious message or call on Chakshu, on the Department of Telecommunications' Sanchar Saathi portal, within 30 days of receiving it. If money has already been lost, call the cyber-crime helpline 1930 or file at cybercrime.gov.in straight away, and tell your bank.
+
+**Q: Can I put my app's name in the OTP SMS so users trust it?**
+
+A: Not on the StartMessaging OTP API. Every OTP goes out as one fixed message with no app name, action or link, which is what lets you send without your own DLT registration. Sending on your own DLT header and templates is available on request. Show users the expected message on your OTP screen.
+
+**Q: Does StartMessaging stop smishing?**
+
+A: No service can stop another sender's text. Our API sends a fixed message with a do-not-share line and no link, limits one number to 3 OTPs in 5 minutes, and allows 3 tries per code within 5 minutes. Spotting a stolen code in use is your app's job.
+
+---
+
+Publish the never-call promise, show users what your real code message looks like, and add the two reporting routes to your help page this week. For the wider checklist see our [OTP security best practices](/blog/otp-security-best-practices). To send codes that carry no link at ₹0.25 per delivered OTP, [create a StartMessaging account](https://app.startmessaging.com/register).

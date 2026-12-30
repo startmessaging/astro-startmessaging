@@ -1,81 +1,133 @@
 ---
 title: "Graph API v21 Removed on 21 Jan 2027: Upgrade Your WhatsApp API"
-description: "Meta removes Graph API v21.0 on 21 January 2027. How to find the version your WhatsApp integration is pinned to, upgrade it, test it, and avoid broken sends."
+description: "Graph API v21.0 ends on 21 January 2027 and Meta then answers v21 calls as v22.0. Find the version your WhatsApp integration uses, upgrade, test and plan ahead."
 publishedAt: "2026-11-18"
-updatedAt: "2026-11-18"
+updatedAt: "2026-12-25"
 category: "tutorials"
 country: "in"
 author: "StartMessaging Team"
 keywords:
-  - "graph api v21 removed 2027"
   - "graph api v21 deprecation"
+  - "graph api v21 removed 2027"
   - "whatsapp cloud api version upgrade"
   - "meta graph api version deprecation 2027"
+  - "graph api v22 end date"
   - "whatsapp api version pinned"
-  - "whatsapp webhook api version"
+  - "facebook-api-version header"
   - "messaging_account_id migration"
   - "whatsapp cloud api india developer"
 relatedSlugs:
   - "whatsapp-business-api-india-what-changes"
   - "marketing-messages-api-whatsapp-developer-guide"
   - "whatsapp-cloud-api-marketing-messages-sunset"
-image: "/blog/images/whatsapp-graph-api-v21-deprecation.webp"
 featured: false
+summary: "Meta's version table lists Graph API v21.0 as available until 21 January 2027. After that date, Meta's versioning guide says a request that still names v21.0 is answered by v22.0, which ends on 20 May 2027. Direct WhatsApp Cloud API integrations should move to a current version now; businesses that send through a provider's API have nothing to change."
 ---
 
-Kabir maintains the order-notification service for a Hyderabad grocery app. It was written in a sprint in late 2024, it calls Meta's WhatsApp Cloud API directly, and every request URL in it starts with `https://graph.facebook.com/v21.0/`. Nobody has touched it since, because it works. On the morning of 21 January 2027 it will stop working. The line in Meta's changelog is short: Graph API v21 removed 2027-01-21, and a call to a removed version does not quietly fall forward to a newer one. Order confirmations, delivery updates and the "your rider is here" message all go through that one client.
+Graph API v21.0, the version WhatsApp integrations written in late 2024 still name in their URLs, is available until 21 January 2027 on Meta's version table. By Meta's general Graph API rule, a call to an expired version is answered by the next oldest usable one: here v22.0, which ends on 20 May 2027.
 
-The graph api v21 deprecation is not a WhatsApp policy change, it is a plain platform version retirement, which makes it easy to miss. It matters only if your code talks to Meta directly. If you send through a [WhatsApp CRM and API](/whatsapp) such as StartMessaging, you call the provider's endpoint and the provider deals with Meta's versions. This guide is for teams in Kabir's position: how to find which version you are pinned to, how to upgrade, how to test, and what else is moving in the same window.
+The Graph API v21 deprecation is a platform version retirement, not a WhatsApp policy change, and it matters only if your own code calls `graph.facebook.com`. If you send through a [WhatsApp CRM and API](/whatsapp) such as StartMessaging, Meta's versions are the provider's work. Below: Meta's end date for every current version, a check you can run today, the upgrade steps, and what to watch after January. Meta's pages were read on 24 December 2026 unless a later date is given.
 
-## What Meta Is Removing and When
+*A v21.0 request does not fail after the cut-off: Meta's general Graph API rule says it is served by the next version instead. Meta's WhatsApp pages do not restate that rule.*
 
-Meta versions the Graph API, and the WhatsApp Cloud API lives on the Graph API. Each version is supported for a fixed period and then removed. Meta's [Graph API changelog](https://developers.facebook.com/docs/graph-api/changelog/version26.0/) lists the dates; the two that matter right now are below.
+## What Meta says happens to v21.0 on 21 January 2027
 
-| Date | What happens | Status |
-|---|---|---|
-| 24 Sep 2026 | Graph API v20.0 removed | Done |
-| 21 Jan 2027 | Graph API v21.0 deprecated and removed | Confirmed in Meta's changelog |
-| Jan 2027 | Facebook Platform SDK v21.0 deprecated | Confirmed in Meta's changelog |
-| 31 Dec 2026 | Deadline to move from `paid_messaging_account_id` to `messaging_account_id` | Confirmed, account-model docs |
-| H1 2027 | Account-model phase 2: a new Graph API version requires `messaging_account_id` for multi-account setups | Confirmed, date range only |
+On 21 January 2027 v21.0 stops being a version you can ask for, and by Meta's general rule a request that still names it is answered as v22.0. Three sentences in Meta's [Platform Versioning guide](https://developers.facebook.com/docs/graph-api/guides/versioning) set that rule:
 
-Removal means requests that name v21.0 in the path stop being served. Read Meta's changelog for the exact error your integration will see rather than relying on a guess; what matters operationally is that the call fails, so the message is not sent.
+- "Each version is guaranteed to operate for at least two years."
+- "A version will no longer be usable two years after the date that the subsequent version is released."
+- "For APIs, once a version is no longer usable, any calls made to it will be defaulted to the next oldest, usable version."
 
-### Who is affected
+v22.0 was released on 21 January 2025, which is where 21 January 2027 comes from. The guide is written for the Graph API as a whole and never mentions WhatsApp. Meta's page about the platform says "The WhatsApp Business Platform is built on Graph API", and that is the basis for applying the rule to Cloud API calls.
 
-You are affected if any of these is true:
-
-- Your backend builds request URLs with `v21.0` (or an older version) hard-coded or held in a config value.
-- Your Meta app's default API version is set to v21.0 and some calls omit the version, so they inherit it.
-- Your webhook subscription was created against v21.0 and delivers payloads in that version's format.
-- A library or plugin you depend on pins v21.0 internally.
-
-You are not affected by this change if you never call `graph.facebook.com` yourself. StartMessaging customers send with `POST https://waba-api.startmessaging.com/api/v1/messages` and a bearer token; the platform keeps its own Meta integration on supported versions. We do not publish dates for our internal upgrades, but the contract you code against is the documented [API reference](/docs/whatsapp/api-reference), and any change to it is announced there first.
-
-## How to Find the Version You Are Pinned To
-
-Teams rarely know their Graph API version off the top of their heads. It is usually in three places, and all three need checking because they can disagree.
-
-### 1. Request URLs in code and config
-
-Search the codebase and every environment's config for the version segment:
+You can watch the third sentence at work today, because v19.0 and v20.0 have already expired, on 21 May 2026 and 24 September 2026. In late December 2026 we called the four versioned paths below with no access token and read the `facebook-api-version` response header, which names the version that handled the request.
 
 ```bash
-grep -rnE "graph\.facebook\.com/v[0-9]+\.[0-9]+" --include=*.{js,ts,py,php,go,java,rb,yml,yaml,json,env} .
-grep -rnE "GRAPH_API_VERSION|META_API_VERSION|FB_API_VERSION" .
+curl -s -o /dev/null -D - "https://graph.facebook.com/v20.0/me" | grep -i "facebook-api-version"
 ```
 
-The first finds hard-coded URLs, the second finds the usual names for a version variable. Check infrastructure too: environment variables in your hosting dashboard, secrets managers and CI pipelines often hold the version separately from the code.
+The header came back as follows.
 
-### 2. The app's default version
+| Path called | `facebook-api-version` in the response |
+|---|---|
+| `/v19.0/me` | `v21.0` |
+| `/v20.0/me` | `v21.0` |
+| `/v21.0/me` | `v21.0` |
+| `/v22.0/me` | `v22.0` |
 
-In the Meta App Dashboard, the app settings show the API version the app defaults to. Calls that do not name a version in the path use that default. If it says v21.0, an unversioned call breaks on 21 January just like a hard-coded one.
+Every call returned HTTP 400 because it carried no token, and the header was present all the same. Both expired versions were answered by v21.0, the oldest version still usable. By the same rule, from 21 January 2027 a request to `/v21.0/` is answered as v22.0.
 
-### 3. The webhook subscription
+So an untouched integration does not go dark on 21 January because of the version alone. It is moved to v22.0 on Meta's date and not yours, and moved again each time the version it lands on expires. Any field, default or error code that changed in the newer version starts applying to production traffic that day, with no deploy of yours to roll back. One limit on our check: it tested version routing on an unauthenticated request, not on a WhatsApp send, so test your own calls on the newer version before the date.
 
-Webhook payloads are delivered in the version the subscription was set up with. A subscription created two years ago may still be on an old version even after you upgrade outbound calls. Meta's [webhooks documentation](https://developers.facebook.com/docs/graph-api/webhooks) explains where to see and change the subscription's version for your app.
+## Graph API version end dates as Meta lists them
 
-A quick live check confirms what a call actually resolves to. Meta returns the version it served in a response header:
+Meta lists an end date for v21.0 to v25.0 and none yet for v26.0 and v27.0. The rows below are the "Available Graph API Versions" table on Meta's [Graph API changelog](https://developers.facebook.com/docs/graph-api/changelog).
+
+| Version | Introduced | Available until |
+|---|---|---|
+| v27.0 | 4 November 2026 | TBD |
+| v26.0 | 29 July 2026 | TBD |
+| v25.0 | 18 February 2026 | 29 July 2028 |
+| v24.0 | 8 October 2025 | 18 February 2028 |
+| v23.0 | 29 May 2025 | 8 October 2027 |
+| v22.0 | 21 January 2025 | 20 May 2027 |
+| v21.0 | 2 October 2024 | 21 January 2027 |
+| v20.0 | 21 May 2024 | 24 September 2026 (already ended) |
+
+The two-year rule gets you close to a date, not onto it. v23.0 was released on 29 May 2025, so the rule points to 29 May 2027 for v22.0, and Meta's table says 20 May 2027, nine days earlier. Go by the table.
+
+Put the rule and the table together and you get what a request pinned to `/v21.0/` is served as if nobody touches it. This is our reading of Meta's rule against Meta's dates, not a schedule Meta publishes.
+
+| From | A `/v21.0/` request is answered as |
+|---|---|
+| 21 January 2027 | v22.0 |
+| 20 May 2027 | v23.0 |
+| 8 October 2027 | v24.0 |
+| 18 February 2028 | v25.0 |
+
+Each step can change behaviour. Meta's [WhatsApp Business Platform changelog](https://developers.facebook.com/documentation/business-messaging/whatsapp/changelog) marks some changes as applying from a version onward:
+
+- **v23.0 and newer** (entry of 29 May 2025): error code `132018` is returned for invalid parameters on a template send.
+- **v24.0 and newer** (entry of 8 October 2025): the status webhook no longer includes the `conversation` object unless the message was sent in an open free entry point window; `messaging_limit_tier` on a phone number returns the business portfolio's limit and not the number's; error `131059` is returned for an invalid pagination cursor on the template list.
+
+A parser that reads `conversation` from every status webhook is the kind of code a forced move to v24.0 breaks. The limit field needs a change whatever version you are on: Meta's messaging limits page, read on 25 December 2026, says `messaging_limit_tier` "has been deprecated" and tells you to request the `whatsapp_business_manager_messaging_limit` field instead.
+
+## Who is affected and who is not
+
+You are affected if your own code, or a plugin you run, calls `graph.facebook.com` for WhatsApp. Check for these three cases:
+
+- **A version in the URL.** Your backend builds request URLs with `v21.0` or older, hard-coded or held in a config value.
+- **No version in the URL.** Meta's guide says "An unversioned call uses the version set in the app dashboard", in the Upgrade API Version card under Settings > Advanced. If that card says v21.0, an unversioned call is a v21.0 call.
+- **A library or plugin.** E-commerce and CRM plugins that send WhatsApp messages can pin a version internally. Read the plugin's changelog or ask its vendor.
+
+You are not affected if you never call Meta yourself. Which case you are in depends on the provider relationship, and the [Meta Tech Provider vs BSP guide](/blog/meta-tech-provider-vs-bsp-whatsapp) explains the models.
+
+- **You call the provider's API.** The provider calls Meta, so the Graph API version is the provider's to manage and you have nothing to change. Ask in writing which version it calls.
+- **You call Meta directly with a token a provider gave you.** The version is yours to manage, exactly as in the steps below.
+
+On StartMessaging you send with `POST https://waba-api.startmessaging.com/api/v1/messages` and a bearer key. Our [API reference](/docs/whatsapp/api-reference) states the contract: `/api/v1` is what you code against, within v1 we only add fields, endpoints and webhook event types, and removing or renaming anything would be a v2. No Graph API version appears in a request you send us, so there is nothing for you to change on 21 January.
+
+## How to find your version and move off v21
+
+Five steps, in this order: find every place the version lives, confirm it on a live call, choose the target, make the version one setting, then test. The order matters because the risk sits in the parts you did not know depended on the old version.
+
+### 1. Search code and config
+
+Search the codebase and every environment's config for the version segment.
+
+```bash
+grep -rnE "graph\.facebook\.com/v[0-9]+\.[0-9]+" \
+  --include="*.js" --include="*.ts" --include="*.py" --include="*.php" \
+  --include="*.go" --include="*.java" --include="*.rb" --include="*.yml" \
+  --include="*.yaml" --include="*.json" --include="*.env" --include=".env*" .
+grep -rnE "GRAPH_API_VERSION|META_API_VERSION|FB_API_VERSION|META_GRAPH_VERSION" .
+```
+
+The first command finds hard-coded URLs and the second finds the usual names for a version variable. Each file pattern is quoted so that the command runs the same way in zsh, the macOS default shell, and in bash. Check your hosting dashboard, secrets manager and CI pipeline too, since they often hold the version apart from the code.
+
+### 2. Confirm it on a live call
+
+Read the version header on a real request from your app, with your own phone number ID and token.
 
 ```bash
 curl -s -D - -o /dev/null \
@@ -83,36 +135,26 @@ curl -s -D - -o /dev/null \
   -H "Authorization: Bearer $META_ACCESS_TOKEN" | grep -i "facebook-api-version"
 ```
 
-The header shows the version that handled the request. Run the same call without a version in the path to see what your app default is.
+Run it again with no version in the path to see what the app's default resolves to. If the header ever shows a version other than the one you asked for, the version you asked for has expired or does not exist: a call to `/v28.0/me`, a version Meta has not released, also came back marked `v21.0`.
 
-## The Upgrade Path
+### 3. Choose the target and read what changed
 
-The upgrade itself is usually small. The risk is in the parts you did not know depended on the old version, which is why the order of operations matters.
+Aim for the newest version Meta lists, which was v27.0 on 24 December 2026, not the next one up from v21. A request can name any newer version that is available, so there is no need to step through v22.0 and v23.0, and moving one version ahead only brings the next end date closer. Then read the WhatsApp changelog entries marked for the versions you are passing. Meta's API Upgrade Tool, described in its upgrade guide, shows which of your app's calls a newer version may affect, with call counts for the last 7 days.
 
-### Step 1: pick the target version
+If your token can reach more than one Messaging account on the same phone number, handle one more item in the same release. Meta's account model page asks integrators to move from `paid_messaging_account_id` to `messaging_account_id` by 31 December 2026, and says the old name is planned for removal in a future Graph API version.
 
-Choose the newest generally available version listed in the changelog, not the next one up from v21. Skipping versions is allowed, and jumping only one version ahead just moves the same deadline forward by a few months.
+### 4. Make the version one config value
 
-### Step 2: read the changelog entries for WhatsApp
-
-For each version between your current one and the target, read the WhatsApp Business Platform entries in Meta's changelog. Most version bumps change nothing for the messages endpoint. Where something does change, it is usually a field renamed, a parameter made required, or an error code added. We are not going to list per-version changes here because Meta's changelog is the authoritative record and it is updated after publication; check it rather than a blog post.
-
-Two things in the 2026 to 2027 window are worth reading carefully because they are not just version bumps:
-
-- **The account model.** Meta has split WhatsApp Accounts and Messaging Accounts. The `paid_messaging_account_id` field must be replaced by `messaging_account_id` by 31 December 2026, and a Graph API version in the first half of 2027 will require `messaging_account_id` for businesses with several messaging accounts on one number. If your code touches billing or account endpoints, plan this change into the same release.
-- **Marketing messages.** From 13 April 2027 new Messaging accounts cannot send marketing templates on the Cloud API, and from 13 October 2027 no account can. That is an endpoint change, not a version change, covered in the [Marketing Messages API developer guide](/blog/marketing-messages-api-whatsapp-developer-guide).
-
-### Step 3: make the version a single config value
-
-If the version is hard-coded in several places, fix that first. One environment variable, read by one HTTP client, used by every call:
+If the version is hard-coded in several places, fix that first: one environment variable, read by one HTTP client, used by every call.
 
 ```bash
 # .env
-META_GRAPH_VERSION=v24.0
+META_GRAPH_VERSION=v27.0
 ```
 
+Every request then takes its version from that value.
+
 ```bash
-# what every request should look like
 curl -X POST "https://graph.facebook.com/${META_GRAPH_VERSION}/${PHONE_NUMBER_ID}/messages" \
   -H "Authorization: Bearer ${META_ACCESS_TOKEN}" \
   -H "Content-Type: application/json" \
@@ -124,75 +166,76 @@ curl -X POST "https://graph.facebook.com/${META_GRAPH_VERSION}/${PHONE_NUMBER_ID
   }'
 ```
 
-The version string above is an example; use the one you chose in step 1. With the version in one place, the next retirement becomes a one-line change.
+The template name and number are sample data. With the version in one place, the next end date is a one-line change, and you can roll back the same way. Update the app's default in the Upgrade API Version card as well, so unversioned calls follow.
 
-### Step 4: update the app default and the webhook subscription
+### 5. Test each kind of message before switching production
 
-Change the app's default version in the dashboard and update the webhook subscription version. Do the webhook last and on a staging app first, because payload shapes can differ between versions and your parser may depend on a field that moved.
-
-## A Test Plan That Catches the Quiet Failures
-
-Kabir's service sends five kinds of messages. A test plan that only sends one template proves very little. Cover each of these on staging with a test number, then again in production at low volume before switching all traffic.
+A plan that sends one template proves very little. Run each row on a staging app with a test number, then in production at low volume.
 
 | Test | What to check | Why it fails quietly |
 |---|---|---|
-| Template send, each category you use | 200 response and a delivered status webhook | A new required field rejects only some templates |
-| Template with media header | Media uploads and renders | Media endpoints are versioned too |
-| Interactive reply buttons and lists | Button payloads arrive in webhooks | Payload field names can change between versions |
-| Free-form reply inside 24 hours | Message delivered | Usually fine, still check |
-| Status webhooks (sent, delivered, read, failed) | Parser handles every status | Webhook version mismatch breaks parsing, not sending |
-| Error path | A deliberate bad request returns an error your code logs | Error codes and shapes change between versions |
-| Phone number and template read endpoints | Admin tools still work | Easy to forget, often run by a cron job |
+| Template send, each category you use | Success response and a delivered status webhook | A parameter error can come back under a new code such as `132018` |
+| Template with a media header | Media uploads and renders | Media calls carry the version too |
+| Reply buttons and lists | Button payloads arrive in webhooks | Your parser may depend on a field that moved |
+| Status webhooks: sent, delivered, read, failed | Parser handles each one | From v24.0 the `conversation` object is usually absent |
+| Error path | A deliberately bad request is logged with its code | Codes are added between versions |
+| Phone number and template read calls | Admin tools and cron jobs still work | `messaging_limit_tier` is deprecated; request `whatsapp_business_manager_messaging_limit` |
 
-Log the `facebook-api-version` response header for a week after the switch. If anything still reports v21.0, something in the stack is still pinned.
+Switch one environment, watch delivery and webhook parse errors for a day, then switch the next. Log the `facebook-api-version` header for a week afterwards: anything still reporting v21.0 means something in the stack is still pinned.
 
-### Roll out with a switch
+## What to check for the versions after v21
 
-Because the version is now a config value, you can roll forward with an environment change and roll back the same way. Switch one environment, watch delivery rates and webhook parse errors for a day, then switch the next. Do not do this in the last week of January. Kabir's team scheduled theirs for the first week of December, well clear of year-end sales traffic.
+After 21 January 2027 the same exercise repeats for v22.0 on 20 May 2027 and v23.0 on 8 October 2027, so make it a routine instead of a project.
 
-## What This Means If You Use a Provider
+1. **Once a quarter, open Meta's version table.** Note the newest version and any end date that has replaced a TBD. By Meta's rule the date follows from the next release: v25.0 ends on 29 July 2028, two years after v26.0 came out. v26.0 still showed TBD seven weeks after v27.0 shipped, so wait for the table instead of working the date out yourself.
+2. **Alert on the header.** Compare `facebook-api-version` in responses with the version in your config. A mismatch means Meta has moved you.
+3. **Read the WhatsApp changelog for version-gated entries** before each upgrade, not after.
+4. **Keep the other 2027 dates beside the version dates.** They are below, and the full list with sources is in the [WhatsApp Business API in India 2027 hub](/blog/whatsapp-business-api-india-what-changes).
 
-Most Indian businesses on WhatsApp do not call Meta directly. They use a provider's dashboard and API. Whether this deadline is your problem depends on that relationship, and the [Meta Tech Provider vs BSP guide](/blog/meta-tech-provider-vs-bsp-whatsapp) explains the models.
-
-- **You call the provider's API.** The provider calls Meta. Version upgrades are the provider's job. Ask them, in writing, whether they are off v21.0 and on what date. A provider that cannot answer is a provider to watch.
-- **You call Meta directly with a provider's help.** Some BSPs give you a Meta access token and let you call the Cloud API yourself. Then the version is yours to manage, exactly as above.
-- **You run a plugin.** Shopify, WooCommerce and CRM plugins that send WhatsApp messages often pin a version inside the plugin. Check the plugin's changelog or ask the vendor.
-
-On StartMessaging, your integration targets our versioned REST API, so a Meta version retirement does not require a code change on your side. Your WhatsApp Business Account, templates, quality rating and messaging tier stay where they are regardless of which Graph API version any platform uses; they belong to the account and the number.
-
-## The Rest of the 2027 Calendar
-
-Graph API v21 is the first WhatsApp developer deadline of 2027, not the last. The full list, with what to do for each, is in the [WhatsApp Business API in India 2027 hub](/blog/whatsapp-business-api-india-what-changes). The short version for anyone maintaining a direct integration:
-
-| Date | Change | Action |
+| Date | Change | Where it is covered |
 |---|---|---|
-| 31 Dec 2026 | `messaging_account_id` replaces `paid_messaging_account_id` | Update account and billing calls |
-| 31 Dec 2026 | India accounts must bill in INR | [Migrate billing](/blog/whatsapp-inr-billing-migration-india) |
-| 21 Jan 2027 | Graph API v21.0 removed | This guide |
-| 13 Apr 2027 | New accounts cannot send marketing on Cloud API | Route marketing to the Marketing Messages API |
-| H1 2027 | New version requires `messaging_account_id` for multi-account setups | Same release as the version upgrade if possible |
-| 13 Oct 2027 | Cloud API stops sending marketing messages | [Finish the migration](/blog/whatsapp-cloud-api-marketing-messages-sunset) |
+| 31 Dec 2026 | Move from `paid_messaging_account_id` to `messaging_account_id` | Meta's account model page |
+| 31 Dec 2026 | Eligible India accounts must be billed in INR | [INR billing migration guide](/blog/whatsapp-inr-billing-migration-india) |
+| 13 Apr 2027 | Messaging accounts created from this date cannot send marketing messages on Cloud API | [Marketing Messages API developer guide](/blog/marketing-messages-api-whatsapp-developer-guide) |
+| H1 2027 | Account model Phase 2: a new Graph API version, whose Messages API requires `messaging_account_id` in multi-account setups | Meta's account model page |
+| 13 Oct 2027 | Cloud API stops supporting marketing messages | [Cloud API marketing sunset guide](/blog/whatsapp-cloud-api-marketing-messages-sunset) |
+| H1 2028 | Account model Phase 3: calls that target a phone number ID must use the WhatsApp account ID | Meta's account model page |
 
-If you are touching the client for the version upgrade anyway, folding the account-model change into the same release saves a second round of testing.
+If you onboard customers through Embedded Signup, its versions retire the same way. Meta's Embedded Signup versions page says v2 and v3 were deprecated on 15 October 2026 and that requests for them are served as v4.
+
+## What is still unconfirmed
+
+Six things on this page are not settled by Meta's own pages.
+
+- **End dates for v26.0 and v27.0.** Meta's table says TBD for both.
+- **Which version is newest, depending on the page.** Meta's separate Versions page stopped at v26.0 on the day we read it, while its changelog page and versioning guide named v27.0. We used the changelog page.
+- **What a WhatsApp send on an expired version returns.** Meta's versioning guide never mentions WhatsApp. Its general rule covers every API on the Graph API and our check agrees with the rule, but we did not test a send.
+- **Webhook versions.** Meta's messaging limits page refers to "webhooks v24.0 and newer", so payloads are versioned. The pages we read do not say where a subscription's version is set or what happens to it when that version expires. Check your app's Webhooks settings and test your parser either way.
+- **The version that carries account model Phase 2.** Meta says the first half of 2027 and names no version number.
+- **A Facebook Platform SDK v21.0 deprecation in January 2027.** We could not find one on Meta's pages.
 
 ## Frequently Asked Questions
 
 **Q: What happens to WhatsApp messages sent on Graph API v21 after 21 January 2027?**
 
-A: Requests that name v21.0 stop being served once Meta removes the version, so the message is not sent and your code receives an error. Meta does not automatically forward a removed version to a newer one, which is why an untouched integration fails on the day.
+A: Meta's general Graph API rule is that calls to a version that is no longer usable are answered by the next oldest usable version, so a request to `/v21.0/` is handled as v22.0. Meta's WhatsApp pages do not restate the rule, but the platform is built on the Graph API. The send does not stop because of the version alone, but any v22.0 change now applies to it without a deploy on your side. v22.0 in turn ends on 20 May 2027.
 
 **Q: How do I check which Graph API version my WhatsApp integration uses?**
 
-A: Search your code and config for `graph.facebook.com/v`, check the default API version in your Meta app settings, check the webhook subscription version, and inspect the `facebook-api-version` header on a live response. All four can differ, so check all of them.
+A: Search your code and config for `graph.facebook.com/v`, look at the Upgrade API Version card under Settings > Advanced in the Meta App Dashboard, and read the `facebook-api-version` header on a live response. The three can differ, so check all of them.
+
+**Q: When do Graph API v22 and v23 end?**
+
+A: Meta's version table gives 20 May 2027 for v22.0 and 8 October 2027 for v23.0, then 18 February 2028 for v24.0 and 29 July 2028 for v25.0. v26.0 and v27.0 showed TBD on 24 December 2026.
 
 **Q: Do I need to change anything if I use StartMessaging's WhatsApp API?**
 
-A: No. You call `https://waba-api.startmessaging.com/api/v1` with a bearer token, and the platform maintains its own connection to Meta on supported versions. Any change to the API you code against is published in the API reference before it takes effect.
+A: No. You call `https://waba-api.startmessaging.com/api/v1` with a bearer key, and no Graph API version is part of that request. Our API reference says that within v1 we only add fields, endpoints and webhook event types.
 
 **Q: Which Graph API version should I upgrade to?**
 
-A: The newest generally available version in Meta's changelog. Moving only one version ahead brings the next removal date closer, and skipping intermediate versions is allowed as long as you read the WhatsApp changelog entries for each one you pass.
+A: The newest version on Meta's changelog page, which was v27.0 on 24 December 2026. If you want a published end date to plan against, v25.0 is the newest that has one: 29 July 2028. A request can name any newer available version directly, so there is no need to step through each one.
 
 ---
 
-Kabir's team moved the grocery app's notification client to a single version variable in early December, upgraded it, switched the webhook subscription on staging first, and logged the version header for a week. On 21 January the order confirmations kept going out. If you would rather not track Meta's version calendar at all, build on [StartMessaging's WhatsApp CRM](/whatsapp) and its documented [REST API](/docs/whatsapp/api-reference), connect your own WhatsApp Business Account, and let the platform handle Meta's versions. [Start a free trial](https://waba.startmessaging.com) or compare plans on the [pricing page](/pricing).
+The nearest date is 21 January 2027: run the two `grep` commands today and read the version header on one live call. If you would rather not track Meta's version table at all, send through the [StartMessaging WhatsApp API](/docs/whatsapp/api-reference) on your own WhatsApp Business Account, with a 14-day free trial of Business on the [pricing page](/pricing), and connect at [waba.startmessaging.com](https://waba.startmessaging.com).
